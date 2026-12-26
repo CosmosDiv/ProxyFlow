@@ -1,0 +1,28 @@
+{
+  "name": "proxy-workflow",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node scripts/generate-validator.mjs && node --test test/*.test.mjs",
+    "build": "node scripts/generate-validator.mjs && node scripts/build.mjs",
+    "test:integration": "npm run build && node scripts/test-integration.mjs && node scripts/test-validation-kernel.mjs && node scripts/test-chain.mjs && node scripts/test-protocol-chain.mjs",
+    "test:engines": "npm run build && node --test test/nodeform.test.mjs test/iplens.test.mjs test/pipeline-joint.test.mjs && node scripts/bench-pipeline.mjs",
+    "test:iplens-recovery": "node scripts/test-iplens-recovery.mjs && node scripts/test-iplens-recovery.mjs exit",
+    "test:browser": "npm run build && node scripts/check-workbench.mjs && node scripts/check-experience.mjs && node scripts/check-standard.mjs && node scripts/check-ux-045c.mjs && node scripts/check-lifecycle-046a.mjs && node scripts/check-usage-046b.mjs && node scripts/check-membership-046c.mjs && node scripts/check-engine-studio.mjs && node scripts/check-ux-051.mjs && node scripts/test-integration.mjs --browser",
+    "package": "npm run build && node scripts/package.mjs",
+    "deploy": "node scripts/deploy-substore.mjs",
+    "test:install": "npm run build && node scripts/check-install.mjs"
+  },
+  "devDependencies": {
+    "ajv": "8.18.0",
+    "esbuild": "0.25.12",
+    "playwright-core": "1.58.2",
+    "re2js": "2.10.0",
+    "yaml": "2.9.1"
+  },
+  "license": "AGPL-3.0-only"
+}

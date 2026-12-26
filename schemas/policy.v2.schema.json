@@ -1,0 +1,226 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://proxy-workflow.invalid/schemas/policy.v2.schema.json",
+  "title": "Proxy Workflow Workbench Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "profileId", "identityVersion", "revision", "groups", "workbench"],
+  "properties": {
+    "schemaVersion": { "const": 2 },
+    "profileId": { "$ref": "policy.v1.schema.json#/properties/profileId" },
+    "identityVersion": { "$ref": "policy.v1.schema.json#/properties/identityVersion" },
+    "revision": { "$ref": "policy.v1.schema.json#/properties/revision" },
+    "groups": { "$ref": "policy.v1.schema.json#/properties/groups" },
+    "nodeTags": { "$ref": "policy.v1.schema.json#/properties/nodeTags" },
+    "instances": { "$ref": "policy.v1.schema.json#/properties/instances" },
+    "chains": { "$ref": "policy.v1.schema.json#/properties/chains" },
+    "workbench": {
+      "type": "object",
+      "additionalProperties": false,
+      "dependencies": { "contract": ["templateId"], "pendingImport": ["contract"], "nativeBindings": ["contract"] },
+      "properties": {
+        "contract": { "const": "explicit-members-v1" },
+        "resourceIdentity": { "enum": ["source-v1", "connection-v1"] },
+        "templateId": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "pendingImport": {
+          "type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": true,
+          "items": { "$ref": "policy.v1.schema.json#/definitions/groupName" }
+        },
+        "nativeBindings": {
+          "type": "object", "maxProperties": 5000,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/groupName" },
+          "additionalProperties": { "anyOf": [{ "type": "null" }, { "$ref": "policy.v1.schema.json#/definitions/physicalId" }] }
+        },
+        "restored": {
+          "type": "array", "maxItems": 5000, "uniqueItems": true,
+          "items": { "$ref": "policy.v1.schema.json#/definitions/physicalId" }
+        },
+        "globalAllow": {
+          "type": "array", "maxItems": 5000, "uniqueItems": true,
+          "items": { "$ref": "policy.v1.schema.json#/definitions/physicalId" }
+        },
+        "globalRule": { "$ref": "#/definitions/condition" },
+        "names": {
+          "type": "object", "maxProperties": 5000,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/physicalId" },
+          "additionalProperties": { "$ref": "policy.v1.schema.json#/definitions/groupName" }
+        },
+        "nodeRoles": {
+          "type": "object", "maxProperties": 5000,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/physicalId" },
+          "additionalProperties": { "$ref": "#/definitions/role" }
+        },
+        "sourceRoles": {
+          "type": "object", "maxProperties": 5000,
+          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "additionalProperties": { "$ref": "#/definitions/role" }
+        },
+        "derived": {
+          "type": "object", "maxProperties": 500,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/instanceId" },
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["nodeId", "name"],
+            "properties": {
+              "nodeId": { "$ref": "policy.v1.schema.json#/definitions/physicalId" },
+              "name": { "$ref": "policy.v1.schema.json#/definitions/groupName" },
+              "autoName": { "type": "boolean" }
+            }
+          }
+        },
+        "unbound": {
+          "type": "object", "maxProperties": 5000,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/nodeId" },
+          "additionalProperties": { "$ref": "policy.v1.schema.json#/definitions/groupName" }
+        },
+        "groupRoles": {
+          "type": "array", "uniqueItems": true, "maxItems": 200,
+          "items": { "$ref": "policy.v1.schema.json#/definitions/groupName" }
+        },
+        "layout": {
+          "type": "array", "maxItems": 200,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name"],
+            "properties": {
+              "base": { "$ref": "policy.v1.schema.json#/definitions/groupName" },
+              "name": { "$ref": "policy.v1.schema.json#/definitions/groupName" },
+              "type": { "enum": ["select", "url-test", "fallback", "load-balance", "smart"] },
+              "hidden": { "type": "boolean" },
+              "icon": { "type": "string", "maxLength": 2048, "pattern": "^(?:|https?://[^\\s\\u0000-\\u001f\\u007f]+)$" }
+            }
+          }
+        },
+        "memberships": {
+          "type": "object", "maxProperties": 200,
+          "propertyNames": { "$ref": "policy.v1.schema.json#/definitions/groupName" },
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "rule": { "anyOf": [{ "type": "null" }, { "$ref": "#/definitions/condition" }] },
+              "fixed": { "$ref": "#/definitions/references" },
+              "pinned": { "$ref": "#/definitions/references" },
+              "order": { "$ref": "#/definitions/references" },
+              "autoOrder": { "enum": ["name", "alpha", "grade", "source", "original"] }
+            }
+          }
+        },
+        "engine": { "$ref": "#/definitions/engineConfig" }
+      }
+    }
+  },
+  "definitions": {
+    "engineConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enableNodeForm": { "type": "boolean" },
+        "enableIPLens": { "type": "boolean" },
+        "nodeform": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preset": { "enum": ["modern", "numbered", "rich", "minimal", "compact", "keep", "v21", "custom"] },
+            "tagSeparator": { "type": "string", "maxLength": 16 },
+            "gradeDot": { "type": "boolean" },
+            "showFlag": { "type": "boolean" },
+            "showSource": { "type": "boolean" },
+            "sourcePosition": { "enum": ["suffix", "prefix"] },
+            "sourceStyle": { "enum": ["brackets", "plain", "at"] },
+            "sourceAliases": {
+              "type": "object",
+              "maxProperties": 100,
+              "additionalProperties": { "type": "string", "maxLength": 48 }
+            },
+            "smartCleanTail": { "type": "boolean" },
+            "keepOriginal": { "type": "boolean" },
+            "template": { "type": "string", "maxLength": 256 },
+            "source": { "type": "string", "maxLength": 64 },
+            "defaultTags": { "type": "string", "maxLength": 256 },
+            "ignoreKeywords": { "type": "string", "maxLength": 512 },
+            "protectKeywords": { "type": "string", "maxLength": 512 },
+            "regionSource": { "enum": ["measured-consensus", "measured-fallback", "declared"] },
+            "measuredTags": { "enum": ["none", "grade-dot", "preserve", "quality", "quality+identity"] },
+            "disableAuto": { "type": "string", "maxLength": 128 },
+            "fieldOrder": { "type": "string", "maxLength": 128 },
+            "manualMappings": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key", "keywords"],
+                "properties": {
+                  "key": { "type": "string", "minLength": 1, "maxLength": 32 },
+                  "keywords": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+              }
+            }
+          }
+        },
+        "iplens": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "queryStrategy": { "enum": ["eco", "smart", "full"] },
+            "channelProfile": { "enum": ["auto", "api15", "web3", "custom"] },
+            "enabledChannels": { "type": "string", "maxLength": 512 },
+            "geoMode": { "enum": ["correct", "observe", "off"] },
+            "geoMinVotes": { "type": "integer", "minimum": 2, "maximum": 7 },
+            "eipSuccessMinutes": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "riskTtlHours": { "type": "integer", "minimum": 0, "maximum": 720 },
+            "staticTtlHours": { "type": "integer", "minimum": 0, "maximum": 720 },
+            "addressFamily": { "enum": ["Auto", "Dual", "IPv4", "IPv6"] },
+            "primaryFamily": { "enum": ["IPv4", "IPv6"] },
+            "filterDead": { "type": "boolean" },
+            "deadRecheck": { "type": "boolean" },
+            "dailyQuotaGuard": { "type": "boolean" },
+            "detectChain": { "type": "boolean" },
+            "exemptSources": { "type": "string", "maxLength": 512 },
+            "exemptNameKeywords": { "type": "string", "maxLength": 512 },
+            "exemptIds": { "type": "string", "maxLength": 4096 }
+          }
+        }
+      }
+    },
+    "role": { "enum": ["normal", "front", "landing", "all"] },
+    "references": {
+      "type": "array", "maxItems": 5000, "uniqueItems": true,
+      "items": { "$ref": "policy.v1.schema.json#/definitions/groupName" }
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["op", "items"],
+          "properties": {
+            "op": { "enum": ["and", "or"] },
+            "items": { "type": "array", "maxItems": 30, "items": { "$ref": "#/definitions/condition" } }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["field", "op", "values"],
+          "properties": {
+            "field": { "enum": ["name", "source", "regionCode", "country", "declaredCountry", "protocol", "status", "aiSuitability", "isp", "asn", "grade", "ipType", "native", "dualIsp", "riskFlag", "lineType", "vendor", "multiplier", "riskScore"] },
+            "op": { "enum": ["contains", "not-contains", "equals", "not-equals", "regex", "not-regex", "lte", "gte"] },
+            "values": {
+              "type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+            }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "field": { "const": "name" } } },
+              "then": { "properties": { "op": { "enum": ["contains", "not-contains", "equals", "not-equals", "regex", "not-regex"] } } }
+            },
+            {
+              "if": { "properties": { "field": { "enum": ["source", "regionCode", "country", "declaredCountry", "protocol", "status", "aiSuitability", "isp", "asn", "grade", "ipType", "native", "dualIsp", "riskFlag", "lineType", "vendor"] } } },
+              "then": { "properties": { "op": { "enum": ["equals", "not-equals"] } } }
+            },
+            {
+              "if": { "properties": { "field": { "enum": ["riskScore", "multiplier"] } } },
+              "then": { "properties": { "op": { "enum": ["lte", "gte"] } } }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+mode: rule
+mixed-port: 17890
+allow-lan: false
+log-level: warning
+proxy-groups:
+  - name: Daily
+    type: select
+    default-selected: Proxy Pool
+  - name: Proxy Pool
+    type: select
+rules:
+  - DOMAIN,example.invalid,REJECT
+  - MATCH,Daily
+  - MATCH,REJECT

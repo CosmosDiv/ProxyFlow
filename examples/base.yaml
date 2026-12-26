@@ -1,0 +1,17 @@
+mode: rule
+mixed-port: 7890
+allow-lan: false
+log-level: warning
+proxies: []
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies: []
+  - name: Native Pool
+    type: select
+    include-all-proxies: true
+    empty-fallback: REJECT
+rules:
+  - DOMAIN-SUFFIX,example.invalid,Daily
+  - MATCH,Daily
+  - MATCH,REJECT

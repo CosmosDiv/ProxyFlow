@@ -1,0 +1,69 @@
+name: Build & Publish Release
+
+# Automatically builds, tests, verifies SHA-256 pairings, and attaches all
+# Sub-Store runtime artifacts + release-manifest.json to a GitHub Release
+# whenever a version tag (v*) is pushed after checking the version.
+
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.2'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --include=dev --no-audit
+
+      - name: Run full unit & engine tests
+        run: |
+          npm test
+          npm run test:engines
+
+      - name: Require a matching licensed version
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          test -s LICENSE
+          node -e "if (!require('./package.json').license) process.exit(1)"
+
+      - name: Package and verify both archives from clean source
+        run: |
+          npm run package
+          (cd dist && sha256sum -c SHA256SUMS.dist)
+          work=$(mktemp -d)
+          base="ProxyFlow-$GITHUB_REF_NAME"
+          unzip -q "dist/$base-source.zip" -d "$work"
+          (
+            cd "$work/$base-source"
+            npm ci --include=dev --offline --no-audit
+            npm test
+            npm run package
+          )
+          cmp dist/SHA256SUMS.dist "$work/$base-source/dist/SHA256SUMS.dist"
+
+      - name: Publish release without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          assets=(SHA256SUMS.dist)
+          while read -r digest name; do assets+=("$name"); done < SHA256SUMS.dist
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
+            --title "ProxyFlow $GITHUB_REF_NAME" --notes-file ../RELEASE-NOTES.md "${flags[@]}"

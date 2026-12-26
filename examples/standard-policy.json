@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 2,
+  "profileId": "demo",
+  "identityVersion": "native-sha256-v1",
+  "revision": 1,
+  "groups": {
+    "Proxy Pool": {
+      "mode": "auto",
+      "match": {
+        "anyOf": []
+      },
+      "emptyAction": "reject"
+    }
+  },
+  "workbench": {
+    "contract": "explicit-members-v1",
+    "resourceIdentity": "connection-v1",
+    "templateId": "cb5ba99b10fef181aa633af9a099bd3ca87f5dddc38a3907ff69224934bbd67e",
+    "memberships": {
+      "Daily": {
+        "fixed": [
+          "Proxy Pool",
+          "DIRECT"
+        ],
+        "order": [
+          "Proxy Pool",
+          "DIRECT"
+        ]
+      },
+      "Proxy Pool": {
+        "rule": {
+          "field": "name",
+          "op": "regex",
+          "values": [
+            "^Example "
+          ]
+        }
+      }
+    }
+  }
+}

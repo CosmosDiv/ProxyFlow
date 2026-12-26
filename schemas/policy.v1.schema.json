@@ -1,0 +1,190 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://proxy-workflow.invalid/schemas/policy.v1.schema.json",
+  "title": "Proxy Workflow Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "profileId", "identityVersion", "revision", "groups"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "profileId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "identityVersion": { "const": "native-sha256-v1" },
+    "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "groups": {
+      "type": "object",
+      "maxProperties": 200,
+      "propertyNames": { "$ref": "#/definitions/groupName" },
+      "additionalProperties": { "$ref": "#/definitions/group" }
+    },
+    "nodeTags": {
+      "type": "object",
+      "maxProperties": 5000,
+      "propertyNames": { "$ref": "#/definitions/nodeId" },
+      "additionalProperties": { "$ref": "#/definitions/terms" }
+    },
+    "instances": {
+      "type": "object",
+      "maxProperties": 500,
+      "propertyNames": { "$ref": "#/definitions/instanceId" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["nodeId", "name"],
+        "properties": {
+          "nodeId": { "$ref": "#/definitions/physicalId" },
+          "name": { "$ref": "#/definitions/groupName" }
+        }
+      }
+    },
+    "chains": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaults": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ruleId", "match", "target"],
+            "properties": {
+              "ruleId": { "$ref": "#/definitions/term" },
+              "match": { "$ref": "#/definitions/selector" },
+              "target": { "$ref": "#/definitions/target" }
+            }
+          }
+        },
+        "overrides": {
+          "type": "object",
+          "maxProperties": 5000,
+          "propertyNames": { "$ref": "#/definitions/nodeId" },
+          "additionalProperties": { "$ref": "#/definitions/target" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "groupName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?!(__proto__|constructor|prototype)$)[^,\\u0000-\\u001f\\u007f]+$"
+    },
+    "physicalId": { "type": "string", "pattern": "^n1-[a-f0-9]{64}$" },
+    "instanceId": { "type": "string", "pattern": "^i1-[a-z0-9-]{1,64}$" },
+    "nodeId": {
+      "anyOf": [
+        { "$ref": "#/definitions/physicalId" },
+        { "$ref": "#/definitions/instanceId" }
+      ]
+    },
+    "nodeIds": {
+      "type": "array",
+      "maxItems": 5000,
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/nodeId" }
+    },
+    "term": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "terms": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/term" }
+    },
+    "triState": { "enum": ["yes", "no", "unknown"] },
+    "selector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anyOf"],
+      "properties": {
+        "anyOf": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "countryIn": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^[A-Z]{2}$" }
+              },
+              "ipTypeIn": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "uniqueItems": true,
+                "items": { "enum": ["residential", "datacenter", "mobile", "other", "unknown"] }
+              },
+              "riskModel": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$" },
+              "maxRisk": { "type": "number", "minimum": 0, "maximum": 100 },
+              "lineTypeIn": { "$ref": "#/definitions/terms" },
+              "protocolIn": { "$ref": "#/definitions/terms" },
+              "sourceIdIn": { "$ref": "#/definitions/terms" },
+              "nameContains": { "$ref": "#/definitions/terms" },
+              "nameContainsExact": { "$ref": "#/definitions/terms" },
+              "native": { "$ref": "#/definitions/triState" },
+              "dualIsp": { "$ref": "#/definitions/triState" },
+              "tagsAny": { "$ref": "#/definitions/terms" },
+              "tagsAll": { "$ref": "#/definitions/terms" },
+              "riskFlagsNone": { "$ref": "#/definitions/terms" }
+            }
+          }
+        }
+      }
+    },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["auto", "hybrid", "manual"] },
+        "match": { "$ref": "#/definitions/selector" },
+        "include": { "$ref": "#/definitions/nodeIds" },
+        "exclude": { "$ref": "#/definitions/nodeIds" },
+        "members": { "$ref": "#/definitions/nodeIds" },
+        "emptyAction": { "enum": ["fail", "reject"] },
+        "critical": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "manual" } } },
+          "then": {
+            "properties": { "match": false, "include": false, "exclude": false },
+            "required": ["members"]
+          },
+          "else": { "properties": { "members": false }, "required": ["match"] }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "auto" } } },
+          "then": { "properties": { "include": false, "exclude": false } }
+        }
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["node", "group", "none"] },
+        "id": { "$ref": "#/definitions/nodeId" },
+        "name": { "$ref": "#/definitions/groupName" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "node" } } },
+          "then": { "required": ["id"], "properties": { "name": false } },
+          "else": { "properties": { "id": false } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "group" } } },
+          "then": { "required": ["name"] },
+          "else": { "properties": { "name": false } }
+        }
+      ]
+    }
+  }
+}

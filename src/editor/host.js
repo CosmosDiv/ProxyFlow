@@ -1,0 +1,378 @@
+// Sub-Store Files script for an explicitly installed, private workspace.
+const name = $file?.name;
+const { outputFile, snapshotFile } = $arguments ?? {};
+const validName = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(value);
+if (![name, outputFile, snapshotFile].every(validName) || new Set([name, outputFile, snapshotFile]).size !== 3) {
+  throw new Error('E_EDITOR_HOST_ARGUMENT');
+}
+
+const request = $options?._req;
+const query = Object.entries(request?.query ?? {}).filter(([key, value]) => key !== 'share' || value !== 'true');
+const runStatus = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'status';
+const engineBinding = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'binding';
+const repairActionHeader = String(request?.headers?.['x-proxyflow-action'] ?? request?.headers?.['X-ProxyFlow-Action'] ?? '').toLowerCase();
+const engineRepair = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'repair' && repairActionHeader === 'repair';
+if (request?.method !== 'GET' || request.params?.name !== name ||
+    !request.path?.endsWith('/api/file/' + name) ||
+    (!engineBinding && !engineRepair && !runStatus && query.length > 0)) {
+  throw new Error('E_EDITOR_HOST_ROUTE');
+}
+const createHash = typeof process === 'object' && process.getBuiltinModule?.('node:crypto')?.createHash;
+const html = typeof $content === 'string' ? $content.trim() : '';
+if (!createHash || createHash('sha256').update(html).digest('hex') !== '__EDITOR_DIGEST__') {
+  throw new Error('E_EDITOR_HOST_CONTENT');
+}
+
+const marker = 'id="online-config">null</script>';
+$content = runStatus ? '' : html.replace(marker, 'id="online-config">' + JSON.stringify({ outputFile, snapshotFile, engineBinding: true, runStatus: true }) + '</script>');
+$options._res = { headers: {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Content-Disposition': 'inline',
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; script-src __EDITOR_SCRIPT_DIGESTS__; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+} };
+
+function summarizeRun(rawRunState) {
+  return rawRunState && typeof rawRunState === 'object'
+    ? {
+      running: Boolean(rawRunState.running),
+      kind: typeof rawRunState.kind === 'string' ? rawRunState.kind.slice(0, 16) : '',
+      phase: typeof rawRunState.phase === 'string' ? rawRunState.phase.slice(0, 24) : '',
+      done: Number.isInteger(rawRunState.done) ? rawRunState.done : 0,
+      total: Number.isInteger(rawRunState.total) ? rawRunState.total : 0,
+      startedAt: Number.isFinite(rawRunState.startedAt) ? rawRunState.startedAt : null,
+      updatedAt: Number.isFinite(rawRunState.updatedAt) ? rawRunState.updatedAt : null,
+      finishedAt: Number.isFinite(rawRunState.finishedAt) ? rawRunState.finishedAt : null,
+      ok: typeof rawRunState.ok === 'boolean' ? rawRunState.ok : null,
+      requestId: typeof rawRunState.requestId === 'string' ? rawRunState.requestId.slice(0, 64) : '',
+      errorCode: typeof rawRunState.errorCode === 'string' ? rawRunState.errorCode.slice(0, 64) : '',
+      logs: Array.isArray(rawRunState.logs)
+        ? rawRunState.logs.slice(-25).filter(l => l && typeof l.text === 'string').map(l => ({
+          t: Number.isFinite(l.t) ? l.t : 0,
+          text: l.text.slice(0, 160),
+        }))
+        : [],
+    }
+    : null;
+}
+
+if (runStatus) {
+  const requestId = request.headers?.['x-proxyflow-request-id'];
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestId)) {
+    throw new Error('E_EDITOR_HOST_ROUTE');
+  }
+  const output = ($substore.read('files') ?? []).find(file => file.name === outputFile);
+  const { collection, profileId } = output?.process?.[0]?.args?.arguments ?? {};
+  const state = globalThis.__pwRunsByRequest?.get(JSON.stringify([collection, outputFile, requestId]));
+  const results = state?.kind === 'inspect' ? globalThis.__pwLastInspectResult : globalThis.__pwLastGenResult;
+  const result = state && results?.get(`${profileId}:${outputFile}:${requestId}`);
+  $content = JSON.stringify({
+    collection,
+    outputFile,
+    uptimeMs: Math.floor(process.uptime() * 1000),
+    runState: summarizeRun(state),
+    resultReady: Boolean(result && Date.now() - result.finishedAt <= 10 * 60 * 1000),
+  });
+  $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
+} else if (engineBinding || engineRepair) {
+  const allFiles = $substore.read('files') ?? [];
+  const output = allFiles.find(file => file.name === outputFile);
+  const outArgs = output?.process?.[0]?.args?.arguments ?? {};
+  const collection = outArgs.collection;
+  const activePolicyFile = outArgs.policyFile;
+  const allCollections = $substore.read('collections') ?? [];
+  const colIndex = allCollections.findIndex(item => item?.name === collection);
+  const group = colIndex >= 0 ? allCollections[colIndex] : null;
+  const allScriptOperators = Array.isArray(group?.process) ? group.process.filter(op => op && op.type === 'Script Operator') : [];
+  const operators = allScriptOperators.filter(op => !op.disabled);
+  const UrlCtor = typeof URL === 'function' ? URL : process.getBuiltinModule?.('node:url')?.URL;
+  // Recognize both local inline scripts (`mode: 'script'`) and remote URL scripts (`mode: 'link'`).
+  // Never expose remote URLs, hosts, or query tokens in the response; emit only safe enums (`engineMode`, `engineLinkPinned`).
+  const LOCAL_BANNER_RE = /^\/\/ ProxyFlow (Unified Pipeline|NodeForm|IPLens) v/;
+  const LINK_FILE_RE = /(?:^|\/)(proxyflow-pipeline|iplens|nodeform)(?:[-_.][A-Za-z0-9.-]+)?\.m?js$/i;
+  const PINNED_REF_PATTERNS = [
+    /\/releases\/download\/[^/]+\//i,
+    /\/refs\/tags\/[^/]+\//i,
+    /@v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\/|$)/i,
+    /\/v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\//i,
+    /@[0-9a-f]{40}(?:\/|$)/i,
+    /\/[0-9a-f]{40}\//i,
+  ];
+  const MUTABLE_REF_PATTERNS = [
+    /\/refs\/heads\/[^/]+\//i,
+    /\/(?:main|master|dev|develop|beta|next|latest)\//i,
+    /@(?:main|master|dev|develop|beta|next|latest)(?:\/|$)/i,
+    /\/releases\/latest\/download\//i,
+  ];
+  const extractLinkPath = rawUrl => {
+    if (typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 2048 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return '';
+    try {
+      const u = new UrlCtor(trimmed.split('#')[0]);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      const rawPath = decodeURIComponent(u.pathname || '');
+      const nested = rawPath.match(/^\/https?:\/\/[^/]+(\/.*)$/i);
+      return nested ? nested[1] : rawPath;
+    } catch { return ''; }
+  };
+  const classifyEngineOp = op => {
+    const mode = op.args?.mode;
+    const content = typeof op.args?.content === 'string' ? op.args.content : '';
+    if (mode === 'script') {
+      const m = content.trimStart().match(LOCAL_BANNER_RE);
+      return m ? { mode: 'script', pinned: true } : null;
+    }
+    if (mode === 'link') {
+      const path = extractLinkPath(content);
+      if (!path) return null;
+      const matched = LINK_FILE_RE.test(path) ||
+        Boolean(activePolicyFile && op.args?.arguments?.policyFile?.trim?.() === activePolicyFile);
+      if (!matched) return null;
+      const pinned = MUTABLE_REF_PATTERNS.some(re => re.test(path))
+        ? false
+        : (PINNED_REF_PATTERNS.some(re => re.test(path)) ? true : null);
+      return { mode: 'link', pinned };
+    }
+    return null;
+  };
+  const classifiedOps = operators.map(op => ({ op, info: classifyEngineOp(op) })).filter(x => x.info);
+  const engineOps = classifiedOps.map(x => x.op);
+  const disabledEngineOps = allScriptOperators
+    .filter(op => op.disabled && classifyEngineOp(op));
+  const opBackupKey = collection ? `pw.engine-op-backup.v1:${collection}` : '';
+  const normalizeEngineOp = op => ({
+    ...JSON.parse(JSON.stringify(op)),
+    id: (typeof op?.id === 'string' && op.id.trim()) ? op.id.trim() : 'pw-op-engine-pipeline',
+    customName: (typeof op?.customName === 'string' && op.customName.trim()) ? op.customName.trim() : 'ProxyFlow 命名与检测引擎',
+    disabled: false,
+  });
+  const boundToPolicy = op => Boolean(activePolicyFile && op?.args?.arguments?.policyFile === activePolicyFile);
+  const digestOp = op => createHash('sha256').update(JSON.stringify(op)).digest('hex');
+  if (engineOps.length === 1 && boundToPolicy(engineOps[0]) && opBackupKey && typeof $substore.write === 'function') {
+    try {
+      const normalized = normalizeEngineOp(engineOps[0]);
+      const digest = digestOp(normalized);
+      const prevBackup = $substore.read(opBackupKey);
+      if (!prevBackup || prevBackup.digest !== digest) {
+        $substore.write({ digest, savedAt: Date.now(), operator: normalized }, opBackupKey);
+      }
+    } catch { /* never break binding read if backup persistence fails */ }
+  }
+  const storedBackup = opBackupKey ? $substore.read(opBackupKey) : null;
+  const backup = storedBackup?.operator;
+  const validBackupOp = backup?.type === 'Script Operator' && boundToPolicy(backup) &&
+    classifyEngineOp(backup) && digestOp(backup) === storedBackup.digest ? normalizeEngineOp(backup) : null;
+  const repairReason = engineOps.length ? '' : disabledEngineOps.length
+    ? (disabledEngineOps.length === 1 && boundToPolicy(disabledEngineOps[0]) ? 'disabled' : '')
+    : (validBackupOp ? 'backup' : '');
+  const canRepairEngine = Boolean(group && repairReason);
+
+  if (engineRepair) {
+    if (!group || typeof $substore.write !== 'function') {
+      throw new Error('E_ENGINE_REPAIR_UNAVAILABLE');
+    }
+    const currentProcess = Array.isArray(group.process) ? group.process : [];
+    const defaultQuickSetting = {
+      type: 'Quick Setting Operator',
+      args: {
+        useless: 'DISABLED', udp: 'DEFAULT', scert: 'DEFAULT', tfo: 'DEFAULT',
+        'vmess aead': 'DEFAULT', reuse: 'DEFAULT', 'block-quic': 'DEFAULT',
+        ecn: 'DEFAULT', 'ip-version': 'DEFAULT', arguments: {},
+      },
+    };
+    let nextProcess = null;
+    let modeUsed = 'noop';
+    if (engineOps.length > 0) {
+      if (engineOps.length !== 1 || !boundToPolicy(engineOps[0])) throw new Error('E_ENGINE_REPAIR_UNAVAILABLE');
+      modeUsed = 'already-healthy';
+    } else if (repairReason === 'disabled') {
+      const quick = currentProcess.find(op => op?.type === 'Quick Setting Operator');
+      nextProcess = [quick || defaultQuickSetting, ...currentProcess.filter(op => op !== quick)
+        .map(op => op === disabledEngineOps[0] ? normalizeEngineOp(op) : op)];
+      modeUsed = 're-enabled';
+    } else if (repairReason === 'backup') {
+      const quickOp = currentProcess.find(op => op?.type === 'Quick Setting Operator') || defaultQuickSetting;
+      const otherOps = currentProcess.filter(op => {
+        if (!op || op.type === 'Quick Setting Operator') return false;
+        if (op.type === 'Script Operator') {
+          const emptyWiped = !op.args || typeof op.args.content !== 'string' || !op.args.content.trim();
+          if (emptyWiped || op.id === validBackupOp.id) return false;
+        }
+        return true;
+      });
+      nextProcess = [quickOp, validBackupOp, ...otherOps];
+      modeUsed = 'restored-backup';
+    } else {
+      throw new Error('E_ENGINE_REPAIR_UNAVAILABLE');
+    }
+    if (nextProcess) {
+      const nextCollections = allCollections.slice();
+      nextCollections[colIndex] = { ...group, process: nextProcess };
+      if ($substore.write(nextCollections, 'collections') === false ||
+          JSON.stringify($substore.read('collections')?.[colIndex]) !== JSON.stringify(nextCollections[colIndex])) {
+        throw new Error('E_ENGINE_REPAIR_UNAVAILABLE');
+      }
+    }
+    $content = JSON.stringify({
+      ok: true,
+      repaired: modeUsed !== 'already-healthy',
+      mode: modeUsed,
+      collection,
+      subscriptionsCount: Array.isArray(group.subscriptions) ? group.subscriptions.length : 0,
+    });
+    $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
+  } else {
+  const modeSet = new Set(classifiedOps.map(x => x.info.mode));
+  const engineMode = modeSet.size === 0 ? 'none' : (modeSet.size === 1 ? [...modeSet][0] : 'mixed');
+  const linkInfos = classifiedOps.filter(x => x.info.mode === 'link').map(x => x.info);
+  const engineLinkPinned = linkInfos.length === 0
+    ? null
+    : (linkInfos.some(x => x.pinned === false) ? false : (linkInfos.every(x => x.pinned === true) ? true : null));
+  const secretNames = [...new Set(engineOps.map(op => op.args?.arguments?.secretsFile?.trim?.()).filter(Boolean))];
+  const reserved = new Set([name, outputFile, snapshotFile, ...secretNames]);
+  const names = new Set(engineOps.map(op => op.args?.arguments?.configFile?.trim?.()).filter(Boolean));
+  const [candidate] = names;
+  const configFile = !group || names.size > 1 || (candidate && (!validName(candidate) || reserved.has(candidate)))
+    ? null : candidate ?? '';
+  const usesPolicyEngine = Boolean(activePolicyFile && engineOps.some(op =>
+    op.args.arguments?.policyFile?.trim?.() === activePolicyFile ||
+    op.args.arguments?.configFile?.trim?.() === activePolicyFile));
+
+  // Inspect configured official API sources strictly server-side; never expose key values or secret file names.
+  const KNOWN_PROVIDERS = new Set([
+    'scamalytics', 'abuseipdb', 'proxycheck', 'ipapi', 'maxmind', 'iphub', 'ipinfo',
+    'ip2location', 'iplocate', 'ipdata', 'vpnapi', 'otx', 'ipqs', 'abstract', 'virustotal',
+  ]);
+  const REQ_FIELDS = {
+    scamalytics: ['api_key', 'username', 'node'],
+    maxmind: ['account_id', 'license_key'],
+    ipinfo: ['access_token'],
+    abstract: ['api_key', 'product'],
+  };
+  const NOTIFY_MODES = new Set(['alerts', 'always', 'errors', 'off']);
+  const validCred = v => typeof v === 'string' && v.length > 0 && v.length <= 4096 &&
+    v === v.trim() && !/^FILL_/i.test(v) && !/[\x00-\x1f\x7f]/.test(v);
+  const normalizeBarkUrl = raw => {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed.length > 512 || /[\s\x00-\x1f\x7f]/.test(trimmed) || /^FILL_/i.test(trimmed)) return '';
+    try {
+      const u = new UrlCtor(trimmed);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      const p = u.pathname.replace(/^\/+|\/+$/g, '');
+      return u.hostname && p ? `${u.origin}/${p}` : '';
+    } catch { return ''; }
+  };
+  const BufferCtor = typeof Buffer === 'function' ? Buffer : process.getBuiltinModule?.('node:buffer')?.Buffer;
+  const decodeSecretsEnvelope = parsed => {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { providers: {}, notify: {} };
+    if (parsed.format) {
+      if (parsed.format !== 'proxyflow-secrets-aes-gcm-v1') return { providers: {}, notify: {} };
+      const args = engineOps.find(op => op.args.arguments?.secretsFile === secretNames[0])?.args.arguments;
+      const crypto = process.getBuiltinModule('node:crypto');
+      const decode = s => BufferCtor.from(s, 'base64');
+      const bytes = decode(parsed.payload);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', decode(args.secretsKey), decode(parsed.nonce));
+      decipher.setAuthTag(bytes.subarray(-16));
+      const plain = BufferCtor.concat([decipher.update(bytes.subarray(0, -16)), decipher.final()]);
+      const obj = JSON.parse(plain.toString('utf8'));
+      return {
+        providers: obj.providers && typeof obj.providers === 'object' && !Array.isArray(obj.providers) ? obj.providers : {},
+        notify: obj.notify && typeof obj.notify === 'object' && !Array.isArray(obj.notify) ? obj.notify : {},
+      };
+    }
+    return {
+      providers: parsed.providers && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers) ? parsed.providers : parsed,
+      notify: parsed.notify && typeof parsed.notify === 'object' && !Array.isArray(parsed.notify) ? parsed.notify : {},
+    };
+  };
+
+  const secretsFileBound = secretNames.length === 1;
+  let hasSecretsFile = false;
+  const configuredApis = new Set();
+  const incompleteApis = {};
+  let resolvedBark = null;
+  for (const sName of secretNames) {
+    const fileRec = allFiles.find(f => f.name === sName);
+    if (!fileRec || typeof fileRec.content !== 'string' || !fileRec.content.trim()) continue;
+    hasSecretsFile = true;
+    try {
+      const { providers: prov, notify: rawNotify } = decodeSecretsEnvelope(JSON.parse(fileRec.content));
+      const barkUrl = normalizeBarkUrl(rawNotify?.bark?.url);
+      if (barkUrl) {
+        const barkMode = NOTIFY_MODES.has(rawNotify?.bark?.mode) ? rawNotify.bark.mode : 'alerts';
+        resolvedBark = { url: barkUrl, mode: barkMode, host: new UrlCtor(barkUrl).host };
+      }
+      if (prov && typeof prov === 'object' && !Array.isArray(prov)) {
+        for (const [rawKey, v] of Object.entries(prov)) {
+          const id = String(rawKey || '').trim().toLowerCase().replace(/_api$/, '');
+          if (!KNOWN_PROVIDERS.has(id) || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+          const entry = {};
+          for (const [fk, fv] of Object.entries(v)) {
+            if (typeof fv === 'string' && fv.trim()) entry[fk] = fv.trim();
+          }
+          if (!Object.keys(entry).length) continue;
+          if (id === 'abstract' && entry.api_key && !entry.product) entry.product = 'ip_intelligence';
+          if (id === 'scamalytics' && entry.api_key && entry.username && !entry.node) entry.node = 'api11';
+          const req = REQ_FIELDS[id] || ['api_key'];
+          const missing = [];
+          for (const fk of req) {
+            const val = entry[fk];
+            if (!validCred(val)) missing.push(fk);
+            else if (id === 'scamalytics' && fk === 'node' && !['api11', 'api12'].includes(val)) missing.push('node');
+            else if (id === 'scamalytics' && fk === 'username' && !/^[A-Za-z0-9_.@+-]+$/.test(val)) missing.push('username');
+            else if (id === 'maxmind' && fk === 'account_id' && !/^\d+$/.test(val)) missing.push('account_id');
+            else if (id === 'abstract' && fk === 'product' && val !== 'ip_intelligence') missing.push('product');
+          }
+          if (!missing.length) {
+            configuredApis.add(id);
+            delete incompleteApis[id];
+          } else if (!configuredApis.has(id)) {
+            incompleteApis[id] = missing;
+          }
+        }
+      }
+    } catch { /* ignore malformed secrets file in metadata summary */ }
+  }
+
+  const requestedRun = request.headers?.['x-proxyflow-request-id'];
+  const rawRunState = requestedRun
+    ? globalThis.__pwRunsByRequest?.get(JSON.stringify([collection, outputFile, requestedRun]))
+    : globalThis.__pwRunState?.get(collection);
+  const runState = summarizeRun(rawRunState);
+  const rawInspectState = !requestedRun && globalThis.__pwInspectState instanceof Map
+    ? globalThis.__pwInspectState.get(collection) : null;
+  const inspectState = rawInspectState && typeof rawInspectState === 'object'
+    ? {
+      running: Boolean(rawInspectState.running),
+      startedAt: Number.isFinite(rawInspectState.startedAt) ? rawInspectState.startedAt : null,
+      finishedAt: Number.isFinite(rawInspectState.finishedAt) ? rawInspectState.finishedAt : null,
+      ok: typeof rawInspectState.ok === 'boolean' ? rawInspectState.ok : null,
+    }
+    : null;
+
+  $content = JSON.stringify({
+    collection,
+    configFile,
+    hasEngineOperator: engineOps.length > 0,
+    ...(canRepairEngine ? { canRepairEngine: true, repairReason } : {}),
+    engineMode,
+    engineLinkPinned,
+    usesPolicyEngine,
+    hasSecretsFile,
+    secretsFileBound,
+    configuredApiCount: configuredApis.size,
+    configuredApis: [...configuredApis].sort(),
+    incompleteApis,
+    notify: resolvedBark
+      ? { barkConfigured: true, barkMode: resolvedBark.mode, barkHost: resolvedBark.host }
+      : { barkConfigured: false, barkMode: 'alerts', barkHost: '' },
+    ...(runState ? { runState } : {}),
+    ...(inspectState ? { inspectState } : {}),
+  });
+  $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
+  }
+}

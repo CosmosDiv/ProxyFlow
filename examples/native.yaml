@@ -1,0 +1,13 @@
+mode: rule
+mixed-port: 7890
+allow-lan: false
+log-level: warning
+proxies: []
+proxy-groups:
+  - name: Native Pool
+    type: select
+    include-all-proxies: true
+    empty-fallback: REJECT
+rules:
+  - MATCH,Native Pool
+  - MATCH,REJECT

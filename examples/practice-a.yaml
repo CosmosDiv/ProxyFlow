@@ -1,0 +1,5 @@
+proxies:
+  - name: Example A
+    type: socks5
+    server: 192.0.2.11
+    port: 1080
