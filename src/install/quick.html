@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>安装 ProxyFlow</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--bg:#f5f7fb;--paper:white;--text:#192538;--muted:#53657c;--line:#dce3ed;--blue:#184fc5;--tint:#eff5ff;--warn:#af351a;--good:#04745e}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,sans-serif;overflow-wrap:anywhere;accent-color:#245fdb}
+main{max-width:700px;padding:30px 18px 60px;margin:auto}
+header,.row,.actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header strong{letter-spacing:-.6px;font-size:20px}
+header strong:before{content:"";display:inline-block;width:13px;height:13px;border:4px solid #2563eb;border-radius:5px;margin-right:9px;vertical-align:-2px}
+h1{font-size:26px;line-height:1.35;margin:28px 0 6px}
+h2{font-size:17px;margin:0}p{margin:6px 0 14px;color:var(--muted)}
+section{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:20px;margin:18px 0}
+fieldset{padding:0;border:0;margin:0;min-width:0}
+button,input,select,textarea,a{font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:var(--paper);color:inherit}
+button,summary,a{cursor:pointer;font-weight:600}button:hover,a:hover{border-color:#6195ed}
+textarea,select,input:not([type=checkbox]){display:block;width:100%;margin:7px 0}input[type=checkbox]{margin:0 10px 0 0;width:17px;height:17px;flex:none}
+:focus-visible{outline:3px solid #70a1fa;outline-offset:1px}
+small,#count,.link,summary{font-size:14px;color:var(--muted)}
+.link{border:0;background:none;color:var(--blue);padding:6px 2px}
+.primary{background:#2058d0;color:white;border:0;padding:11px 22px;text-decoration:none;display:inline-block;text-align:center}
+:disabled{cursor:default;opacity:.55}
+#sources{max-height:240px;overflow:auto;margin-top:6px}
+#sources .source-row{display:flex;align-items:center;border-top:1px solid var(--line)}
+#sources button{flex:none;color:var(--warn);padding:9px}
+#sources label{flex:1;min-width:0;overflow-wrap:anywhere;display:flex;align-items:center;padding:10px 8px;cursor:pointer}
+#sources label:has(:checked){background:var(--tint);color:var(--blue)}
+details{border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+summary{color:var(--blue)}details p{font-size:14px;margin-bottom:6px}
+#state{margin:4px 0 14px;font-weight:600;color:var(--blue)}#state.error{color:var(--warn)}#state.ok{color:var(--good)}
+progress{width:100%;height:8px}#summary{font-size:14px}
+[hidden]{display:none!important}
+@media(max-width:500px){main{padding:18px 12px 40px}section{padding:14px}.primary{width:100%}}
+@media(prefers-color-scheme:dark){:root{--bg:#10151e;--paper:#1b2330;--text:#e4ebf7;--muted:#b4c1d5;--line:#354257;--blue:#93bcff;--tint:#213553;--warn:#ffac94;--good:#62dbc0}}
+</style>
+<main>
+<header><strong>ProxyFlow</strong><small>快捷安装 · v__VERSION__</small></header>
+<h1 id="title">选择要使用的订阅</h1>
+<p id="intro">勾选要合并的订阅。安装时会新建组合订阅和工作区文件，保留原有订阅和设置。</p>
+<fieldset id="controls" disabled>
+<section id="selection">
+<div class="row"><h2>订阅来源</h2><span id="count"></span></div>
+<div id="sources"></div>
+<small id="removeStatus" role="status"></small>
+<div class="row"><button id="toggle" class="link">全选</button><button id="refresh" class="link">重新读取</button></div>
+<details id="addSource"><summary>＋ 添加订阅（可连续添加多个）</summary>
+<p>保存后自动勾选，可继续添加。本页新加的订阅可以移到「已归档」。</p>
+<label>来源类型<select id="sourceType"><option value="remote">远程订阅链接</option><option value="local">本地节点内容</option></select></label>
+<label>订阅名称<input id="sourceName" maxlength="64" autocomplete="off" placeholder="例如 家用线路"></label>
+<div id="remoteFields">
+<label>订阅链接<input id="sourceUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…"></label>
+<label id="cacheOption"><input id="optimistic" type="checkbox" aria-describedby="cacheHint">启用乐观缓存</label>
+<p><small id="cacheHint">适合偶尔超时的订阅。首次下载成功后，刷新时可先用上次的节点，新节点可能要等下次刷新才会出现。</small></p>
+</div>
+<label id="localFields" hidden>节点内容<textarea id="sourceContent" rows="5" autocomplete="off" spellcheck="false" placeholder="粘贴节点分享链接（每行一条）或含 proxies 的 YAML"></textarea></label>
+<button id="add" type="button">保存并勾选</button>
+<p role="status" id="addStatus"></p>
+</details>
+</section>
+<section>
+<h2 id="target">ProxyFlow-Collection</h2>
+<p id="summary">将新建 1 个组合订阅和 6 个文件。默认开启节点重命名，关闭 IP 检测。主订阅采用 YYDS Mini 适配模板。混合端口为 7893，开启 Fake-IP DNS 和流量嗅探，默认关闭 TUN。<br>首次运行 Mihomo 需联网下载规则集和 Zashboard。面板仅限本机，无需密钥。<br><code>http://127.0.0.1:9090/ui/zashboard/</code></p>
+
+<details id="advanced"><summary>更换工作区前缀</summary>
+<p>前缀用于区分工作区。最多 48 个字符，可用英文字母、数字、短横线和下划线，首位须为字母或数字。</p>
+<label>工作区前缀<input id="prefix" value="ProxyFlow" maxlength="48" spellcheck="false" autocomplete="off" aria-describedby="prefixHint"></label>
+<small id="prefixHint" aria-live="polite"></small>
+</details>
+</section>
+<details id="package"><summary id="mode">改用本地安装包</summary>
+<p>选择与安装程序同一版本的 ProxyFlow-Offline.pfpack，无需从 GitHub 下载程序。</p>
+<label>选择离线安装包<input type="file" id="local" accept=".pfpack"></label>
+<button class="link" id="reset" hidden>改用在线下载</button>
+</details>
+</fieldset>
+<section>
+<div role="status" id="state">正在读取订阅…</div>
+<progress id="progress" hidden></progress>
+<div class="actions">
+<small id="note">确认后校验程序，再逐项创建和核对。</small>
+<button id="retry" hidden>重试连接</button>
+<button class="primary" id="install" disabled>在线安装</button>
+<a class="primary" id="open" hidden>进入工作台</a>
+</div>
+<p id="cleanup" hidden>请回到 Sub-Store「文件」刷新列表。确认工作台可用后，可以删除刚导入的「ProxyFlow 安装程序」。请保留其余工作区文件。</p>
+</section>
+<small>已有工作区请从「系统设置 → 版本与升级」更新。安装链接和工作台链接均为管理入口，请勿分享。</small>
+</main>
+<!-- SCRIPT -->
+</html>

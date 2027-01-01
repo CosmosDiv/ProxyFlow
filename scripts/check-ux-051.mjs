@@ -54,7 +54,7 @@ try {
     mkNode('6', '🟢 🇦🇺 AU 01', { country: 'AU', sourceId: 'SubC', grade: 'clean', riskScore: 6 }),
     mkNode('7', '🇭🇰 HK 三网各自优化', {
       country: null, regionCode: 'HK', sourceId: 'SubB', grade: 'unknown', riskScore: null,
-      detection: { status: 'failed', provider: 'iplens', path: 'direct', errorReason: 'timeout' },
+      detection: { status: 'failed', provider: 'iplens', path: 'direct', errorReason: 'timeout', ipv4Error: 'timeout', ipv6Error: 'tls' },
     }),
     mkNode('8', '🇭🇰 HK 移动v6 率-15日重置 IPv6 1.5x', { country: 'HK', sourceId: 'SubB', grade: 'clean', riskScore: 15 }),
     mkNode('9', '🇭🇰 HK K CDN 防失联 0.8x', { country: 'HK', sourceId: 'SubA', grade: 'moderate', riskScore: 30 }),
@@ -129,20 +129,34 @@ try {
   const gradeOrder = await page.locator('.sidelist .navitem').evaluateAll(els => els.map(el => el.getAttribute('aria-label')));
   assert.ok(gradeOrder[0].includes('上海中转'), `lowest risk clean node should sort first in grade mode, got: ${gradeOrder[0]}`);
 
-  // 2.5) Sub-Store cache/log shortcut card in Sources navigates directly into unified 系统设置 -> 使用指南 tab
+  // Optional setup belongs in Settings, away from normal node refresh.
   await page.locator('[role="tab"][data-act="node-sub"][data-id="sources"]').click();
-  const guide = page.locator('[data-testid="substore-cache-log-guide"]');
-  await guide.waitFor();
-  await guide.locator('[data-act="ops-open"][data-id="guide"]').click();
-  const cacheTab = page.locator('[data-testid="ops-tab-cache"]');
-  await cacheTab.waitFor();
-  const guideText = await cacheTab.innerText();
-  assert.match(guideText, /14400/);
+  assert.equal(await page.locator('[data-testid="substore-cache-log-guide"]').count(), 0);
+  await page.locator('[data-testid="sidebar-settings-btn"]').click();
+  await page.locator('[data-act="settings-tab"][data-id="guide"]').click();
+  const guide = page.locator('[data-testid="ops-tab-cache"]');
+  assert.match(await guide.innerText(), /默认设置.*IP 检测缓存/);
+  assert.equal(await guide.locator('details').evaluate(el => el.open), false);
+  await guide.locator('summary').click();
+  const guideText = await guide.innerText();
+  assert.match(guideText, /15000/);
+  assert.match(guideText, /下次刷新/);
   assert.match(guideText, /#cacheKey/);
-  assert.match(guideText, /logsMaxCount/);
+  assert.match(guideText, /200/);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 800 });
+  for (const tab of ['guide', 'schedule']) {
+    await page.locator(`[data-act="settings-tab"][data-id="${tab}"]`).click();
+    if (tab === 'guide' && !(await guide.locator('details').evaluate(el => el.open))) await guide.locator('summary').click();
+    const overflow = await page.locator('.workspace-main').evaluate(el => el.scrollWidth - el.clientWidth);
+    assert.ok(overflow <= 1, tab + ' overflow by ' + overflow);
+  }
+  await page.locator('[data-act="settings-tab"][data-id="guide"]').click();
+  assert.ok(await page.locator('.guide-body:visible').first().evaluate(el => el.clientWidth > 180));
+  await page.setViewportSize(desktop);
   await page.locator('[data-act="view"][data-id="node"]').click();
 
-  // 2.6) Zero-rated snapshot + strict clean-moderate filter triggers clear banner with one-click relax
+  // 2.6) Inspecting ungraded nodes must not relax the saved filter.
   const unratedDraft = structuredClone(draftObj);
   unratedDraft.policy.workbench.globalRule = {
     op: 'and',
@@ -171,9 +185,14 @@ try {
   await pZero.locator('[data-act="view"][data-id="node"]').click();
   const zeroBanner = pZero.locator('[data-testid="zero-rated-filter-banner"]');
   await zeroBanner.waitFor();
-  await pZero.locator('[data-act="quick-relax-quality"]').click();
-  assert.equal(await zeroBanner.count(), 0, 'one-click relax should clear zero-rated lockout');
-  assert.equal(await pZero.locator('.sidelist .navitem').count(), 9, 'all 9 non-notice nodes become available after relaxing');
+  assert.equal(await pZero.locator('[data-act="quick-relax-quality"]').count(), 0);
+  await zeroBanner.locator('[data-act="browse-excluded-source"]').click();
+  assert.equal(await pZero.locator('.sidelist .navitem').count(), 9);
+  await zeroBanner.locator('[data-act="node-sub-open"]').click();
+  assert.equal(await pZero.locator('[data-act="f-quality-preset"][data-id="clean-moderate"]').getAttribute('aria-checked'), 'true');
+  await pZero.locator('[data-act="f-quality-preset"][data-id="none"]').click();
+  await pZero.locator('[data-act="f-apply"][data-id="global"]').click();
+  assert.equal(await zeroBanner.count(), 0);
   await ctxZero.close();
 
   // 2.7) Global filter allowlist: allow an excluded elevated node while keeping its real rating, then revoke in Filter tab
@@ -200,9 +219,9 @@ try {
   await pAllow.locator('[data-act="view"][data-id="node"]').click();
   // Pre-emptive allowlist on a currently retained node (US LA, moderate): exempt before score ever fluctuates
   await pAllow.locator('.sidelist button', { hasText: 'US LA' }).click();
-  await pAllow.locator('.prop-grid [data-act="toggle-global-allow"]', { hasText: '豁免全局排除' }).click();
+  await pAllow.locator('.prop-grid [data-act="toggle-global-allow"]', { hasText: '跳过全局筛选' }).click();
   await pAllow.locator('[data-testid="global-allow-banner"]').waitFor();
-  assert.match(await pAllow.locator('[data-testid="global-allow-banner"]').innerText(), /已豁免全局排除/);
+  assert.match(await pAllow.locator('[data-testid="global-allow-banner"]').innerText(), /已跳过全局筛选/);
   // Also allow an already-excluded elevated node (HK 2 IPLC) while keeping its real rating
   await pAllow.locator('[data-act="togglefiltered"]').click();
   await pAllow.locator('.sidelist button', { hasText: 'HK 2 IPLC' }).click();
@@ -348,6 +367,7 @@ try {
   await page.locator('[data-testid="engine-source-aliases-panel"]').waitFor();
   await page.locator('input[data-field="eng-nf-src-alias:SubA"]').fill('DMIT');
   assert.match(await page.locator('[data-testid="engine-naming-preview"]').innerText(), /\[DMIT\]/);
+  await page.locator('.engine-preview-wrap').scrollIntoViewIfNeeded();
   const origHeaderTopmost = await page.evaluate(() => {
     const wrap = document.querySelector('.engine-preview-wrap');
     if (!wrap) return false;
@@ -396,17 +416,15 @@ try {
   await page.locator('[data-act="node-role-normal"]').click();
   assert.equal(await page.locator('[data-testid="front-no-group-banner"]').count(), 0);
 
-  // Shortcut card in Node -> Sources also opens Ops Center directly
+  // Sources do not prompt for optional settings.
   await page.locator('[data-act="view"][data-id="node"]').click();
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="sources"]').click();
-  await page.locator('[data-testid="substore-cache-log-guide"]').waitFor();
+  assert.equal(await page.locator('[data-testid="substore-cache-log-guide"]').count(), 0);
 
-  // 2. Global filter strict preset -> default-off allowFailed checkbox + context-aware IP report
+  // 2. Global filter pure 4-tier quality presets (zero conflicting sub-checkboxes) + context-aware IP report
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="filter"]').click();
   await page.locator('[data-act="f-quality-preset"][data-id="clean-moderate"]').click();
-  const allowFailedBox = page.locator('input[data-field="f-quality-allow-failed"]');
-  await allowFailedBox.waitFor();
-  assert.equal(await allowFailedBox.isChecked(), false, 'strict allowFailed must default to unchecked');
+  assert.equal(await page.locator('input[data-field^="f-quality-allow-"]').count(), 0, 'redundant retention sub-checkboxes must be removed');
   await page.locator('[data-act="f-apply"][data-id="global"]').click();
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="list"]').click();
   // Ensure excluded nodes are visible and inspect failed node HK 三网各自优化
@@ -417,16 +435,17 @@ try {
   await page.locator('.sidelist button', { hasText: '三网各自优化' }).click();
   const reportText = await page.locator('[data-testid="node-ip-report"]').innerText();
   assert.match(reportText, /失败归类.*连接超时/);
-  assert.match(reportText, /全局筛选开启了严格模式/);
+  assert.match(reportText, /已被全局筛选排除/);
+  assert.match(reportText, /仅排除已知高风险/);
   assert.doesNotMatch(reportText, /此状态不会自动排除节点/);
 
-  // Turn on allowFailed opt-in -> failed node becomes retained!
+  // Switch to lightweight preset 「仅排除已知高风险」 (known-risk) -> failed node becomes retained while high_risk stays excluded!
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="filter"]').click();
-  await page.locator('input[data-field="f-quality-allow-failed"]').check();
+  await page.locator('[data-act="f-quality-preset"][data-id="known-risk"]').click();
   await page.locator('[data-act="f-apply"][data-id="global"]').click();
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="list"]').click();
   await page.locator('.sidelist button', { hasText: '三网各自优化' }).click();
-  assert.equal(await page.locator('[data-testid="global-excluded-banner"]').count(), 0, 'opt-in allowFailed must retain failed node');
+  assert.equal(await page.locator('[data-testid="global-excluded-banner"]').count(), 0, 'known-risk preset must retain failed node');
   // Disable global filter again so all nodes are available for group sort check
   await page.locator('button[role="tab"][data-act="node-sub"][data-id="filter"]').click();
   await page.locator('[data-act="f-disable"][data-id="global"]').click();
@@ -509,7 +528,7 @@ try {
   await page.locator('.overlay .dialog [data-act="group-apply"]').click();
   await page.locator('.icon-url-summary').waitFor();
 
-  // ux066 + ux070: Export portable clean template YAML from Output -> 备份与迁移 tab (strips all private nodes & credentials)
+  // ux066 + ux070: Export portable clean template YAML from Output -> 备份与迁移 tab (removes the node list and warns about retained template credentials)
   await page.locator('[data-act="view"][data-id="output"]').click();
   await page.locator('[data-act="output-tab"][data-id="backup"]').click();
   const [portableDownload] = await Promise.all([
@@ -733,6 +752,7 @@ try {
   let inspectFetchHits = 0;
   let mockHasEngineOp = false;
   let engineRepairHits = 0;
+  let apiTests = 0;
 
   const outFileRecord = {
     name: 'Out-051', source: 'local', content: '',
@@ -829,6 +849,14 @@ try {
         return res.end(JSON.stringify({ collection: 'Col-051', outputFile: 'Out-051', uptimeMs: statusUptimeMs,
           runState, resultReady: Boolean(runState?.ok && !runState.running) }));
       }
+      if (u.searchParams.get('pwEngine') === 'test-api') {
+        assert.equal(req.headers['x-proxyflow-action'], 'test-api');
+        assert.equal(req.headers['x-proxyflow-provider'], 'abuseipdb');
+        apiTests++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ collection: 'Col-051', configuredApis: ['abuseipdb'], secretsFileBound: true,
+          testResult: 'parsed', apiUsage: { abuseipdb: { used: 2, cap: 800 } } }));
+      }
       if (u.searchParams.get('pwEngine') === 'binding') {
         if (failNextBindingOnce) {
           failNextBindingOnce = false;
@@ -842,7 +870,8 @@ try {
           collection: 'Col-051', configFile: '', hasEngineOperator: mockHasEngineOp,
           canRepairEngine: !mockHasEngineOp, repairReason: mockHasEngineOp ? '' : 'backup',
           engineMode: mockHasEngineOp ? 'script' : 'none', usesPolicyEngine: mockHasEngineOp,
-          hasSecretsFile: false, secretsFileBound: false, configuredApiCount: 0, configuredApis: [], incompleteApis: {},
+          hasSecretsFile: true, secretsFileBound: true, configuredApiCount: 1, configuredApis: ['abuseipdb'], incompleteApis: {},
+          apiUsage: { abuseipdb: { used: 1, cap: 800 } },
           notify: { barkConfigured: true, barkMode: 'alerts', barkHost: 'bark.example.invalid' },
           ...(inspectRunState ? { runState: inspectRunState } : {}),
         }));
@@ -979,7 +1008,7 @@ try {
     await p2.locator('[data-act="view"][data-id="node"]').click();
     await p2.locator('[data-testid="missing-engine-op-banner"]').waitFor();
     await p2.locator('[data-act="repair-engine-operator"]').click();
-    await p2.locator('.notice').getByText('已无损恢复组合').waitFor();
+    await p2.locator('.notice').getByText('已恢复组合').waitFor();
     assert.equal(engineRepairHits, 1, '1-click repair must call ?pwEngine=repair with x-proxyflow-action header');
     assert.equal(await p2.locator('[data-testid="missing-engine-op-banner"]').count(), 0, 'red banner must vanish immediately after repair');
 
@@ -1028,6 +1057,22 @@ try {
     assert.equal(testBarkHits, 1);
     await p2.locator('[data-act="view"][data-id="node"]').click();
 
+    await p2.locator('[data-act="view"][data-id="engine"]').click();
+    await p2.locator('[data-act="engine-tab"][data-id="detection"]').click();
+    await p2.locator('[data-act="engine-secrets-open"]').click();
+    const apiCard = p2.locator('[data-sec-provider="abuseipdb"]');
+    await apiCard.getByText('今日调用 1 / 800').waitFor();
+    assert.equal(apiTests, 0);
+    await apiCard.locator('[data-act="sec-test"]').click();
+    await apiCard.getByText(/测试成功/).waitFor();
+    assert.equal(apiTests, 1);
+    assert.match(await apiCard.textContent(), /今日调用 2 \/ 800/);
+    await p2.locator('.modal-close-btn').click();
+    await p2.locator('[data-act="view"][data-id="node"]').click();
+    await p2.locator('[data-act="retry-failed"]').click();
+    await p2.locator('.notice').getByText(/已完成 1 个探测未通节点/).waitFor();
+    assert.deepEqual(inspectQueries.at(-1), { scope: 'node', target: nodes.find(n => n.detection?.status === 'failed').id });
+
     // Verify targeted single-node refresh + exit-only refresh pass exact pwRefresh / pwTarget query params
     await p2.locator('.sidelist button', { hasText: 'US LA' }).click();
     const singleBtn = p2.locator('[data-act="refresh-single-node"]');
@@ -1048,7 +1093,7 @@ try {
     // Live running card appears immediately with timestamped log, then transitions smoothly to calm 524 tracking
     const waitCard = p2.locator('[data-testid="bg-generation-card"]');
     await waitCard.waitFor();
-    await waitCard.getByText('网关等待超时').waitFor();
+    await waitCard.getByText('网页连接已断开，后台可能仍在运行').waitFor();
     assert.equal(generateCount, 1);
 
     // First read-only check before background finishes -> 0 extra generate requests!
@@ -1063,8 +1108,8 @@ try {
     await waitCard.getByText('尚未核对本次生成回执').waitFor();
     assert.equal(await p2.locator('[data-act="download-yaml"]:enabled').count(), 0);
     mismatchedReceipt = false;
-    // Simulate background completion advancing snapshot capturedAt -> pwGenFetch auto-delivers verified YAML with ZERO second click!
-    currentSnap = { ...baseSnap, capturedAt: new Date(Date.now() + 5000).toISOString() };
+    // A matching receipt must work even if the client clock is one minute ahead.
+    currentSnap = { ...baseSnap, capturedAt: new Date(Date.now() - 60000).toISOString() };
     await p2.locator('[data-act="check-bg-generation"]').click();
     await waitCard.getByText('已就绪', { exact: true }).waitFor();
     assert.equal(generateCount, 1, 'auto-fetch must deliver completed YAML with ZERO extra generate run');
@@ -1072,13 +1117,38 @@ try {
     assert.ok(await p2.locator('[data-testid="run-log-list"]').count() >= 1, 'live milestone log list must be visible');
 
     // ux078 online: unified ready card (no duplicate green banner), collapsed logs, flipped button hierarchy, floating semantic toast, and scroll anchoring / context reset!
-    assert.match(await waitCard.innerText(), /正式订阅已同步至 Sub-Store，立即可用/);
+    assert.match(await waitCard.innerText(), /正式订阅已在 Sub-Store 生成/);
     assert.equal(await p2.locator('.path.good-banner').count(), 0, 'completed generation must NOT render duplicate second green banner');
     assert.equal(await p2.locator('[data-act="download-yaml"]').evaluate(el => el.classList.contains('primary')), true, 'download-yaml must become primary CTA after completion');
     assert.match(await p2.locator('[data-act="generate"]').innerText(), /再生成一次/);
     assert.equal(await p2.locator('[data-act="generate"]').evaluate(el => el.classList.contains('primary')), false, 'generate button must downgrade to secondary after completion');
     assert.equal(await p2.locator('.notice').evaluate(el => getComputedStyle(el).position), 'absolute', 'toast notice must float out of flex flow');
     assert.equal(await p2.locator('.notice').getAttribute('data-notice-tone'), 'good', 'completion toast must use semantic good tone');
+
+    const published = p2.locator('[data-file="compare-published"]');
+    for (const [text, tone] of [[mockYaml + '# older upload', 'warn'], [mockYaml, 'good']]) {
+      await published.setInputFiles({ name: 'published.yaml', mimeType: 'text/yaml', buffer: Buffer.from(text) });
+      await p2.locator(`.notice[data-notice-tone="${tone}"]`).getByText(/所选文件与本次生成/).waitFor();
+    }
+    const testManualCopy = async (action, expected) => {
+      await p2.locator(`[data-act="${action}"]`).first().click();
+      const dialog = p2.getByRole('dialog', { name: /请手动复制/ });
+      const value = await dialog.getByLabel('手动复制内容').inputValue();
+      assert.match(value, expected);
+      assert.equal(await p2.locator('.notice').filter({ hasText: '已复制' }).count(), 0);
+      await dialog.locator('.drawerfoot [data-act="close"]').click();
+    };
+    await p2.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async () => { throw new DOMException('denied', 'NotAllowedError'); } },
+    }));
+    await testManualCopy('copy-output-url', /\/api\/file\/Out-051$/);
+    await p2.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async text => { window.copiedUrl = text; },
+    } }));
+    await p2.locator('[data-act="copy-output-url"]').click();
+    await p2.locator('.notice').getByText(/已复制 Sub-Store/).waitFor();
+    assert.match(await p2.evaluate(() => window.copiedUrl), /\/api\/file\/Out-051$/);
+    await p2.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
 
     // ux078 + ux082: verify unified .pf-name pixel alignment across ALL 5 views (Node Detail h2, Node List, Strategy Group, Matrix, Naming Preview)
     const measurePfNameAlignment = async (page, selector, label) => {
@@ -1119,14 +1189,17 @@ try {
     await p2.locator('[data-act="refresh-nodes"]').click();
     const bgNodeCard = p2.locator('[data-testid="bg-generation-card"]');
     await bgNodeCard.waitFor();
-    await bgNodeCard.getByText('网关等待超时').waitFor();
+    await bgNodeCard.getByText('网页连接已断开，后台可能仍在运行').waitFor();
     assert.doesNotMatch(await p2.locator('.data-bar').innerText(), /最近一次获取失败/, '524 background handoff must NOT show contradictory failure text');
     assert.match(await p2.locator('.data-bar').innerText(), /网页请求已断开，正在确认后台刷新结果/);
 
+    await p2.locator('[data-act="check-bg-generation"]').click();
+    await bgNodeCard.getByText(/当前进度.*正在探测节点出口 IP（12\/241）/).waitFor();
     // Transient binding 502 while backend is running must keep polling (never falsely mark completed!)
     failNextBindingOnce = true;
     await p2.locator('[data-act="check-bg-generation"]').click();
     await bgNodeCard.getByText('正在重新连接 Sub-Store').waitFor();
+    await bgNodeCard.getByText(/上次同步的进度.*正在探测节点出口 IP（12\/241）/).waitFor();
 
     // Another recent run, even with a terminal status, cannot complete this inspection.
     const originalRun = inspectRunState;
@@ -1149,6 +1222,7 @@ try {
     await p2.locator('[data-act="check-bg-generation"]').click();
     const runLogList = bgNodeCard.getByTestId('run-log-list');
     await runLogList.getByText('测试日志 13', { exact: true }).waitFor();
+    assert.match(await bgNodeCard.innerText(), /当前进度[\s\S]*运行记录 · 关键阶段与事件/);
     const atLogEnd = log => log.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop <= 4);
     assert.equal(await atLogEnd(runLogList), true, 'live log follows newest by default');
     await runLogList.evaluate(el => { el.scrollTop = 0; });
@@ -1173,7 +1247,7 @@ try {
       ],
     };
     await p2.locator('[data-act="check-bg-generation"]').click();
-    await bgNodeCard.getByText('自动同步至本页').waitFor();
+    await bgNodeCard.getByText('更新到本页').waitFor();
     assert.equal(inspectFetchHits, 1, 'must auto-fetch completed inspect result via pwInspectFetch');
     assert.equal(inspectQueries.length, preInspectCount + 1, 'auto-sync must NOT trigger a second inspect run');
     assert.equal(await p2.locator('[data-act="refresh-nodes-fast"]').count(), 0, 'completed auto-sync must NOT show manual pull button');
@@ -1210,6 +1284,7 @@ try {
     await measurePfNameAlignment(p2, 'table td .pf-name', 'Overview Matrix');
 
     await p2.locator('[data-act="view"][data-id="engine"]').click();
+    await p2.locator('[data-act="engine-tab"][data-id="naming"]').click();
     await p2.locator('input[data-field="eng-nf-gradeDot"]').check();
     await p2.locator('[data-testid="engine-naming-preview"] .engine-new-col .pf-grade-dot').first().waitFor();
     await measurePfNameAlignment(p2, '[data-testid="engine-naming-preview"] .engine-new-col .pf-name', 'Naming Live Preview');
@@ -1310,6 +1385,7 @@ try {
     assert.equal(dynamicFiles.get('Out-051-Platform').process[0].args.arguments.inlineOverlay, true);
     assert.equal(dynamicFiles.size, 2, 'single-file inlineOverlay must NOT create a second -Overlay file');
 
+    await testManualCopy('copy-companion-url', /\/api\/file\/Out-051-(Nodes|Platform)$/);
     // Inspect created inlineOverlay file -> locked readonly by default -> unlock -> save PATCH
     await p2.getByTestId('platform-overlay-panel').locator('[data-act="edit-overlay-file"][data-id="Out-051-Platform"]').click();
     await p2.locator('[data-act="unlock-overlay-edit"]').waitFor();
@@ -1371,17 +1447,15 @@ try {
     await p2.locator('[data-act="view"][data-id="settings"]').click();
     assert.doesNotMatch(await p2.locator('.workspace-main').innerText(), /本机草稿与离线导出/, 'settings must not show redundant local draft card');
 
-    // Make an edit -> silent auto-save to localStorage (0 PATCH) -> reload -> gentle top recovery bar (NO hijack to settings!)
+    // Save the edit locally and recover it on reload without leaving the current workflow.
     await p2.locator('[data-act="view"][data-id="group"]').click();
     await p2.locator('button[data-act="inline-group-hidden"][data-id="yes"]').click();
     await p2.waitForTimeout(750);
     assert.match(await p2.locator('.foot').innerText(), /本机已自动暂存/, 'dirty online edit should auto-cache to localStorage');
     await p2.reload();
-    await p2.locator('[data-testid="local-draft-recovery-bar"]').waitFor();
-    assert.equal(await p2.locator('[data-testid="settings-page"]').count(), 0, 'recovery bar must NOT hijack user to settings page');
-    await p2.locator('[data-testid="local-draft-recovery-bar"] [data-act="draft-restore"]').click();
     await p2.locator('.notice').getByText('已恢复上次未提交的本机编辑').waitFor();
-    assert.equal(await p2.locator('[data-testid="local-draft-recovery-bar"]').count(), 0, 'recovery bar hides immediately after restore');
+    assert.equal(await p2.locator('[data-testid="settings-page"]').count(), 0);
+    assert.equal(await p2.locator('[data-testid="local-draft-recovery-bar"]').count(), 0);
 
     // Output -> 备份与迁移: online mode hides disabled 完整项目备份 & 未验证草稿, exports Policy JSON, and imports it back via review modal!
     await p2.locator('[data-act="view"][data-id="output"]').click();

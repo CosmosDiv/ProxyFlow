@@ -1,6 +1,7 @@
 import { policyDiagnostics } from '../compile.mjs';
 import { byteSize, isRecord, maxInputBytes, parseBackup, parsePolicy, parseTemplate } from '../data.mjs';
 import { digestIdentity } from '../identity.mjs';
+import { effectiveGlobalRule, isUnmeasuredSnapshot } from '../quality-filter.mjs';
 import { withNativePaths } from '../resources.mjs';
 import { isStandard } from '../standard.mjs';
 import { emptySnapshot, evaluate, parseNodeFile, readSnapshot, verifyTemplate } from './project.mjs';
@@ -16,9 +17,35 @@ export function requirePolicy(policy) {
   if (issues.length) throw Object.assign(new Error('E_POLICY_SCHEMA'), { issues });
 }
 
-function requireOutput(project, code) {
+// The first probe runs on the saved policy. Validate the old, unmeasured
+// snapshot without the new preset, but always serialize the real policy.
+export function canStartDetection(project, previousPolicy, result) {
+  const wb = project.policy?.workbench;
+  if (result.ok || previousPolicy?.workbench?.engine?.enableIPLens !== false || wb?.engine?.enableIPLens === false ||
+      !wb?.globalRule || !project.snapshot?.nodes.length ||
+      !result.diagnostics.some(d => d.code === 'E_NO_ACCEPTED_NODES') ||
+      result.diagnostics.some(d => d.severity === 'error' && d.code !== 'E_NO_ACCEPTED_NODES') ||
+      !isUnmeasuredSnapshot(project.snapshot)) return false;
+  const globalRule = effectiveGlobalRule({ ...wb, engine: { enableIPLens: false } });
+  if (globalRule === wb.globalRule) return false;
+  return evaluate({ ...project, policy: { ...project.policy, workbench: { ...wb, globalRule } } }).ok;
+}
+
+export function canSaveOnlineBeforeSnapshot(project, result = evaluate(project)) {
+  return Boolean(
+    project?.template &&
+    !project?.snapshot?.nodes?.length &&
+    isStandard(project.policy ?? {}) &&
+    !result.diagnostics.some(d => d.severity === 'error'),
+  );
+}
+
+function requireOutput(project, code, previousPolicy, allowPreSnapshot = false) {
   const result = evaluate(project);
-  if (!result.ok) throw Object.assign(new Error(code), { issues: result.diagnostics });
+  if (!result.ok && !canStartDetection(project, previousPolicy, result) &&
+      !(allowPreSnapshot && canSaveOnlineBeforeSnapshot(project, result))) {
+    throw Object.assign(new Error(code), { issues: result.diagnostics });
+  }
 }
 
 export async function prepareProject(project, revision = project.policy.revision) {
@@ -27,12 +54,12 @@ export async function prepareProject(project, revision = project.policy.revision
   return { ...project, policy };
 }
 
-export function policyForSave(project) {
+export function policyForSave(project, previousPolicy, { allowPreSnapshot = false } = {}) {
   requirePolicy(project.policy);
   const content = stringify(project.policy);
   checkBytes(content, 'E_POLICY_INPUT');
   parsePolicy(content);
-  requireOutput(project, 'E_SAVE_CHECK');
+  requireOutput(project, 'E_SAVE_CHECK', previousPolicy, allowPreSnapshot);
   return content;
 }
 
@@ -61,7 +88,7 @@ export async function restoreProject(text) {
     nodes.push(...await parseNodeFile(body, id));
     if (nodes.length > 5000) throw new Error('E_BACKUP_FORMAT');
   }
-  const snapshot = draft && data.snapshot && !nodes.length ? readSnapshot(stringify(data.snapshot)) :
+  const snapshot = draft && data.snapshot && !nodes.length ? readSnapshot(JSON.stringify(data.snapshot)) :
     { ...emptySnapshot(data.policy), nodes: await withNativePaths(nodes) };
   if (snapshot.profileId !== data.policy.profileId) throw new Error('E_BACKUP_FORMAT');
   const project = { policy: data.policy, template, baseText: data.baseText, sources: data.sources, snapshot };

@@ -12,7 +12,12 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    permissions:
+      contents: read
   release:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

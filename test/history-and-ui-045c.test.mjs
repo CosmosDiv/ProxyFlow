@@ -144,7 +144,7 @@ test('C-REV-01: offline source add/replace/delete stay outside edit history and 
   });
   const rawTemplate = {
     mode: 'rule',
-    'proxy-groups': [{ name: 'Main', type: 'select' }],
+    'proxy-groups': [{ name: 'Main', type: 'select', proxies: ['REJECT'] }],
     rules: ['MATCH,Main'],
   };
   const basePolicy = freshPolicy('crev01-unit');
@@ -256,8 +256,8 @@ test('0.4.5-D: refresh-nodes failure copy is context-aware, never leaks upstream
   assert.match(refreshHtml, /E_COLLECTION_READ/);
 
   const generateHtml = diagnosticHTML([userFailure(new Error('E_COLLECTION_READ'))]);
-  assert.match(generateHtml, /Sub-Store 无法完成组合采集/);
-  assert.match(generateHtml, /请在 Sub-Store 中检查组合订阅及其来源，或稍后重试/);
+  assert.match(generateHtml, /Sub-Store 无法读取组合订阅/);
+  assert.match(generateHtml, /请逐个预览订阅来源，确认链接有效且服务器可以访问，再重试/);
   assert.doesNotMatch(generateHtml, /已保留当前节点|刷新/);
 
   assert.equal(UI_TERMS.nodeRefresh.help, '按照 Sub-Store 的缓存设置获取节点，可能使用已有缓存。');

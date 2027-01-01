@@ -1,3 +1,4 @@
+import { runPhaseText } from '../run-progress.mjs';
 // Sub-Store Native Entry Adapter for NodeForm, IPLens, and Unified Pipeline
 // Supports both inline $arguments and optional Sub-Store File JSON configs (`policyFile`, `configFile`, `secretsFile`).
 import { runIPLens } from '../iplens/engine.mjs';
@@ -95,7 +96,7 @@ async function resolveMergedArgs(rawArgs, produceArtifact) {
   const dir = currentRequest(combined.policyFile)?.activeRefresh;
   if (dir) {
     if (dir.scope === 'node' && dir.targetNodeId) {
-      combined.refreshTargetNodeIds = [dir.targetNodeId];
+      combined.refreshTargetNodeIds = dir.targetNodeId.split(',');
       combined._refreshMode = 'node';
     } else if (dir.scope === 'eip') {
       combined.forceEipRefresh = true;
@@ -205,11 +206,7 @@ export async function runSubStorePipeline(proxies, { args, cache, produce, produ
       if (p !== lastLoggedPhase || bucket > lastLoggedBucket) {
         lastLoggedPhase = p;
         lastLoggedBucket = bucket;
-        if (p === 'eip') {
-          pushLog(total > 0 ? `出口 IP 探测进度：${done}/${total}` : '正在探测节点出口 IP');
-        } else if (p === 'intel') {
-          pushLog(total > 0 ? `IP 情报分析进度：${done}/${total} 个出口` : '正在分析出口 IP 风险与归属');
-        }
+        if (['eip', 'intel', 'self'].includes(p)) pushLog(runPhaseText(p, done, total));
       }
     };
     const res = await runPipeline(proxies, { args: merged, cache, produce, $, onProgress });

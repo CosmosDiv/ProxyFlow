@@ -1,7 +1,8 @@
 // IPLens v2.0 Machine-Readable Configuration Schema, Quota Tiers & Strategy Presets
 // Designed for general Sub-Store + ProxyFlow users: quota-aware tiered caching (4h EIP / 7d Risk / 14d Static)
 // and Smart Waterfall querying that stops early once a high-confidence verdict is reached.
-export const IPLENS_VERSION = '2.3.8';
+export const IPLENS_VERSION = '3.0.0';
+export const RISK_MODEL = 'iplens.v3';
 
 export const IPLENS_RISK_POLICY_MODES = Object.freeze({
   'tag-only': Object.freeze({
@@ -14,7 +15,7 @@ export const IPLENS_RISK_POLICY_MODES = Object.freeze({
     id: 'balanced',
     label: '均衡防护（独立脚本默认）',
     badge: '通用推荐',
-    description: '只拦截确认硬恶意（Tor / 攻击源 / ≥2 家独立来源高危共识 / 风险分 ≥ 80），防止单家风控库误杀。',
+    description: '只拦截高风险 IP。发现 Tor、攻击源，或至少两组核心证据提示风险时拦截。',
   }),
   strict: Object.freeze({
     id: 'strict',
@@ -66,7 +67,7 @@ export const IPLENS_QUERY_STRATEGIES = Object.freeze({
     id: 'smart',
     label: '全维度智能瀑布流（默认）',
     badge: '推荐',
-    description: '4 小时出口 / 7 天风险 / 14 天静态缓存；12 家快速官方 API + 5 家免密钥源全量必跑，仅把 3 家慢速/月额紧张源（IPQS/Abstract/VT）按需升级，已有缓存自动免费合并。',
+    description: '出口缓存 4 小时，风险数据 7 天，静态数据 14 天。优先复用缓存，仅在一组核心证据提示风险时补查 IPQS。',
     defaultProfile: 'auto',
     eipSuccessMinutes: 240,
     riskTtlHours: 168,
@@ -312,15 +313,15 @@ export const IPLENS_CONFIG_SCHEMA = Object.freeze([
   },
   {
     key: 'minTrustSources',
-    label: 'Trust 最少独立干净来源',
+    label: '判为纯净所需的核心证据组数',
     category: 'advanced',
     type: 'number',
-    min: 1,
+    min: 2,
     max: 10,
-    default: 3,
+    default: 2,
     legacyAliases: ['信任最少来源'],
     advanced: true,
-    description: '至少多少个独立评分源 Clean 且无 Caution/Risk 才授予 Trust。',
+    description: '同组只计一次。无风险或注意提示且达到此组数才判为纯净。最多有 3 组支持纯净评级，设为 4 或更高将无法评为纯净。',
   },
   {
     key: 'geoMode',
@@ -657,9 +658,17 @@ export function combinedRiskDefaults(args) {
   return out;
 }
 
+const byKey = Object.fromEntries(IPLENS_CONFIG_SCHEMA.map(d => [d.key, d]));
+
+export function quotaSettings(args = {}) {
+  const rawScope = String(readRawArg(args, byKey.scope) ?? 'default').trim();
+  const scope = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(rawScope) ? rawScope : 'default';
+  const dailyQuotaGuardRaw = readRawArg(args, byKey.dailyQuotaGuard);
+  return { scope, dailyQuotaGuard: dailyQuotaGuardRaw !== undefined ? isTruthy(dailyQuotaGuardRaw) : true };
+}
+
 export function parseIPLensConfig(rawArgs = {}) {
   const args = (rawArgs && typeof rawArgs === 'object') ? rawArgs : {};
-  const byKey = Object.fromEntries(IPLENS_CONFIG_SCHEMA.map(d => [d.key, d]));
 
   const strategyRaw = String(readRawArg(args, byKey.queryStrategy) ?? 'smart').trim().toLowerCase();
   const queryStrategy = ['smart', 'eco', 'full'].includes(strategyRaw) ? strategyRaw : 'smart';
@@ -711,7 +720,7 @@ export function parseIPLensConfig(rawArgs = {}) {
     ? splitList(rawRiskFactors).map(s => s.toLowerCase()).filter(s => allowedFactorIds.has(s))
     : IPLENS_RISK_FACTOR_CATALOG.filter(f => f.defaultEnabled).map(f => f.id);
 
-  const minTrustSources = Math.round(clampNum(readRawArg(args, byKey.minTrustSources), 3, 1, 10));
+  const minTrustSources = Math.round(clampNum(readRawArg(args, byKey.minTrustSources), 2, 2, 10));
   const geoMode = parseGeoMode(readRawArg(args, byKey.geoMode));
   const geoMinVotes = Math.round(clampNum(readRawArg(args, byKey.geoMinVotes), 2, 2, 7));
   const geoNameTags = isTruthy(readRawArg(args, byKey.geoNameTags));
@@ -723,8 +732,7 @@ export function parseIPLensConfig(rawArgs = {}) {
   const family = parseAddressFamily(readRawArg(args, byKey.addressFamily) ?? (prefer6 ? 'Dual' : 'Auto'));
   const primaryFamily = prefer6 && family.label !== 'Auto' ? 6 : 4;
 
-  const rawScope = String(readRawArg(args, byKey.scope) ?? 'default').trim();
-  const scope = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(rawScope) ? rawScope : 'default';
+  const { scope, dailyQuotaGuard } = quotaSettings(args);
 
   const forceRefresh = isTruthy(readRawArg(args, byKey.forceRefresh));
   const forceEipRefresh = forceRefresh || isTruthy(args['出口强制刷新'] ?? args.forceEipRefresh);
@@ -746,9 +754,6 @@ export function parseIPLensConfig(rawArgs = {}) {
     ? clampNum(staticTtlRaw, strategySpec.staticTtlHours, 0, 720)
     : strategySpec.staticTtlHours;
   const providerFailHours = clampNum(readRawArg(args, byKey.providerFailHours), 4, 0, 48);
-
-  const dailyQuotaGuardRaw = readRawArg(args, byKey.dailyQuotaGuard);
-  const dailyQuotaGuard = dailyQuotaGuardRaw !== undefined ? isTruthy(dailyQuotaGuardRaw) : true;
 
   const channelProfileRaw = readRawArg(args, byKey.channelProfile);
   const channelProfileStr = String(channelProfileRaw ?? strategySpec.defaultProfile).trim().toLowerCase();
@@ -781,15 +786,14 @@ export function parseIPLensConfig(rawArgs = {}) {
   const detectChain = isTruthy(readRawArg(args, byKey.detectChain));
 
   const scoreThresholds = {
-    scamalyticsRisk: clampNum(args.scamalyticsRisk, 60, 1, 100),
-    scamalyticsCaution: clampNum(args.scamalyticsCaution, 20, 0, 99),
-    abuseipdbRisk: clampNum(args.abuseipdbRisk, 25, 1, 100),
+    scamalyticsRisk: clampNum(args.scamalyticsRisk, 90, 1, 100),
+    scamalyticsCaution: clampNum(args.scamalyticsCaution, 60, 0, 99),
+    abuseipdbRisk: clampNum(args.abuseipdbRisk, 80, 1, 100),
     ip2locationRisk: clampNum(args.ip2locationRisk, 66, 1, 100),
     ip2locationCaution: clampNum(args.ip2locationCaution, 33, 0, 99),
-    ipqsRisk: clampNum(args.ipqsRisk, 85, 1, 100),
-    ipqsCaution: clampNum(args.ipqsCaution, 75, 0, 99),
+    ipqsRisk: clampNum(args.ipqsRisk, 90, 1, 100),
+    ipqsCaution: clampNum(args.ipqsCaution, 85, 0, 99),
     proxycheckRisk: clampNum(args.proxycheckRisk, 67, 1, 100),
-    proxycheckCaution: clampNum(args.proxycheckCaution, 34, 0, 99),
   };
 
   const httpMeta = {

@@ -130,7 +130,7 @@ try {
   await page.locator('[data-act="view"][data-id="issues"]').click();
   const diagStats = await page.locator('.diag-stat strong').allInnerTexts();
   assert.equal(diagStats[0], '1', `Expected 1 blocking error (Proxy -> Entry), got: ${JSON.stringify(diagStats)}`);
-  assert.match(await page.locator('.workspace-main').innerText(), /普通策略组「Proxy」直接引用了前置专用成员「Entry」/);
+  assert.match(await page.locator('.workspace-main').innerText(), /普通策略组「Proxy」包含仅供前置使用的成员「Entry」/);
 
   const staleDetails = page.locator('details[data-stale-panel]');
   assert.equal(await staleDetails.evaluate(el => el.open), false, 'Stale configs section must be collapsed by default');

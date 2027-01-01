@@ -265,7 +265,8 @@ test('B02/B03 lifecycle: F1 loss pauses 甲, F1+F2 loss emits Entry REJECT, L lo
   // Assign 乙 to 晨光-备用 first
   const assigned = planLineGroupAssignment(fx.project, fx.data, 'i1-yi', ['晨光-备用']).next;
 
-  // 1) F1 disappears -> 甲 pauses (preserved in 晨光 pausedMembers), 乙 stays active via F2
+  // 1) F1 disappears (absent node = FRONT_MISSING) -> 甲 pauses & freezes historical assignment;
+  //    whereas when F1 is present and only excluded by Global Filter (FRONT_FILTERED), 甲 CAN be freely pre-assigned!
   const noF1 = { ...assigned, snapshot: { ...assigned.snapshot, nodes: [fx.f2, fx.landing, fx.normal] } };
   const evalNoF1 = compile(noF1);
   assert.equal(evalNoF1.ok, true, JSON.stringify(evalNoF1.diagnostics));
@@ -274,7 +275,21 @@ test('B02/B03 lifecycle: F1 loss pauses 甲, F1+F2 loss emits Entry REJECT, L lo
   assert.equal(dataNoF1.lines.find(l => l.id === 'i1-yi').active, true);
   assert.deepEqual(pausedMembersInGroup(noF1, dataNoF1, dataNoF1.groups.find(g => g.name === '晨光')).map(l => l.id), ['i1-jia']);
   assert.deepEqual(lineDirectGroups(noF1, dataNoF1, dataNoF1.lines.find(l => l.id === 'i1-jia')).map(x => x.group.name), ['晨光']);
-  assert.equal(planLineGroupAssignment(noF1, dataNoF1, 'i1-jia', ['晨光', '晨光-备用']).ok, false);
+  assert.equal(planLineGroupAssignment(noF1, dataNoF1, 'i1-jia', ['晨光', '晨光-备用']).ok, false, 'missing physical identity freezes new assignment');
+
+  const filteredF1 = structuredClone(assigned);
+  filteredF1.policy.workbench.globalRule = { field: 'name', op: 'not-equals', values: ['F1'] };
+  const evalFiltF1 = compile(filteredF1);
+  const dataFiltF1 = { ...evalFiltF1, ...resourceView(filteredF1, evalFiltF1) };
+  assert.equal(dataFiltF1.lines.find(l => l.id === 'i1-jia').pauseReason, 'FRONT_FILTERED');
+  const preAssignJia = planLineGroupAssignment(filteredF1, dataFiltF1, 'i1-jia', ['晨光', '晨光-备用']);
+  assert.equal(preAssignJia.ok, true, preAssignJia.error);
+  assert.deepEqual(preAssignJia.addedGroups, ['晨光-备用']);
+  assert.equal(planLineGroupAssignment(filteredF1, dataFiltF1, 'i1-jia', ['Entry']).ok, false, 'front-only Entry must still block paused line');
+  delete preAssignJia.next.policy.workbench.globalRule;
+  const jiaRecovered = compile(preAssignJia.next);
+  assert.equal(jiaRecovered.ok, true);
+  assert.deepEqual(jiaRecovered.config['proxy-groups'].find(g => g.name === '晨光-备用').proxies, ['线路乙', '线路甲']);
 
   // 2) Both F1 & F2 disappear -> Entry derives ['REJECT'], 乙 keeps dialer-proxy: Entry & frontEmptyRejected=true
   const noFronts = { ...assigned, snapshot: { ...assigned.snapshot, nodes: [fx.landing, fx.normal] } };
@@ -287,7 +302,8 @@ test('B02/B03 lifecycle: F1 loss pauses 甲, F1+F2 loss emits Entry REJECT, L lo
   assert.equal(addWhileEmptyFront.ok, true);
   assert.equal(addWhileEmptyFront.frontEmptyRejected, true);
 
-  // 3) L disappears -> BOTH 甲 & 乙 pause, original assignments still readable, assignment blocked
+  // 3) L disappears (LANDING_MISSING) -> freezes historical assignment;
+  //    when L is present and filtered by Global Filter (LANDING_FILTERED), pre-assignment works while cycle to Entry still blocks!
   const noLand = { ...assigned, snapshot: { ...assigned.snapshot, nodes: [fx.f1, fx.f2, fx.normal] } };
   const evalNoLand = compile(noLand);
   assert.equal(evalNoLand.ok, true, JSON.stringify(evalNoLand.diagnostics));
@@ -296,6 +312,17 @@ test('B02/B03 lifecycle: F1 loss pauses 甲, F1+F2 loss emits Entry REJECT, L lo
   assert.equal(dataNoLand.lines.find(l => l.id === 'i1-yi').paused, true);
   assert.deepEqual(lineDirectGroups(noLand, dataNoLand, dataNoLand.lines.find(l => l.id === 'i1-yi')).map(x => x.group.name), ['晨光-备用']);
   assert.equal(planLineGroupAssignment(noLand, dataNoLand, 'i1-yi', ['晨光']).ok, false);
+
+  const filtLand = structuredClone(assigned);
+  delete filtLand.policy.workbench.groupRoles;
+  filtLand.policy.workbench.globalRule = { field: 'name', op: 'not-equals', values: ['L'] };
+  const evalFiltLand = compile(filtLand);
+  const dataFiltLand = { ...evalFiltLand, ...resourceView(filtLand, evalFiltLand) };
+  assert.equal(dataFiltLand.lines.find(l => l.id === 'i1-yi').pauseReason, 'LANDING_FILTERED');
+  assert.equal(planLineGroupAssignment(filtLand, dataFiltLand, 'i1-yi', ['晨光']).ok, true);
+  assert.match(lineGroupEligibility(filtLand, dataFiltLand, dataFiltLand.lines.find(l => l.id === 'i1-yi'), dataFiltLand.groups.find(g => g.name === 'Entry')), /循环/);
+  assert.equal(planLineGroupAssignment(filtLand, dataFiltLand, 'i1-yi', ['Entry']).ok, false);
+  assert.match(memberRestriction(dataFiltLand, dataFiltLand.groups.find(g => g.name === 'Entry'), dataFiltLand.groups.find(g => g.name === '晨光-备用')), /循环/);
 
   // 4) Original identities return -> both active & restored automatically without touching Policy
   const recovered = compile(assigned);
@@ -539,33 +566,45 @@ test('ux065: protectedPath memberRestriction surfaces exact transitive DIRECT / 
   // 晨光-备用 has normal; 自动普通组 has normal; 测速组 is empty (emptyFallback: REJECT); 汇总 has ['晨光', 'DIRECT']
   policy.groups['晨光-备用'].include = [normal.id];
   policy.workbench.memberships.汇总.fixed = ['晨光', 'DIRECT'];
-  // Add a clean group pointing to empty 测速组 to verify nested REJECT fallback detection
-  template['proxy-groups'].push({ name: '空子组外层', type: 'select' });
+  // Add a clean group pointing to empty 测速组 and another pointing to manual REJECT
+  template['proxy-groups'].push({ name: '空子组外层', type: 'select' }, { name: '手动拒绝组', type: 'select' });
   policy.workbench.templateId = await digestIdentity(template);
-  policy.workbench.layout.push({ base: '空子组外层', name: '空子组外层' });
+  policy.workbench.layout.push(
+    { base: '空子组外层', name: '空子组外层' },
+    { base: '手动拒绝组', name: '手动拒绝组' },
+  );
   policy.workbench.memberships['空子组外层'] = { fixed: ['测速组'] };
+  policy.workbench.memberships['手动拒绝组'] = { fixed: ['REJECT'] };
   project.baseText = JSON.stringify(template);
 
   const view = buildPicture(project);
   const entry = view.byKey.get('group:Entry');
   const proxyWithDirect = view.byKey.get('group:汇总');
   const outerEmpty = view.byKey.get('group:空子组外层');
+  const manualRejectGrp = view.byKey.get('group:手动拒绝组');
   const cleanA = view.byKey.get('group:晨光-备用');
   const cleanB = view.byKey.get('group:自动普通组');
   const cleanC = view.byKey.get('group:晨光');
 
-  // 1) Transitive DIRECT blocked pre-selection with exact path
+  // 1) Transitive DIRECT & manual REJECT remain strictly blocked pre-selection with exact path
   const directReason = memberRestriction(view, entry, proxyWithDirect);
   assert.match(directReason, /前置路径/);
   assert.match(directReason, /内置出站「DIRECT」/);
   assert.match(directReason, /汇总 → DIRECT/);
   assert.equal(findProtectedPathIssue(view, proxyWithDirect), directReason);
 
-  // 2) Transitive empty-group REJECT fallback blocked pre-selection with exact path
-  const emptyReason = memberRestriction(view, entry, outerEmpty);
-  assert.match(emptyReason, /前置路径/);
-  assert.match(emptyReason, /空组兜底「REJECT」/);
-  assert.match(emptyReason, /空子组外层 → 测速组 → REJECT/);
+  const manualRejectReason = memberRestriction(view, entry, manualRejectGrp);
+  assert.match(manualRejectReason, /前置路径/);
+  assert.match(manualRejectReason, /内置出站「REJECT」/);
+  assert.match(manualRejectReason, /手动拒绝组 → REJECT/);
+
+  // 2) System-derived empty-group REJECT fallback is allowed on non-critical dialer fronts,
+  //    but remains blocked when guarded by a critical group (allowDerivedReject: false).
+  assert.equal(memberRestriction(view, entry, outerEmpty), '');
+  const criticalEmptyReason = findProtectedPathIssue(view, outerEmpty, { allowDerivedReject: false });
+  assert.match(criticalEmptyReason, /受保护路径/);
+  assert.match(criticalEmptyReason, /空组兜底「REJECT」/);
+  assert.match(criticalEmptyReason, /空子组外层 → 测速组 → REJECT/);
 
   // 3) Clean proxy groups (no DIRECT, no empty REJECT, no cycle) are allowed into ordinary front group
   assert.equal(memberRestriction(view, entry, cleanA), '');

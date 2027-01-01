@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openFilter, openComplexFilter, filterTree, updateCondition } from '../src/editor/filter.mjs';
-import { emptySnapshot, evaluate, freshPolicy, parseNodeObjects, readInspectionSnapshot } from '../src/editor/project.mjs';
+import { emptySnapshot, evaluate, freshPolicy, parseNodeObjects, readInspectionSnapshot, readSnapshot } from '../src/editor/project.mjs';
+import { generationMatches } from '../src/editor/output.mjs';
+import { digestIdentity } from '../src/identity.mjs';
 import { adjustMember } from '../src/editor/actions.mjs';
 import { persistentSnapshots } from '../src/snapshots.mjs';
 import { backupForSave, policyForSave, prepareProject, restoreProject } from '../src/editor/persistence.mjs';
@@ -185,7 +187,8 @@ test('node inspection follows native cache strategy without forced noCache and n
     assert.match(inspection.url.searchParams.get('pwInspect'), /^[a-f0-9-]{36}$/);
     assert.equal(inspection.url.searchParams.has('noCache'), false);
     assert.equal(requests.some(request => request.method === 'PATCH' || request.url.pathname.includes('checkpoint')), false);
-    assert.throws(() => readInspectionSnapshot(JSON.stringify({ ...preview, generation: { fileName: 'out' } }), active), /E_ONLINE_INSPECT_BINDING/);
+    const generation = { fileName: 'out', collection: 'sources', policyFile: 'plan', templateFile: 'base' };
+    assert.throws(() => readInspectionSnapshot(JSON.stringify({ ...preview, generation }), active), /E_ONLINE_INSPECT_BINDING/);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -207,11 +210,28 @@ test('R04: equal and older starts never report success or replace the durable ch
   assert.deepEqual(persistentSnapshots(store, 'test').read(), checkpoint(2));
 });
 
+test('snapshot validation separates invalid probe data from workspace mismatches', () => {
+  const preview = { ...emptySnapshot(freshPolicy('test')), kind: 'preview', nodes: [
+    { id: null, name: 'Fail', protocol: 'ss', attributes: {}, eligibility: { accepted: false },
+      detection: { status: 'failed', ipv4Error: 'deferred', ipv6Error: 'tls' } },
+  ] };
+  const active = { profileId: 'test' };
+  const read = () => readInspectionSnapshot(JSON.stringify(preview), active);
+  assert.deepEqual(read(), preview);
+  assert.throws(() => readInspectionSnapshot(JSON.stringify(preview), { profileId: 'other' }), /E_ONLINE_INSPECT_BINDING/);
+  for (const invalid of [{ ipv4Error: 'raw exception' }, { ipv6Error: 1 }, { unexpected: 'tls' }]) {
+    preview.nodes[0].detection = { status: 'failed', ...invalid };
+    assert.throws(read, /E_ONLINE_SNAPSHOT_FORMAT/);
+    assert.throws(() => readSnapshot(JSON.stringify(preview), active), /E_ONLINE_SNAPSHOT_FORMAT/);
+  }
+});
+
 test('R04: generator reports write outcomes and returns the same YAML through skips and failures', async () => {
   const project = await fixture();
   project.policy.workbench.memberships = { Pool: { rule: regex('regex', '^JP ') } };
   const args = { profileId: 'reliability', collection: 'fixtures', templateFile: 'base', policyFile: 'plan', snapshotFile: 'checkpoint' };
-  const proxies = project.snapshot.nodes.map(node => node.proxy);
+  const proxies = project.snapshot.nodes.map(node => ({ ...node.proxy }));
+  proxies.at(-1)._pw = { schemaVersion: 1, status: 'failed', ipv4Error: 'timeout', ipv6Error: 'tls' };
   const records = new Map([['files', [
     { name: 'out', process: [{ type: 'Script Operator', args: { mode: 'script', arguments: args } }] },
     { name: 'base', content: JSON.stringify(project.template) }, { name: 'plan', content: JSON.stringify(project.policy) },
@@ -228,6 +248,13 @@ test('R04: generator reports write outcomes and returns the same YAML through sk
   const write = (value, key) => records.set(key, value);
   const yaml = await run(200, { read, write });
   const saved = records.get('pw.snapshot.v3:reliability:out:checkpoint');
+  const active = { ...args, outputFile: 'out' };
+  const text = await generate({ args: { ...args, mode: 'snapshot', outputFile: 'out' }, fileName: 'checkpoint', store: { read, write } });
+  const snapshot = readSnapshot(text, active);
+  assert.deepEqual(snapshot.nodes.at(-1).detection, { status: 'failed', ipv4Error: 'timeout', ipv6Error: 'tls' });
+  assert.equal(receipts.at(-1), 'advanced:' + await digestIdentity(snapshot));
+  assert.ok(await generationMatches(yaml, snapshot, { revision: project.policy.revision, digest: await digestIdentity([project.template, project.policy]) }));
+  assert.throws(() => readSnapshot(text, { ...active, outputFile: 'other' }), /E_ONLINE_SNAPSHOT_BINDING/);
   assert.deepEqual(parse(yaml), evaluate(project).config);
   assert.match(receipts.at(-1), /^advanced:[a-f0-9]{64}$/);
   assert.equal(await run(200, { read, write }), yaml);

@@ -1,18 +1,21 @@
+import { runPhaseText } from '../run-progress.mjs';
+import { effectiveGlobalRule } from '../quality-filter.mjs';
 import { collectTemplateRules } from '../references.mjs';
 import { byteSize, maxBackupBytes, maxInputBytes, parseBackup, parsePolicy, parseTemplate, writeConfig } from '../data.mjs';
 import { digestIdentity } from '../identity.mjs';
-import { builtinNames, builtinResources } from '../outbounds.mjs';
+import { builtinMemberRestriction, builtinNames, builtinResources } from '../outbounds.mjs';
 import { conditionPredicate } from '../conditions.mjs';
-import { connectionMode, sourceIdsOf, withNativePaths } from '../resources.mjs';
+import { connectionMode, effectiveNodeId, sourceIdsOf, withNativePaths } from '../resources.mjs';
 import { derivedName } from '../workbench.mjs';
 import { isStandard } from '../standard.mjs';
 import { classifyNotice } from '../quality.mjs';
 import { sortMemberNames } from '../sort.mjs';
 import { nativeDefaultBytes, nativeFileRequestBytes, nativeWorkspace } from './substore.mjs';
 import { asWorkbench, effectiveSnapshot, emptySnapshot, evaluate, freshPolicy, mergedNoticeObservations, parseNodeFile, readInspectionSnapshot, readSnapshot, resourceView, sortNodesForList, verifyTemplate } from './project.mjs';
-import { adjustMember, changePolicy, groupLayout, membership, updateGroup } from './actions.mjs';
-import { backupForSave, policyForExport, policyForSave, prepareProject, requirePolicy, restoreProject, stringify, stripSnapshotExitIps } from './persistence.mjs';
+import { adjustMember, changePolicy, completeBlankImport, groupLayout, membership, resolvePending, updateGroup } from './actions.mjs';
+import { backupForSave, canSaveOnlineBeforeSnapshot, canStartDetection, policyForExport, policyForSave, prepareProject, requirePolicy, restoreProject, stringify, stripSnapshotExitIps } from './persistence.mjs';
 import { addNodeSource, planTemplateImport, resolveImportReference } from './standard-import.mjs';
+import { describeMembers, importOverview, memberDecision } from './template-review.mjs';
 import { buildPortableTemplate, buildProviderTemplate } from '../portable-template.mjs';
 import {
   PLATFORM_OVERLAY_PRESETS,
@@ -22,16 +25,16 @@ import {
   validatePlatformOverlay,
 } from '../platform-overlay.mjs';
 import { button as b, card, entityMark, esc, field, fileInput, icon, iconButton, input, propRow, renderDisplayNameHtml, section, select, textarea, title } from './draw.mjs';
-import { activeConditionTree, applyQualityPresetToDraft, comboMenuItemsHTML, conditionAt, describeRule, detectQualityPreset, ensureUnifiedDraft, filterChoicesByQuery, filterTree, getChoicesForField, hasIncompleteTree, hasPendingEntryText, inlineFilterHTML, openFilter, toggleAdvancedFilter, updateCondition } from './filter.mjs';
+import { activeConditionTree, applyQualityPresetToDraft, comboMenuItemsHTML, conditionAt, describeRule, detectQualityPreset, ensureUnifiedDraft, filterChoicesByQuery, filterTree, getChoicesForField, hasIncompleteTree, hasPendingEntryText, inlineFilterHTML, openFilter, qualityFilterSummary, toggleAdvancedFilter, updateCondition } from './filter.mjs';
 import { describePruneReference, missingReferences, previewConnectionMigration, pruneLine, pruneMissingReference, rebind } from './rebind.mjs';
 import { changesHTML, entity, isEffectiveResource, isGroupMember, referenceEntity, resourceName, workspaceChanges } from './changes.mjs';
 import { categorizeDiagnostics, diagnosticHTML, referencesHTML, feedbackText, userFailure } from './feedback.mjs';
-import { generationMatches, outputPreview, snapshotState } from './output.mjs';
+import { TEMPLATE_EXPORT_PRIVACY_NOTE, describeFooterSaveState, describeTemplateExportNotice, generationMatches, outputPreview, snapshotState } from './output.mjs';
 import { clearLocalDraft, clearPairJournal, createLocalDraft, localDraftMatchesWorkspace, localWorkspaceKey,
   policyForLocalDraft, readLocalDraft, readPairJournal, writeLocalDraft, writePairJournal } from './local-state.mjs';
 import { createHistory, extractEditState, pushHistory, restoreToStep, undoLast } from './history.mjs';
 import { helpTip } from './terms.mjs';
-import { assignmentError, diagnosePickerBatch, memberIdentityLimit, memberRestriction, newBlockingErrors as newErrorDiagnostics,
+import { assignmentError, diagnosePickerBatch, isAssignablePausedLine, memberIdentityLimit, memberRestriction, newBlockingErrors as newErrorDiagnostics,
   declaredLineGroupNames, groupUsage, lineDirectGroups, lineFrontGroup, lineGroupEligibility, nodeUsage, pausedMembersInGroup, pauseReasonLabels, planLineGroupAssignment, resolveTemplateRuleSnapshot, templateRuleSnapshot } from './usage.mjs';
 import {
   applyEngineActionToPolicy,
@@ -40,13 +43,17 @@ import {
   collectApiSecretsSubmission,
   createApiSecretsDraft,
   createEngineStudioState,
+  apiInputCheck,
+  formatSecPreviewMeta,
   hasApiSecretsPendingChanges,
   nodeGradeKey,
   renderApiSecretsModal,
   renderEngineInstallDiagnosticsHTML,
   renderEngineStudioPage,
+  summarizeSnapshotQuality,
   renderNodeListQualityBadge,
   renderNodeQualityReportHTML,
+  probeFailureText,
 } from './engine-studio.mjs';
 import {
   buildOpsUpgradeCopyText,
@@ -79,6 +86,7 @@ const navItems = [
 const policy = freshPolicy();
 let project = { policy, snapshot: emptySnapshot(policy), template: null, baseText: '', sources: {} };
 let saved = project;
+let pendingOfflineBackup = null;
 let current = null;
 let connectionStatus = '未连接';
 let editHistory = createHistory(project, '初始空白状态');
@@ -100,11 +108,12 @@ let matrixQuery = '';
 let matrixScope = 'available';
 let showFiltered = false;
 let matrix = null;
-let notice = '';
+let notice = null;
 let busy = false;
 let generated = null;
 let pendingGeneration = null;
 let pendingFocusField = '';
+let restoringFocus = false;
 let remote = null;
 let returnFocus = null;
 let nodeOperation = null;
@@ -115,6 +124,7 @@ let localDraftSignature = '';
 let autoDraftTimer = null;
 let templateMismatch = false;
 let templateText = null;
+let templateNextStep = '';
 let templateStatus = '';
 let templateCandidateBaseline = null;
 let pairRecovery = null;
@@ -160,10 +170,11 @@ let pendingRuleScroll = false;
 let pendingRestoreScroll = null;
 let pendingScrollAnchor = null;
 let lastRenderContext = null;
-let lastNoticeKey = '';
+let lastNoticeKey = null;
 let noticeTimer = null;
 let noticeHovered = false;
 const engineStudio = createEngineStudioState();
+let engineTab = 'naming';
 
 const staleWarningCodes = new Set(['W_ROLE_OWNER_MISSING', 'W_LINE_PAUSED', 'W_CHAIN_NODE_MISSING', 'W_NODE_MISSING']);
 const normalGroupsReferencing = (data, groupName) =>
@@ -230,7 +241,7 @@ function nodeListMetaLine(item) {
   // 1. Priority status / role
   if (item.reason === 'UPSTREAM_REJECTED') parts.push('上游拒绝');
   else if (item.reason === 'GLOBAL_FILTER') parts.push('全局已排除');
-  else if (item.globalAllowed) parts.push('豁免全局');
+  else if (item.globalAllowed) parts.push('跳过全局筛选');
   else if (item.detection?.status === 'failed') parts.push('探测未通');
   else if (item.role === 'front') parts.push('仅前置');
   else if (item.role === 'landing') parts.push('仅落地');
@@ -342,6 +353,7 @@ function picture(state = project) {
   }
   return {
     ...evaluated,
+    startingDetection: !!current && canStartDetection(state, saved?.policy, evaluated),
     nodes,
     observations,
     groups,
@@ -374,7 +386,7 @@ function resetStagedInputs() {
   historyRollbackTarget = null;
 }
 
-function commitEdit(next, meta = {}, message = '已应用修改，待保存') {
+function commitEdit(next, meta = {}, message = '已应用修改，待保存', tone = 'good') {
   const before = project;
   const changed = comparable(next) !== comparable(before);
   if (changed || next.snapshot !== before.snapshot) {
@@ -385,11 +397,11 @@ function commitEdit(next, meta = {}, message = '已应用修改，待保存') {
     pairDownloadConfirmed = false;
     scheduleAutoLocalDraft();
   }
-  notice = message;
+  setNotice(message, tone);
   render();
 }
 
-function applyResourceUpdate(next, message, resetBaselineLabel = null) {
+function applyResourceUpdate(next, message, resetBaselineLabel = null, tone = 'good') {
   const baseChanged = next.baseText !== project.baseText;
   project = next;
   if (baseChanged || resetBaselineLabel) templateText = null;
@@ -401,7 +413,7 @@ function applyResourceUpdate(next, message, resetBaselineLabel = null) {
     resetStagedInputs();
     editHistory = createHistory(project, resetBaselineLabel);
   }
-  notice = message;
+  setNotice(message, tone);
   render();
 }
 
@@ -559,7 +571,7 @@ function jumpToStaged(entry) {
     nodeSub = 'list';
     nodeKey = entry.nodeKey;
   }
-  notice = `已定位到「${entry.label}」，请点击应用或放弃修改。`;
+  setNotice(`已定位到「${entry.label}」，请点击应用或放弃修改。`, 'info');
 }
 
 function applySingleStaged(entry) {
@@ -609,6 +621,7 @@ function discardSingleStaged(entry) {
   } else if (entry.kind === 'template') {
     templateText = project.baseText;
     templateStatus = '';
+    templateNextStep = '';
   } else if (entry.kind === 'node-name') {
     delete inlineNodeNameDraft[entry.nodeKey];
   }
@@ -618,11 +631,41 @@ function stagedReasons() {
   return stagedEntries().map(e => e.label);
 }
 
+function previewStagedProject(base = project, entries = stagedEntries()) {
+  let next = base;
+  for (const entry of entries) {
+    if (!entry?.valid || entry.kind !== 'filter') continue;
+    const scope = entry.scope;
+    const groupName = scope.startsWith('group:') ? scope.slice(6) : null;
+    if (groupName && groupAutoEnabledDraft[groupName] === false) {
+      next = filteredProject(scope, null);
+      continue;
+    }
+    const fd = ensureFilterDraft(scope);
+    const rule = filterTree(fd);
+    if (!hasIncompleteTree(rule)) {
+      next = changePolicy(next, (_policy, settings) => {
+        if (groupName) {
+          membership(settings, groupName).rule = rule;
+          completeBlankImport(next, settings, groupName);
+        } else if (rule && !(rule.op === 'and' && !rule.items.length)) settings.globalRule = rule;
+        else delete settings.globalRule;
+      });
+    }
+  }
+  return next;
+}
+
 function guardStaged(actionLabel = '继续操作', afterAction = null) {
   const pending = stagedEntries();
   if (!pending.length) return false;
-  notice = `请先应用或放弃当前暂存编辑（${pending.map(e => e.label).join('、')}），再${actionLabel}。`;
-  if (afterAction === 'save' || afterAction === 'draft-save') {
+  if ((afterAction === 'save' || afterAction === 'save-and-refresh') &&
+      pending.every(e => e.valid && e.kind === 'filter' && isStagedOnCurrentScreen(e))) {
+    for (const entry of pending) applySingleStaged(entry);
+    return false;
+  }
+  setNotice(`请先应用或放弃当前暂存编辑（${pending.map(e => e.label).join('、')}），再${actionLabel}。`, 'warn');
+  if (afterAction === 'save' || afterAction === 'save-and-refresh') {
     panel = { type: 'staged-review', center: true, actionLabel, afterAction };
   }
   render();
@@ -655,6 +698,7 @@ async function pairJournalState(loaded, key) {
 }
 
 async function inspectLocalDraft(loaded, key) {
+  localDraftSignature = '';
   try {
     const record = readLocalDraft(localStorage, key);
     if (!record) { localDraft = null; localDraftState = 'none'; return; }
@@ -667,14 +711,8 @@ async function inspectLocalDraft(loaded, key) {
   } catch (error) {
     localDraft = null;
     localDraftState = 'unavailable';
-    notice = [userFailure(error)];
+    setNotice([userFailure(error)]);
   }
-}
-
-function resolvePending(settings, name) {
-  const remaining = settings.pendingImport?.filter(group => group !== name) ?? [];
-  if (remaining.length) settings.pendingImport = remaining;
-  else delete settings.pendingImport;
 }
 
 function changeSummary(before, after) {
@@ -691,6 +729,7 @@ function workspaceReview() {
     (project.importBaseline ? `<p class="small mt1">已导入，尚未保存 · 人工修改 ${manual.length} 项</p>` : '') +
     changesHTML(manual) +
     (impacts?.length ? `<details class="panelbox"><summary>仅节点输入更新造成的编排影响 · ${impacts.length} 项</summary>${changesHTML(impacts)}</details>` : '') +
+    (project.importSummary ? memberDecision(project.importSummary) : '') +
     (project.importSummary ? `<div class="mt2">${b('查看模板导入影响', 'import-report', '', 'sm')}</div>` : '') +
     (saved.template && pending.length && project.importBaseline
       ? `<details class="panelbox"><summary>相对已保存输入的影响</summary>${changesHTML(changeSummary(saved, project))}</details>` : '');
@@ -699,16 +738,37 @@ function workspaceReview() {
 const baselineOf = ({ policy, template, baseText, sources, snapshot, templateLabel }) =>
   ({ policy, template, baseText, sources, snapshot, templateLabel });
 
+async function updateReview(review, options) {
+  const source = project;
+  busy = true;
+  try {
+    const plan = await planTemplateImport(source, review.raw, options);
+    if (panel === review) Object.assign(review, { source, plan, options, extracted: !!options.extractedSource });
+  } finally { busy = false; }
+}
+
 async function applyTemplate(review) {
+  if (review.plan.conflicts.length && !review.options.members) return;
+  if (review.source !== project) {
+    await updateReview(review, { ...review.options, members: undefined });
+    setNotice('节点或编排已更新，已重新计算导入结果。请再次核对。', 'warn');
+    return;
+  }
   const { next, ...summary } = review.plan;
   const previous = manualBase();
   const baseline = JSON.stringify(previous.policy) === JSON.stringify(project.policy) ? next :
-    (await planTemplateImport({ ...project, policy: previous.policy }, review.raw, review.options)).next;
+    (await planTemplateImport({ ...project, policy: previous.policy }, review.raw, {
+      ...review.options,
+      members: review.options.members ?? (review.options.intent === 'edit' ? 'keep' : 'file'),
+    })).next;
+  if (panel !== review || project !== review.source) return;
   panel = null;
   templateCandidateBaseline = review.remoteBaseline ?? null;
   templateText = null;
   focusedRuleId = '';
-  templateStatus = current ? '已应用为当前会话候选 · 需成对保存至远程后生效' : '已应用为当前编辑模板 · 可在订阅输出导出';
+  templateStatus = '';
+  templateNextStep = current ? '请点「保存模板和方案」写入 Sub-Store。' : '可在「订阅输出」查看或导出配置。';
+  if (summary.pending.length) templateNextStep = `还有 ${summary.pending.length} 个组待配置，正式订阅保持不变。`;
   pairDownloadConfirmed = false;
   resetStagedInputs();
   const applied = {
@@ -717,36 +777,57 @@ async function applyTemplate(review) {
     importDetails: summary.details,
     importSummary: { ...summary, extracted: review.extracted },
   };
+  groupQuery = '';
+  groupType = 'all';
   if (review.extracted) {
     applyResourceUpdate(
       applied,
-      '已应用基础 YAML 候选并提取离线来源（编辑历史基线已重置）· 尚未保存',
+      '已应用模板并提取离线来源。编辑历史已重置，修改尚未保存。',
       '导入模板并提取节点来源后的基线',
+      'warn',
     );
     return;
   }
+  const carriedCount = (summary.details ?? []).filter(row => !row.reason && !row.missing?.length && !row.kept && (row.count > 0 || row.converted)).length;
+  const blankCount = (summary.details ?? []).filter(row => row.blank && !row.kept && !row.reason && !row.missing?.length).length;
+  const detailParts = [
+    carriedCount && `${carriedCount} 个组已带入成员`,
+    blankCount && `${blankCount} 个空组默认 REJECT 兜底`,
+    summary.pending.length && `${summary.pending.length} 个组需核对`,
+  ].filter(Boolean);
   commitEdit(applied, {
-    title: '应用 YAML 模板候选',
+    title: '应用 YAML 模板',
     target: review.options.label || 'YAML 模板',
     detail: `新增 ${summary.addedGroups.length} 组 · 移除 ${summary.removedGroups.length} 组`,
-  }, '已应用基础 YAML 候选 · 尚未保存');
+  }, `已应用模板，包含 ${summary.groupCount} 个策略组${detailParts.length ? `（${detailParts.join('，')}）` : ''} · 尚未保存`, 'warn');
 }
 
-async function stageTemplateText(text, label = '在线模板编辑', remoteBaseline = null, groupMappings = {}) {
+function readMainTemplate(text) {
   const raw = parseTemplate(text);
-  if (!Array.isArray(raw?.['proxy-groups'])) throw new Error('E_TEMPLATE_STRUCTURE');
-  const options = { label, text, online: !!current, groupMappings };
-  const plan = await planTemplateImport(project, raw, options);
-  panel = {
-    type: 'template-review',
-    center: true,
-    raw,
-    options,
-    same: project.template && await digestIdentity(project.template) === await digestIdentity(raw),
-    plan,
-    remoteBaseline,
-    parent: null,
-  };
+  if (Array.isArray(raw['proxy-groups'])) return raw;
+  if (Object.hasOwn(raw, 'proxy-groups')) throw new Error('E_TEMPLATE_STRUCTURE');
+  if (raw.kind === 'proxy-workflow-backup' || raw.kind === 'proxy-workflow-standard-draft' ||
+      (raw.schemaVersion === 2 && raw.groups && typeof raw.groups === 'object' && !Array.isArray(raw.groups))) {
+    throw new Error(current ? 'E_TEMPLATE_POLICY_ONLINE' : 'E_TEMPLATE_POLICY');
+  }
+  if (Array.isArray(raw.proxies) || raw['proxy-providers']) throw new Error(current ? 'E_TEMPLATE_SOURCES' : 'E_TEMPLATE_NODES');
+  if (raw.payload || raw.rules || raw['rule-providers']) throw new Error('E_TEMPLATE_RULES');
+  if (['dns', 'tun', 'sniffer', 'port', 'socks-port', 'mixed-port', 'redir-port', 'tproxy-port',
+    'allow-lan', 'ipv6', 'mode', 'profile', 'external-controller', 'external-ui', 'proxyflow-overlay'].some(k => Object.hasOwn(raw, k))) {
+    throw new Error('E_TEMPLATE_RUNTIME');
+  }
+  throw new Error('E_TEMPLATE_STRUCTURE');
+}
+
+async function stageTemplateText(text, label, remoteBaseline = null, intent = 'import', raw = readMainTemplate(text)) {
+  if (stagedEntries().some(entry => entry.kind !== 'template')) {
+    setNotice('请先应用或放弃暂存的成员、筛选或命名修改，再检查模板。', 'warn');
+    return;
+  }
+  const source = project;
+  const options = { label, text, online: !!current, intent };
+  const plan = await planTemplateImport(source, raw, options);
+  panel = { type: 'template-review', center: true, raw, options, plan, source, remoteBaseline, parent: null };
 }
 
 async function reloadOnlineTemplate() {
@@ -760,40 +841,50 @@ async function reloadOnlineTemplate() {
   templateText = pair.templateFile.content === project.baseText ? null : pair.templateFile.content;
   if (pair.templateFile.content === remote.templateFile.content) {
     templateStatus = '已重新读取 · 与连接时的远程模板一致';
-    notice = templateStatus;
     return;
   }
   templateStatus = '发现 Sub-Store 外部模板修改 · 等待兼容性检查';
-  await stageTemplateText(pair.templateFile.content, fileLabel(pair.templateFile), pair);
+  await stageTemplateText(pair.templateFile.content, fileLabel(pair.templateFile), pair, 'edit');
 }
 
 function templateImpact(plan) {
-  return `<div class="stack-sm"><p><b>${plan.addedGroups.length}</b> 个新增组 · <b>${plan.removedGroups.length}</b> 个移除组 · <b>${plan.clearedSettings}</b> 个组的原方案设置待重建</p>` +
-    (plan.addedGroups.length ? `<p class="small">新增组 · ${esc(plan.addedGroups.join('、'))}</p>` : '') +
-    (plan.removedGroups.length ? `<p class="small">移除 · ${esc(plan.removedGroups.join('、'))}</p>` : '') +
-    (plan.renamedGroups?.length ? `<p class="small">明确迁移 · ${plan.renamedGroups.map(([a, bName]) => esc(a) + ' → ' + esc(bName)).join('、')}</p>` : '') +
-    (plan.referenceChanges ?? []).map(({ parent, child, target }) =>
+  const groupSummary = plan.addedGroups.length || plan.removedGroups.length || plan.clearedSettings
+    ? `<p><b>${plan.addedGroups.length}</b> 个新增组 · <b>${plan.removedGroups.length}</b> 个移除组 · <b>${plan.clearedSettings}</b> 个组的原方案设置待重建</p>`
+    : '';
+  const detailItems = plan.details.map(detail => `<details class="panelbox"><summary>${esc(detail.group)} · ${detail.reason || detail.missing.length ? '需配置' : detail.kept ? '沿用原编排' :
+    detail.converted ? '可转换为自动条件' : detail.count ? detail.count + ' 项显式成员' : detail.blank ? '空组 · 生成时自动 REJECT 兜底' : '清理未生效字段'}</summary>
+    ${detail.automatic.length ? `<p class="small mt1">${esc(detail.automatic.join('、'))}</p>` : ''}
+    ${detail.reason ? `<p class="small mt1">${esc(detail.reason)}</p>` : ''}
+    ${detail.result && (!plan.conflicts.length || plan.members) ? `<p class="small mt1">${esc(describeMembers(detail.result))}</p>` : ''}
+    ${detail.bound.map(ref => `<p class="small mt1">将绑定 ${esc(ref.name)} · ${esc(ref.sources.join('、') || '来源未知')}</p>`).join('')}
+    ${detail.missing.length ? `<p class="small mt1">待绑定 · ${esc(detail.missing.map(ref => ref.name).join('、'))}</p>` : ''}</details>`).join('');
+  const detailsBlock = !detailItems ? ''
+    : (plan.details.length > 3 || plan.conflicts?.length)
+      ? `<details class="panelbox import-review"><summary>查看全部 ${plan.details.length} 个策略组明细</summary><div class="stack-sm mt2">${detailItems}</div></details>`
+      : detailItems;
+  const parts = [
+    groupSummary,
+    plan.addedGroups.length ? `<p class="small">新增组 · ${esc(plan.addedGroups.join('、'))}</p>` : '',
+    plan.removedGroups.length ? `<p class="small">移除 · ${esc(plan.removedGroups.join('、'))}</p>` : '',
+    plan.renamedGroups?.length ? `<p class="small">明确迁移 · ${plan.renamedGroups.map(([a, bName]) => esc(a) + ' → ' + esc(bName)).join('、')}</p>` : '',
+    ...(plan.referenceChanges ?? []).map(({ parent, child, target }) =>
       `<p class="small">${target === null ? '移除子组引用' : '迁移子组引用'} · ${esc(parent)} → ${esc(child)}${target === null ? '' :
-        target === child ? '（保留别名）' : '，改为 ' + esc(target)}</p>`).join('') +
-    (plan.referenceWarnings ?? []).map(text => `<p class="small pendingtext">${esc(text)}</p>`).join('') +
-    (plan.unbound.length ? `<p class="small pendingtext">组前置需重新绑定 · ${esc([...new Set(plan.unbound)].join('、'))}</p>` : '') +
-    (plan.providers ? `<p class="small">移除 ${plan.providers} 个节点 Provider 的声明及独立更新、覆盖和健康检查。按组处置受影响的成员。</p>` : '') +
-    (plan.staticCount ? `<p class="small">${plan.staticCount} 个原始节点从模板移除。${plan.extracted ? '已选为独立离线来源。' : '使用工作区独立资源核对。'}</p>` : '') +
-    (plan.legacyRules ? '<p class="small">旧工作流曾自动追加 MATCH,REJECT。当前候选保留模板规则原文，不会自动追加；需要拒绝兜底时，请在模板中明确设置。</p>' : '') +
-    (plan.nativeNames.length ? `<p class="small">原生字段按名称引用 · ${esc(plan.nativeNames.join('、'))}。</p>` : '') +
-    plan.details.map(detail => `<details class="panelbox"><summary>${esc(detail.group)} · ${detail.reason || detail.missing.length ? '待处置' :
-      detail.converted ? '可转换为自动条件' : detail.count ? detail.count + ' 项显式成员' : '清理未生效字段'}</summary>
-      ${detail.automatic.length ? `<p class="small mt1">${esc(detail.automatic.join('、'))}</p>` : ''}
-      ${detail.reason ? `<p class="small mt1">${esc(detail.reason)}</p>` : ''}
-      ${detail.converted ? '<p class="small mt1">按当前独立资源更新，保持区分大小写及原名称顺序规则。</p>' : ''}
-      ${detail.bound.map(ref => `<p class="small mt1">将绑定 ${esc(ref.name)} · ${esc(ref.sources.join('、') || '来源未知')}</p>`).join('')}
-      ${detail.missing.length ? `<p class="small mt1">待绑定 · ${esc(detail.missing.map(ref => ref.name).join('、'))}</p>` : ''}</details>`).join('') + '</div>';
+        target === child ? '（保留别名）' : '，改为 ' + esc(target)}</p>`),
+    ...(plan.referenceWarnings ?? []).map(text => `<p class="small pendingtext">${esc(text)}</p>`),
+    plan.unbound.length ? `<p class="small pendingtext">组前置需重新绑定 · ${esc([...new Set(plan.unbound)].join('、'))}</p>` : '',
+    plan.providers ? `<p class="small">移除 ${plan.providers} 个节点 Provider 的声明及独立更新、覆盖和健康检查。按组处置受影响的成员。</p>` : '',
+    plan.staticCount ? `<p class="small">${plan.staticCount} 个原始节点从模板移除。${plan.extracted ? '已选为独立离线来源。' : '使用工作区独立资源核对。'}</p>` : '',
+    plan.legacyRules ? '<p class="small">现在会保留模板原有的分流规则。如果要拒绝未匹配的连接，请在 rules 末尾自行添加 MATCH,REJECT。</p>' : '',
+    plan.nativeNames.length ? `<p class="small">原生字段按名称引用 · ${esc(plan.nativeNames.join('、'))}。</p>` : '',
+    detailsBlock,
+  ].filter(Boolean);
+  return parts.length ? `<div class="stack-sm">${parts.join('')}</div>` : '';
 }
 
 const diagnosticList = (items, data) => diagnosticHTML(items, data).trim();
 const canOpen = resource => ['node', 'line', 'group'].includes(resource?.kind);
 const privateFiles = '完整 YAML、备份、草稿及原生文件可能包含订阅地址、连接凭据、DNS 配置或管理密钥，请私密保管。';
-const singleEditor = '同一工作区请由一人使用一个页面编辑，期间停用其他写入工具。预检和读回无法防止并发覆盖。';
+const singleEditor = '请只在一个页面编辑此工作区（请勿同时在多台设备编辑），并暂停其他写入工具，以免互相覆盖。';
 
 function installationSize(patch = false) {
   const policyText = stringify(project.policy);
@@ -806,23 +897,25 @@ function installationSize(patch = false) {
   return `<div class="path warn-banner">预计 ${patch ? '在线保存' : 'Files 安装'}请求为 ${sizes}，超过 Sub-Store 默认的 1 MiB。此部署限额未知。离线导出及备份按工作台自身限额校验。</div>`;
 }
 
-function frontChoice(item, owner, data) {
-  if (item.reason || item.role === 'landing' || item.id && item.id === owner || item.kind === 'line' || item.kind === 'builtin') return '不可作为固定前置';
+function frontChoice(item, draft, data) {
+  const owner = draft.nodeId;
+  const pending = item.reason === 'GLOBAL_FILTER' && draft.type === 'line' && !draft.legacy && isStandard(project.policy);
+  if (item.role === 'blocked') return '前置与落地用途冲突';
+  if (item.reason === 'AUTO_EXCLUDED') return '已自动排除（公告/非代理条目）';
+  if (item.reason === 'UPSTREAM_REJECTED') return '已被来源排除';
+  if (item.role === 'landing' || item.id && item.id === owner || item.kind === 'line' || item.kind === 'builtin') return '不可作为固定前置';
   if (item.kind === 'node' && !item.id) return '此协议缺少稳定身份';
   const seen = new Set();
   const dialers = new Map(data.dialers);
+  let hasRealProxy = false;
   const queue = [{ member: item, path: [named(item)] }];
   for (let i = 0; i < queue.length; i++) {
     const { member, path } = queue[i];
     if (!member) return `前置路径含不可用成员（路径：${path.join(' → ')}）`;
     if (member.kind === 'builtin') {
-      const prev = path.length >= 2 ? data.activeByName.get(path[path.length - 2]) : null;
-      if (prev?.kind === 'group' && prev.emptyFallback === member.name) {
-        return `前置路径含空组兜底「${member.name}」（路径：${path.join(' → ')}）`;
-      }
       return `前置路径含内置出站「${member.name}」（路径：${path.join(' → ')}）`;
     }
-    if (member.reason || ['direct', 'reject', 'dns', 'rematch'].includes(member.protocol) || (member.id && member.id === owner)) {
+    if ((member.reason && !(pending && member === item)) || ['direct', 'reject', 'dns', 'rematch'].includes(member.protocol) || (member.id && member.id === owner)) {
       return `前置路径含不可用成员「${named(member)}」（路径：${path.join(' → ')}）`;
     }
     if (seen.has(member.key)) continue;
@@ -830,9 +923,7 @@ function frontChoice(item, owner, data) {
     if (member.kind === 'group') {
       if (member.dynamic) return `前置路径含动态策略组「${member.name}」（路径：${path.join(' → ')}）`;
       if (!member.members.length) {
-        if (path.length > 1 && member.emptyFallback) {
-          return `前置路径含空组兜底「${member.emptyFallback}」（路径：${path.join(' → ')} → ${member.emptyFallback}）`;
-        }
+        if (path.length > 1 && member.emptyFallback === 'REJECT') continue;
         return path.length === 1
           ? '前置组需要可核对的固定成员'
           : `前置路径含空策略组「${member.name}」（路径：${path.join(' → ')}）`;
@@ -841,20 +932,32 @@ function frontChoice(item, owner, data) {
         queue.push({ member: data.activeByName.get(nextName), path: [...path, nextName] });
       }
     } else {
+      hasRealProxy = true;
       const target = dialers.get(named(member));
       if (target) queue.push({ member: data.activeByName.get(target), path: [...path, target] });
     }
   }
+  if (item.kind === 'group' && !hasRealProxy) {
+    return '前置组当前暂无可用代理成员（下级均为兜底空组），请先为任一子组添加节点';
+  }
   return '';
+}
+
+function pendingFilterReplacement(group) {
+  if (!group || !project.policy.workbench?.pendingImport?.includes(group.name)) return false;
+  const detail = project.importDetails?.find(row => row.group === (group.base ?? group.name));
+  return !!detail?.automatic?.length && !detail.missing.length && !detail.blank;
 }
 
 function filteredProject(scope, rule) {
   return changePolicy(project, (_policy, settings) => {
     if (scope.startsWith('group:')) {
       const groupName = scope.slice(6);
-      if (rule) membership(settings, groupName).rule = rule;
-      else if (settings.memberships?.[groupName]) delete settings.memberships[groupName].rule;
-    } else if (rule) settings.globalRule = rule;
+      if (rule) {
+        membership(settings, groupName).rule = rule;
+        completeBlankImport(project, settings, groupName);
+      } else if (settings.memberships?.[groupName]) delete settings.memberships[groupName].rule;
+    } else if (rule && !(rule.op === 'and' && !rule.items.length)) settings.globalRule = rule;
     else delete settings.globalRule;
   });
 }
@@ -891,7 +994,7 @@ function evaluateFilterDraft(scope, draft, data) {
           name: obs.customName ?? obs.name,
           meta,
           source: obs.sourceId ?? '',
-          keepLabel: obs.globalAllowed ? '保留（例外放行）' : obs.mergedSourceMatch ? '保留（合并来源命中）' : '保留',
+          keepLabel: obs.globalAllowed ? '保留（例外放行）' : obs.frontTransitKept ? '保留（仅前置跳板）' : obs.mergedSourceMatch ? '保留（合并来源命中）' : '保留',
           reason: obs.reason === 'UPSTREAM_REJECTED' ? '上游已拒绝'
             : obs.reason === 'GLOBAL_FILTER'
               ? (obs.connectionFiltered ? '同连接受全局筛选排除'
@@ -955,33 +1058,17 @@ function captureScrollAnchor(el) {
   };
 }
 
-function classifyToastNotice(msg) {
-  if (!msg) return { tone: 'info', autoHideMs: 0 };
-  if (Array.isArray(msg)) {
-    const hasError = msg.some(item => item?.severity === 'error');
-    return { tone: hasError ? 'error' : 'warn', autoHideMs: 0 };
+function setNotice(content, tone = 'info', autoHideMs) {
+  if (!content) { notice = null; return; }
+  if (Array.isArray(content)) {
+    tone = content.some(item => item?.severity === 'error') ? 'error' : 'warn';
   }
-  const text = String(msg);
-  if (/失败|错误|阻断|冲突|拒绝|不能|无法|403|未通过|不匹配|中止|中断/.test(text)) {
-    return { tone: 'error', autoHideMs: 0 };
-  }
-  if (/超时|后台仍在|待核对|请先|尚未|暂停|已跳过|暂存|需保存/.test(text)) {
-    return { tone: 'warn', autoHideMs: 0 };
-  }
-  if (/^正在/.test(text)) {
-    return { tone: 'info', autoHideMs: 0 };
-  }
-  if (/后台正式生成已完成|后台节点检测已完成|已生成完整 YAML|已同步至 Sub-Store/.test(text)) {
-    return { tone: 'good', autoHideMs: 10000 };
-  }
-  if (/已完成|已就绪|已生成|已保存|已创建|新建独立|已同步|已恢复|已应用|已更新|已切换|已置顶|已取消置顶|已加入|已将|已复制|已导出|已清除|已卸载|已撤销|已回到|已读取|已连接|已载入/.test(text)) {
-    return { tone: 'good', autoHideMs: 6000 };
-  }
-  return { tone: 'info', autoHideMs: 6000 };
+  const persistent = ['warn', 'error', 'progress'].includes(tone);
+  notice = { content, tone: tone === 'progress' ? 'info' : tone, autoHideMs: autoHideMs ?? (persistent ? 0 : 6000) };
 }
 
 function syncNoticeTimer(autoHideMs) {
-  const key = notice ? (typeof notice === 'string' ? notice : JSON.stringify(notice)) : '';
+  const key = notice;
   if (key === lastNoticeKey) return;
   lastNoticeKey = key;
   if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
@@ -989,8 +1076,8 @@ function syncNoticeTimer(autoHideMs) {
     noticeTimer = setTimeout(() => {
       noticeTimer = null;
       if (!noticeHovered && lastNoticeKey === key) {
-        notice = '';
-        lastNoticeKey = '';
+        notice = null;
+        lastNoticeKey = null;
         render();
       }
     }, autoHideMs);
@@ -1004,25 +1091,28 @@ function pendingGenerationCardHTML(data = null) {
   const lastCheckLabel = pg.lastCheckedAt ? new Date(pg.lastCheckedAt).toLocaleTimeString('zh-CN') : '';
   const logCount = Array.isArray(pg.logs) ? pg.logs.length : 0;
   const logsHtml = logCount
-    ? `<div class="run-log-list" data-testid="run-log-list" data-run-id="${esc(pg.requestId)}" tabindex="0" aria-label="本次运行日志">${pg.logs.map(entry => {
+    ? `<div class="run-log-list" data-testid="run-log-list" data-run-id="${esc(pg.requestId)}" tabindex="0" aria-label="本次运行记录">${pg.logs.map(entry => {
       const t = entry.t ? new Date(entry.t).toLocaleTimeString('zh-CN') : '';
       return `<div class="run-log-item"><span class="run-log-time">${esc(t)}</span><span>${esc(entry.text)}</span></div>`;
     }).join('')}</div><button type="button" class="btn ghost sm mt1" hidden data-act="latest-run-log">跳到最新日志</button>`
     : '';
+  const progressLabel = pg.trackingUnavailable || !pg.autoPoll ? '上次同步的进度' : '当前进度';
+  const runHistory = logsHtml ? `<p class="small muted">运行记录 · 关键阶段与事件</p>${logsHtml}` : '';
   const pct = pg.completed ? 100
-    : pg.phase === 'compiling' ? 92
-    : pg.phase === 'intel' ? (pg.total > 0 ? Math.min(88, 55 + Math.round((pg.done / pg.total) * 33)) : 65)
+    : pg.phase === 'compiling' ? 96
+    : pg.phase === 'self' ? 84 + Math.round(10 * pg.done / Math.max(pg.total, 1))
+    : pg.phase === 'intel' ? (pg.total > 0 ? Math.min(84, 55 + Math.round((pg.done / pg.total) * 29)) : 65)
     : pg.phase === 'eip' ? (pg.total > 0 ? Math.min(54, 15 + Math.round((pg.done / pg.total) * 39)) : 25)
     : 10;
 
   if (pg.failed) {
     return `<div class="bg-wait-card failed" data-testid="bg-generation-card" role="alert">
       <div class="row between wrap">
-        <strong>${pg.kind === 'refresh-nodes' ? '后台节点刷新未成功' : '正式订阅生成未成功'}</strong>
+        <strong>${pg.kind === 'refresh-nodes' ? '节点刷新失败' : '正式订阅生成失败'}</strong>
         <span class="badge error">${esc(pg.errorCode || '执行失败')}</span>
       </div>
       <p class="small">${esc(pg.message || (pg.errorCode ? feedbackText(pg.errorCode) : 'Sub-Store 后台执行中止，请核对订阅来源与配置检查。'))}</p>
-      ${logsHtml}
+      ${runHistory}
       <div class="row wrap">
         ${pg.errorCode === '工作区已更新' ? '' : pg.kind === 'refresh-nodes'
           ? b('重新刷新节点', 'refresh-nodes', '', 'primary sm', busy)
@@ -1036,15 +1126,15 @@ function pendingGenerationCardHTML(data = null) {
     const outFileName = current?.active?.outputFile || 'Output';
     const countText = data ? ` · 共 ${data.nodes.length} 个节点 / ${data.groups.length} 个策略组` : '';
     const readyTitle = pg.platform ? 'OpenClash YAML 已生成' : pg.kind === 'refresh-nodes'
-      ? (pg.nodesReady ? `节点刷新已于 ${doneClock} 自动同步至本页` : `节点刷新已于 ${doneClock} 完成并写入缓存`)
-      : '正式订阅已同步至 Sub-Store，立即可用';
+      ? (pg.nodesReady ? `节点已于 ${doneClock} 更新到本页` : `节点已于 ${doneClock} 刷新并缓存`)
+      : '正式订阅已在 Sub-Store 生成';
     const readyDesc = pg.platform ? '已生成完整配置，可导入 OpenClash。' : pg.kind === 'refresh-nodes'
       ? (pg.message || (pg.nodesReady
-        ? '后台检测已完成，最新节点数据已自动同步到当前页面（未保存的编排修改已保留）。'
-        : '后台检测已落盘缓存；点击下方按钮即可从缓存读取最新节点到当前页面。'))
-      : `修订 ${saved.policy.revision}${countText} · 已于 ${doneClock} 写入 Sub-Store 输出文件「${outFileName}」。现在可直接去 Sub-Store「同步」推送，或在客户端刷新订阅${pg.yamlReady ? '；完整 YAML 也已同步到本页，可直接下载或预览' : ''}。`;
+        ? '本页节点已更新，未保存的修改已保留。'
+        : '后台已缓存最新节点。点「从缓存读取节点」即可更新本页。'))
+      : `修订 ${saved.policy.revision}${countText} · 已于 ${doneClock} 写入 Sub-Store 输出文件「${outFileName}」。使用 Gist 等同步服务时，请先在 Sub-Store「同步」中发布，再刷新客户端订阅${pg.yamlReady ? '。本页可预览或下载完整 YAML' : ''}。`;
     const collapsedLogsHtml = logCount
-      ? `<details class="run-log-details"><summary>查看本次运行日志（${logCount} 条）▾</summary>${logsHtml}</details>`
+      ? `<details class="run-log-details"><summary>查看本次运行记录（${logCount} 条）▾</summary>${logsHtml}</details>`
       : '';
     return `<div class="bg-wait-card done" data-testid="bg-generation-card" role="status">
       <div class="row between wrap">
@@ -1064,12 +1154,13 @@ function pendingGenerationCardHTML(data = null) {
   if (pg.inFlight) {
     return `<div class="bg-wait-card running" data-testid="bg-generation-card" role="status">
       <div class="row between wrap">
-        <strong>${pg.kind === 'refresh-nodes' ? '正在执行节点刷新与 IP 检测…' : '正在生成正式订阅…'}</strong>
-        <span class="badge info">实时同步进度中</span>
+        <strong>${pg.kind === 'refresh-nodes' ? '正在刷新订阅节点…' : '正在生成正式订阅…'}</strong>
+        <span class="badge info">正在更新进度</span>
       </div>
       <div class="run-progress-track"><div class="run-progress-fill" style="width:${pct}%"></div></div>
-      <p class="small">${esc(pg.message || `于 ${startedLabel} 发起，正在向 Sub-Store 读取进度与日志（每 4 秒自动刷新）…`)}</p>
-      ${logsHtml}
+      <p class="small"><strong>${pg.progressText ? progressLabel : '当前进度'}</strong> · ${esc(pg.progressText || pg.message || `${startedLabel} 开始，等待后台返回进度。`)}</p>
+      ${pg.progressText && pg.message !== pg.progressText ? `<p class="small muted">${esc(pg.message)}</p>` : ''}
+      ${runHistory}
     </div>`;
   }
   return `<div class="bg-wait-card" data-testid="bg-generation-card" role="status">
@@ -1078,9 +1169,10 @@ function pendingGenerationCardHTML(data = null) {
       <span class="badge warn">${pg.autoPoll ? '持续自动追踪中' : '已暂停自动追踪'}</span>
     </div>
     <div class="run-progress-track"><div class="run-progress-fill" style="width:${pct}%"></div></div>
-    <p class="small">于 ${esc(startedLabel)} 发起的${pg.kind === 'refresh-nodes' ? '节点刷新' : '正式生成'}的网页请求已断开（例如网关等待超时）。核实后台结果后会自动更新。</p>
-    ${pg.message ? `<p class="small"><strong>最新进度${lastCheckLabel ? '（' + esc(lastCheckLabel) + ' 同步）' : ''}：</strong>${esc(pg.message)}</p>` : ''}
-    ${logsHtml}
+    <p class="small">${esc(startedLabel)} 开始${pg.kind === 'refresh-nodes' ? '刷新节点' : '生成订阅'}。网页连接已断开，后台可能仍在运行。可点「立即刷新进度」核对结果。</p>
+    ${pg.progressText ? `<p class="small"><strong>${progressLabel}${lastCheckLabel ? '（' + esc(lastCheckLabel) + ' 同步）' : ''}</strong> · ${esc(pg.progressText)}</p>` : ''}
+    ${pg.message && pg.message !== pg.progressText ? `<p class="small muted">${esc(pg.message)}</p>` : ''}
+    ${runHistory}
     <div class="row wrap">
       ${b(pg.checking ? '正在检查…' : '立即刷新进度', 'check-bg-generation', '', 'primary sm', busy || pg.checking)}
       ${b(pg.autoPoll ? '暂停自动追踪' : '恢复自动追踪', 'toggle-bg-poll', '', 'sm', busy)}
@@ -1100,7 +1192,7 @@ function engineHealthBannerHTML(data) {
       <div class="row between wrap">
         <div class="grow">
           <strong>组合中未检测到有效的 ProxyFlow 命名与检测脚本</strong>
-          <div class="small mt1">当前 Sub-Store 组合「${esc(current.active.collection)}」缺少启用中的 ProxyFlow 脚本操作（可能未安装、已禁用，或在未刷新的 Sub-Store 前端编辑组合时被覆盖）。节点将缺少 IP 质量评分、命名标准化与免测标记。${canRepair ? ' 点击右侧按钮可从服务端备份无损恢复（严格保留当前全部订阅来源与密钥绑定）。' : ''}</div>
+          <div class="small mt1">组合订阅「${esc(current.active.collection)}」中的脚本可能缺失或已停用。节点重命名、IP 评分和免测标记暂不可用。${canRepair ? ' 可按原顺序恢复引擎，保留现有订阅来源。' : ' 无法核对备份或脚本位置，请先在 Sub-Store 检查组合中的操作顺序。'}</div>
         </div>
         <div class="row wrap">
           ${canRepair ? b(repairLabel, 'repair-engine-operator', '', 'primary sm', busy) : ''}
@@ -1111,26 +1203,40 @@ function engineHealthBannerHTML(data) {
     </div>`);
   }
   const pool = data.nodes.filter(item => item.reason !== 'AUTO_EXCLUDED' && item.reason !== 'UPSTREAM_REJECTED');
-  const acceptedCount = pool.filter(item => !item.reason).length;
-  const ratedCount = pool.filter(item =>
-    item.detection?.status === 'exempt' ||
-    (item.detection?.status === 'ok' && item.attributes?.grade && item.attributes.grade !== 'unknown')
-  ).length;
-  const globalRule = project.policy.workbench?.globalRule;
-  const preset = detectQualityPreset(globalRule);
-  if (pool.length > 0 && acceptedCount === 0 && ratedCount === 0 && globalRule) {
-    const canRelax = preset === 'clean-moderate';
+  const measurable = pool.filter(item => item.detection?.status !== 'exempt');
+  if (measurable.length && measurable.every(item => item.reason === 'GLOBAL_FILTER' &&
+      (!item.attributes?.grade || item.attributes.grade === 'unknown'))) {
     banners.push(`<div class="path warn-banner" data-testid="zero-rated-filter-banner" role="alert">
       <div class="row between wrap">
         <div class="grow">
-          <strong>全部 ${pool.length} 个节点均无 IP 质量评分，已被当前全局筛选全部排除</strong>
-          <div class="small mt1">这通常是因为组合中的命名与检测脚本未执行、尚未完成首次检测，或脚本在 Sub-Store 前端被覆盖。系统不会静默放行未检测节点；请先检查组合脚本并重新生成，或临时切回「排除高风险」（保留未检测节点）以便继续编排。</div>
+          <strong>${measurable.length} 个节点暂无评级，已被全局筛选排除</strong>
+          <div class="small mt1">${data.startingDetection
+            ? '请先保存检测设置，再刷新订阅节点。'
+            : '请核对筛选条件和检测结果。'} 可先创建链式线路。使用这些节点的线路会暂停，待节点通过筛选后再加入订阅。</div>
         </div>
         <div class="row wrap">
-          ${canRelax ? b('一键切回「排除高风险」', 'quick-relax-quality', '', 'primary sm') : b('调整全局筛选', 'node-sub', 'filter', 'sm')}
-          ${b('前往命名与检测', 'view', 'engine', 'ghost sm')}
+          ${b('查看已排除节点', 'browse-excluded-source', '', 'sm')}
+          ${b('调整全局筛选', 'node-sub-open', 'filter', 'sm')}
         </div>
       </div>
+    </div>`);
+  }
+  const failed = pool.filter(n => n.detection?.status === 'failed');
+  if (failed.length) {
+    const kept = failed.filter(n => !n.reason).length;
+    const retry = failed.filter(n => n.id);
+    const enabled = saved?.policy?.workbench?.engine?.enableIPLens !== false && engineStudio.binding?.hasEngineOperator !== false;
+    banners.push(`<div class="path info-banner" data-testid="failed-probes">
+      <div class="row between wrap">
+        <strong>${failed.length} 个节点未获取到出口 IP · 当前筛选保留 ${kept} 个，排除 ${failed.length - kept} 个</strong>
+        ${current && enabled ? Array.from({ length: Math.ceil(retry.length / 50) }, (_, i) =>
+          b(retry.length <= 50 ? '只重测失败的节点' : `重试第 ${i * 50 + 1}–${Math.min(retry.length, i * 50 + 50)} 个`, 'retry-failed', String(i * 50), 'sm', busy)).join('') : ''}
+      </div>
+      <details class="mt1"><summary class="small">查看节点与原因</summary>
+        <div class="small">服务器检测失败时，本地客户端仍可能连通。${current && !enabled ? '请先启用并保存 IP 检测设置。' : ''}</div>
+        ${failed.map(n => `<div class="row between wrap mt1"><span>${esc(named(n))}</span>
+          <span class="small">${esc(probeFailureText(n.detection) || '未获得出口 IP')} · ${n.reason ? '已排除' : '已保留'}</span></div>`).join('')}
+      </details>
     </div>`);
   }
   const existingExemptSources = new Set(
@@ -1154,12 +1260,12 @@ function engineHealthBannerHTML(data) {
     .sort((a, b) => b[1].failed - a[1].failed);
   if (failingSources.length) {
     const [topSrc, topStat] = failingSources[0];
-    const moreText = failingSources.length > 1 ? `（另有 ${failingSources.length - 1} 个来源同理）` : '';
+    const moreText = failingSources.length > 1 ? `（另有 ${failingSources.length - 1} 个来源遇到相同问题）` : '';
     banners.push(`<div class="path warn-banner" data-testid="source-timeout-banner" role="status">
       <div class="row between wrap">
         <div class="grow">
-          <strong>订阅来源「${esc(topSrc)}」大面积出口探测未通（${topStat.failed} / ${topStat.total} 个节点未取得出口 IP）${moreText}</strong>
-          <div class="small mt1">常见原因：该机场为国内中转或限制海外服务器连接，Sub-Store 所在服务器无法与节点建立探测通道（您在本地客户端通常仍可正常使用）；系统已启用跨区抽样熔断与 6 小时退避缓存避免反复空等。若确认该来源本地可用，可一键加入免测保护（跳过主动探测并允许进入策略组）。</div>
+          <strong>「${esc(topSrc)}」有 ${topStat.failed} / ${topStat.total} 个节点未获取到出口 IP${moreText}</strong>
+          <div class="small mt1">Sub-Store 可能连不上这个机场。请先在本地客户端试用。若本地可用，可将该来源设为免测。免测只跳过检测，全局筛选和用途限制仍然生效。</div>
         </div>
         <div class="row wrap">
           ${b('将该来源加入免测保护', 'quick-exempt-source', topSrc, 'primary sm')}
@@ -1175,16 +1281,22 @@ function dataBarHTML(data) {
   const observations = project.snapshot?.nodes?.length ?? 0;
   const acceptedCount = data.nodes.filter(item => !item.reason).length;
   const isRefresh = project.snapshot?.kind === 'preview' && !project.snapshot.generation;
-  const statusShowingError = Array.isArray(notice) && notice.length > 0;
+  const quality = current && isRefresh && saved?.policy?.workbench?.engine?.enableIPLens !== false &&
+    engineStudio.binding?.hasEngineOperator !== false && data.nodes.length
+    ? summarizeSnapshotQuality(data.nodes.filter(n => n.reason !== 'AUTO_EXCLUDED')).counts : null;
+  const statusShowingError = Array.isArray(notice?.content) && notice.content.length > 0;
   const opHint = nodeOperation?.state === 'loading' ? '正在获取订阅节点…' :
     nodeOperation?.state === 'background' ? '网页请求已断开，正在确认后台刷新结果' :
       nodeOperation?.state === 'failed' && !statusShowingError ? '最近一次获取失败，已保留当前节点和未保存的修改' : '';
   return `<div class="stack-sm">
     <div class="data-bar">
       <div class="grow">
-        <div class="data-bar-title">当前编辑节点 · ${isRefresh ? '本页刷新获取' : '上次成功快照'}${current ? ' ' + helpTip('nodeRefresh', 'bar') : ''}</div>
-        <div class="small mt1">${observations} 条来源记录 · ${data.nodes.length} 个去重节点 · ${acceptedCount} 个已保留 · ${esc(snapshotLabel())}${isRefresh ? ' · 关闭页面后不保留' : ''}</div>
-        ${data.namingPreviewChanged ? '<div class="small mt1 info-text" data-testid="naming-preview-banner">当前显示「命名与检测」最新命名预览 · 保存方案并生成正式订阅后生效</div>' : ''}
+        <div class="data-bar-title">节点数据 · ${isRefresh ? '本次获取' : '上次生成'}${current ? ' ' + helpTip('nodeRefresh', 'bar') : ''}</div>
+        <div class="small mt1">${observations} 条记录 · 去重后 ${data.nodes.length} 个节点 · 保留 ${acceptedCount} 个 · ${esc(snapshotLabel())}${isRefresh ? ' · 关闭页面后不保留' : ''}</div>
+        ${quality ? `<div class="small mt1" data-testid="refresh-quality-summary">纯净 ${quality.clean} · 正常 ${quality.moderate} · 存疑 ${quality.elevated} · 高风险 ${quality.high_risk} · 未评级 ${quality.unknown} · 探测未通 ${quality.failed} · 免测 ${quality.exempt}
+          <div>${esc(qualityFilterSummary(effectiveGlobalRule(project.policy.workbench)))}
+            ${nodeSub !== 'filter' ? b('设置全局筛选', 'node-sub', 'filter', 'ghost sm') : ''}</div></div>` : ''}
+        ${data.namingPreviewChanged ? '<div class="small mt1 info-text" data-testid="naming-preview-banner">正在预览新名称。保存方案并重新生成订阅后生效。</div>' : ''}
         ${opHint ? `<div class="small mt1 ${nodeOperation.state === 'failed' ? 'error' : 'info-text'}">${esc(opHint)}</div>` : ''}
       </div>
       <div class="row wrap">
@@ -1196,7 +1308,7 @@ function dataBarHTML(data) {
     ${current ? `<details class="path" data-testid="advanced-refresh-menu">
       <summary class="small" style="cursor:pointer">精准重测（出口 / 全量）</summary>
       <div class="row between wrap mt1">
-        <span class="small">日常刷新默认复用 L1–L3 缓存；仅当怀疑批量换 IP 或需要彻底重算时按需使用（单个节点可在详情「IP 体检报告」右上角点「重测此节点」）。</span>
+        <span class="small">日常刷新会优先用缓存。怀疑机场批量换了 IP，可重测全部出口。只测一个节点，请打开它的「IP 体检报告」，点「重测此节点」。</span>
         <div class="row wrap">
           ${b('重测全部出口（复用情报）', 'refresh-eip-all', '', 'sm', busy)}
           ${b('全量强制重测（含情报）', 'refresh-full-all', '', 'ghost danger sm', busy)}
@@ -1259,13 +1371,13 @@ function navReturnBarHTML() {
   const prev = navHistory.at(-1);
   return `<div class="nav-return-bar">
     ${b('← 返回 ' + prev.label, 'nav-back', '', 'ghost sm')}
-    <span class="small">查看完可一键返回原位置</span>
+    <span class="small">返回后保留原位置</span>
   </div>`;
 }
 
 function groupPage(data, group) {
   const filteredGroups = data.groups.filter(item =>
-    match(item.name, groupQuery) && (groupType === 'all' || item.type === groupType));
+    (match(item.name, groupQuery) || (item.base && match(item.base, groupQuery))) && (groupType === 'all' || item.type === groupType));
   const listPane = `<aside class="list-pane">
     <div class="list-pane-head">
       <div class="row between"><strong>策略组</strong>${b('＋ 新建', 'newgroup', '', 'ghost sm', !project.template)}</div>
@@ -1276,7 +1388,7 @@ function groupPage(data, group) {
       navigation(
         item,
         group?.key === item.key,
-        item.frontEmptyFallback ? '空前置组 · REJECT 兜底' : item.role === 'front' ? '前置专用' : item.emptyFallback ? '空组 · 生成兜底' : '',
+        project.policy.workbench?.pendingImport?.includes(item.name) ? '待配置' : item.frontEmptyFallback ? '空前置组 · REJECT 兜底' : item.role === 'front' ? '前置专用' : item.emptyFallback ? '空组 · 生成兜底' : '',
         item.members.length,
         isFilterScopeDirty('group:' + item.name) ? '<span class="navitem-staged-dot">待应用</span>' : '',
       )).join('') || '<div class="empty">暂无策略组</div>'}</div>
@@ -1289,8 +1401,8 @@ function groupPage(data, group) {
   if (!group) {
     return `<div class="page">
       ${navReturnBarHTML()}
-      <div class="page-head"><div><h2>策略组</h2><p>维护策略组成员、自动筛选、排序与出站用途。</p></div></div>
-      <div class="card"><div class="empty">请先在「YAML 模板」导入模板或在「系统设置」连接 Sub-Store 工作区。</div></div>
+      <div class="page-head"><div><h2>策略组</h2><p>添加成员，设置自动筛选、排序和出站用途。</p></div></div>
+      <div class="card"><div class="empty">请先导入 YAML 模板，再配置策略组。 ${b('前往 YAML 模板', 'view-open', 'template', 'ghost sm')}</div></div>
     </div>`;
   }
 
@@ -1313,18 +1425,25 @@ function groupPage(data, group) {
 
   const memberInfo = name => {
     const resource = data.activeByName.get(name);
+    const isMissingRef = !resource && fixedSet.has(name);
     const inAuto = Boolean(resource?.id && autoIds.has(resource.id));
     const inManual = resource?.id ? manualNodeIds.has(resource.id) : fixedSet.has(name);
-    const kindLabel = resource?.kind === 'builtin' ? '内置出站' : resource?.kind === 'group' ? '策略组' : resource?.kind === 'line' ? '链式线路' : '节点';
-    const sourceTag = inAuto && inManual ? '自动匹配 · 已固定在此组' : inAuto ? '自动添加' : '手动添加';
-    const extra = resource?.kind === 'node' ? from(resource) : resource?.description ?? '';
-    return { resource, inAuto, inManual, kindLabel, sourceTag, extra, limit: memberIdentityLimit(resource) };
+    const kindLabel = isMissingRef ? '失效引用（目标组已删除或不存在）'
+      : resource?.kind === 'builtin' ? '内置出站'
+      : resource?.kind === 'group' ? '策略组'
+      : resource?.kind === 'line' ? '链式线路'
+      : '节点';
+    const sourceTag = isMissingRef ? '需移除' : inAuto && inManual ? '自动匹配 · 已固定在此组' : inAuto ? '自动添加' : '手动添加';
+    const extra = resource?.kind === 'node' ? from(resource) : resource?.kind === 'group' ? groupHint(resource) : resource?.description ?? '';
+    return { resource, isMissingRef, inAuto, inManual, kindLabel, sourceTag, extra, limit: memberIdentityLimit(resource) };
   };
 
   const allEntries = group.members.map((name, index) => ({ name, index, ...memberInfo(name) }));
+  const missingEntries = allEntries.filter(entry => entry.isMissingRef);
   const autoCount = allEntries.filter(entry => entry.inAuto).length;
   const manualCount = allEntries.filter(entry => entry.inManual).length;
   const isFixedKind = resource => resource?.kind === 'group' || resource?.kind === 'builtin';
+  const isFixedEntry = entry => entry.isMissingRef || isFixedKind(entry.resource);
   const groupSortMode = () => {
     const order = group.membership?.order;
     if (Array.isArray(order) && order.length) {
@@ -1343,8 +1462,8 @@ function groupPage(data, group) {
   const currentSortMode = groupSortMode();
   const pinnedOrder = Array.isArray(group.membership?.pinned) ? group.membership.pinned : [];
   const pinnedSet = new Set(pinnedOrder);
-  const fixedAllEntries = allEntries.filter(entry => isFixedKind(entry.resource));
-  const nodeAllEntries = allEntries.filter(entry => !isFixedKind(entry.resource));
+  const fixedAllEntries = allEntries.filter(entry => isFixedEntry(entry));
+  const nodeAllEntries = allEntries.filter(entry => !isFixedEntry(entry));
   const pinnedAllEntries = currentSortMode !== 'custom'
     ? nodeAllEntries.filter(entry => entry.resource?.id && pinnedSet.has(entry.resource.id))
     : [];
@@ -1363,11 +1482,11 @@ function groupPage(data, group) {
   const sortModeHints = {
     original: '按订阅采集顺序排列 · 点置顶可固定前排，上下移将转为自定义',
     alpha: '按首字母 / 拼音自动排列（新增节点自动归位）· 点置顶可固定前排而不破坏自动排序',
-    grade: '按 IP 质量优先自动排列（新增节点自动归位）· 点置顶可固定前排而不破坏自动排序',
+    grade: '按 IP 质量自动排序，免测节点排在最后。手动置顶优先。',
     source: '按来源分组自动排列（新增节点自动归位）· 点置顶可固定前排而不破坏自动排序',
   };
   const visibleEntries = allEntries.filter(entry => {
-    const searchHaystack = [entry.name, entry.resource?.providerName, ...(entry.resource?.providerNames ?? [])].filter(Boolean).join(' ');
+    const searchHaystack = [entry.name, entry.resource?.kind === 'group' && entry.resource.base, entry.resource?.providerName, ...(entry.resource?.providerNames ?? [])].filter(Boolean).join(' ');
     if (!match(searchHaystack, memberQuery)) return false;
     if (memberTab === 'auto') return entry.inAuto;
     if (memberTab === 'manual') return entry.inManual;
@@ -1382,8 +1501,8 @@ function groupPage(data, group) {
     ${propRow('策略组类型 ' + helpTip('groupType', 'g'), `<span class="small mono">${esc(typeDisplay)}</span>${group.dynamic ? b('在模板中维护', 'view', 'template', 'ghost sm') : b('修改类型', 'editgroup-type', group.key, 'ghost sm')}`)}
     ${propRow('出站用途 ' + helpTip('groupRole', 'g'), select('inline-group-role', group.role, '出站用途', [['normal', '不限制（普通策略组）'], ['front', '前置专用']]), 'inline-group-role')}
     <div class="prop-note">${group.role === 'front'
-      ? `前置专用组用于隔离「仅前置」节点，组内仅允许放节点或其他前置专用组。若需在组内嵌套 Proxy / HK 等普通策略组作为前置，请切回「不限制（普通策略组）」（普通策略组同样可被链式线路选作前置）。${group.type !== 'select' ? ' 当前为自动测速/智能优选类型，会向测速地址发起探测；若前置为无法联网的封闭内网专线，建议改用「手动选择」。' : ''}`
-      : '普通策略组同样可被链式线路选作前置（含自动优选与智能优选），且可自由嵌套 Proxy / 地区等其他普通策略组；仅在需要隔离「仅前置」节点时才切为「前置专用」。'}</div>
+      ? `前置专用组只能添加可作前置的节点或其他前置专用组。要加入普通策略组，请把本组改为「不限制（普通策略组）」。${group.type !== 'select' ? ' 本组会访问测速地址。若前置是无法访问外网的内网专线，建议改用「手动选择」。' : ''}`
+      : '普通策略组也能用作前置。只有需要加入「仅前置」节点时，才需要改为「前置专用」。'}</div>
     ${propRow('客户端显示', `<div class="seg" role="group" aria-label="客户端显示">
       <button type="button" data-act="inline-group-hidden" data-id="no" aria-pressed="${!group.hidden ? 'true' : 'false'}" class="${!group.hidden ? 'on' : ''}">显示</button>
       <button type="button" data-act="inline-group-hidden" data-id="yes" aria-pressed="${group.hidden ? 'true' : 'false'}" class="${group.hidden ? 'on' : ''}">隐藏</button>
@@ -1397,7 +1516,7 @@ function groupPage(data, group) {
     usage.parentGroups.length ? `${usage.parentGroups.length} 个上级组` : '',
     usage.frontLines.length ? `${usage.frontLines.length} 条链式线路` : '',
   ].filter(Boolean);
-  const usageOpen = Object.hasOwn(groupUsageOpen, group.name) ? groupUsageOpen[group.name] : usage.total <= 8;
+  const usageOpen = groupUsageOpen[group.name] === true;
   const rulesExpanded = Boolean(groupRulesExpanded[group.name]);
   const ruleLimit = 5;
   const shownRules = rulesExpanded ? usage.rules : usage.rules.slice(0, ruleLimit);
@@ -1429,7 +1548,7 @@ function groupPage(data, group) {
     ${usage.frontLines.map(({ line, groups: assignedNames }) => {
       const frontEmpty = Boolean(group.frontEmptyFallback && !line.paused);
       const badge = line.paused
-        ? `<span class="badge warn">已暂停 · ${esc(pauseReasonLabels[line.pauseReason] ?? '依赖未生效')}</span>`
+        ? `<span class="badge warn">已暂停 · ${esc(pauseReasonLabels[line.pauseReason] ?? '前置或落地暂不可用')}</span>`
         : frontEmpty
           ? '<span class="badge warn">前置空组 · REJECT</span>'
           : '<span class="badge good">已生效</span>';
@@ -1449,11 +1568,11 @@ function groupPage(data, group) {
     <div class="row mt2" style="justify-content:center">${b('查看模板规则', 'view-template-rules', '', 'ghost sm')}</div>
   </div>`;
   const usageNoteHtml = usage.unverifiable.length
-    ? `<div class="pad-sm small pendingtext">注意：模板中有 ${usage.unverifiable.length} 条无法自动判定出站目标的规则（如非受支持规则类型），未计入以上直接引用统计；以上仅统计 rules 与 sub-rules 中的已确认直接目标，不推断 DNS 或运行期流量走向。</div>`
-    : `<div class="pad-sm small">仅统计当前已应用编排中的直接引用（rules、sub-rules、上级策略组与前置绑定线路），不代表客户端当前选择或实际流量连通性。</div>`;
+    ? `<div class="pad-sm small pendingtext">有 ${usage.unverifiable.length} 条规则无法确定出站目标，未计入统计。这里只统计 rules 和 sub-rules 中的直接引用，不含 DNS 设置或实际流量。</div>`
+    : `<div class="pad-sm small">这里只显示规则、其他策略组和链式线路对本组的直接引用。实际流量取决于客户端的选择和连接情况。</div>`;
   const usageCardHtml = `<details class="card usage-card" data-group-usage="${esc(group.name)}" ${usageOpen ? 'open' : ''}>
     <summary>
-      <div class="row"><span>使用位置</span><span class="badge">${usage.total}</span></div>
+      <div class="row"><span>谁在引用本组</span><span class="badge">${usage.total}</span></div>
       <div class="row"><span class="small">${esc(usageParts.join(' · ') || '暂无直接引用')}</span><span class="usage-chevron">${icon('down')}</span></div>
     </summary>
     ${usageRowsHtml}
@@ -1464,7 +1583,14 @@ function groupPage(data, group) {
     currentRule ? `已启用 · 预计匹配 ${autoIds.size} 个节点${autoIds.size !== autoCount ? ` · 实际自动成员 ${autoCount} 个` : ''}` :
     group.setting?.match?.anyOf.length ? '旧版属性选择器' : '未启用 · 仅手动添加';
 
+  const replaceFilter = autoEnabled && pendingFilterReplacement(group);
   const autoPanelBody = `<div class="pad-sm stack">
+    ${pendingImport && originalDetail?.blank ? `<div class="path warn-banner row wrap between">
+      <span>该组因模板变更变为空组。请添加成员/自动条件，或确认暂留空组（生成时自动用 REJECT 兜底）。</span>
+      <div class="row wrap">
+        ${b('暂留空组（自动兜底）', 'import-keep-empty', group.key, 'sm')}
+        ${!builtinMemberRestriction(group, 'REJECT') ? b('仅使用拒绝', 'import-reject', group.key, 'ghost sm') : ''}
+      </div></div>` : ''}
     <div class="row between wrap">
       <div class="grow">
         <div class="row"><strong>自动添加</strong> ${helpTip('autoAdd', 'g')}</div>
@@ -1484,13 +1610,13 @@ function groupPage(data, group) {
       ${autoEnabled ? `
         ${inlineFilterHTML({ scope, draft: groupDraft, ...evalFilter, isGroup: true })}
         ${!activeConditionTree(groupDraft)?.items?.length && !groupDraft.include?.length && !groupDraft.exclude?.length && groupDraft.sourceMode !== 'selected' && !groupDraft.tree
-          ? '<div class="path info-banner">当前未限制匹配范围：将加入全部符合本组出站用途的节点（不含内置出站及其他策略组）。</div>' : ''}
-      ` : '<p class="small">关闭自动添加后仅解除自动匹配关系；已固定在此组的成员与人工排除记录不受影响。</p>'}
+          ? '<div class="path info-banner">未设置条件，将加入所有符合本组用途的节点。不含内置出站和其他策略组。</div>' : ''}
+      ` : '<p class="small">关闭后不再自动添加节点。手动固定的成员和排除记录会保留。</p>'}
       <div class="row between wrap">
-        <span class="small">应用后更新下方实际成员，不写入远端。</span>
+        <span class="small">${replaceFilter ? '新条件将取代原模板中未转换的条件，请核对筛选结果。' : '应用后更新下方实际成员，不写入远端。'}</span>
         <div class="row wrap">
           ${b('放弃修改', 'f-cancel', scope, 'ghost', !filterDirty)}
-          ${b('应用设置', 'f-apply', scope, 'primary', !filterDirty || (autoEnabled && !evalFilter?.valid))}
+          ${b(replaceFilter ? '应用并替换原条件' : '应用设置', replaceFilter ? 'f-replace' : 'f-apply', scope, 'primary', !filterDirty || (autoEnabled && !evalFilter?.valid))}
         </div>
       </div>
     </div>` : ''}
@@ -1498,7 +1624,7 @@ function groupPage(data, group) {
 
   const renderMemberRow = (entry, { moveAction = 'member-move', moveIndex = entry.index, moveMax = group.members.length - 1, disableUp = moveIndex <= 0, disableDown = moveIndex >= moveMax, pinMode = 'auto' } = {}) => {
     const canReorder = !group.dynamic && !unstableOrder && moveMax > 0;
-    const isNodeLike = !isFixedKind(entry.resource) && Boolean(entry.resource?.id);
+    const isNodeLike = !isFixedEntry(entry) && Boolean(entry.resource?.id);
     const showPinTop = !group.dynamic && !unstableOrder && currentSortMode !== 'custom' && isNodeLike && pinMode !== 'none';
     const isPinnedTop = showPinTop && pinnedSet.has(entry.resource.id);
     const isNodeEntry = entry.resource?.kind === 'node';
@@ -1509,13 +1635,13 @@ function groupPage(data, group) {
       : renderDisplayNameHtml(entry.name);
     const upLabel = moveAction === 'pin-top-move' ? '上移置顶顺序' : moveAction === 'member-move-fixed' ? '上移策略组引用' : (currentSortMode === 'custom' ? '上移成员' : '上移节点（切换为自定义排序）');
     const downLabel = moveAction === 'pin-top-move' ? '下移置顶顺序' : moveAction === 'member-move-fixed' ? '下移策略组引用' : (currentSortMode === 'custom' ? '下移成员' : '下移节点（切换为自定义排序）');
-    return `<div class="item" data-anchor="member:${esc(entry.name)}">
+    return `<div class="item" data-anchor="member:${esc(entry.name)}"${entry.isMissingRef ? ' data-missing-ref="1"' : ''}>
       <span class="member-index">${entry.index + 1}</span>
       ${memberSymbol ? `<span class="symbol">${memberSymbol}</span>` : ''}
       <div class="grow">
-        <div class="name" title="${esc(entry.name)}">${canOpen(entry.resource)
+        <div class="name row wrap" title="${esc(entry.name)}">${canOpen(entry.resource)
           ? `<button type="button" class="name-link" data-act="open" data-id="${esc(entry.resource.key)}" title="点击查看详情：${esc(entry.name)}">${nameHtml}</button>`
-          : nameHtml}</div>
+          : nameHtml}${entry.isMissingRef ? '<span class="badge error">引用已失效</span>' : ''}</div>
         <div class="small">${esc([entry.kindLabel, entry.sourceTag, entry.extra, entry.limit].filter(Boolean).join(' · '))}</div>
       </div>
       <div class="row">
@@ -1534,9 +1660,9 @@ function groupPage(data, group) {
     ['source', '排序：按来源分组'],
     ...(currentSortMode === 'custom' ? [['custom', '排序：自定义']] : []),
   ];
-  const fixedVisibleEntries = partitionedMembers ? visibleEntries.filter(entry => isFixedKind(entry.resource)) : [];
+  const fixedVisibleEntries = partitionedMembers ? visibleEntries.filter(entry => isFixedEntry(entry)) : [];
   const pinnedVisibleEntries = partitionedMembers ? visibleEntries.filter(entry => entry.resource?.id && pinnedSet.has(entry.resource.id)) : [];
-  const unpinnedVisibleEntries = partitionedMembers ? visibleEntries.filter(entry => !isFixedKind(entry.resource) && !(entry.resource?.id && pinnedSet.has(entry.resource.id))) : [];
+  const unpinnedVisibleEntries = partitionedMembers ? visibleEntries.filter(entry => !isFixedEntry(entry) && !(entry.resource?.id && pinnedSet.has(entry.resource.id))) : [];
   const membersListHtml = visibleEntries.length
     ? (partitionedMembers
       ? `${fixedVisibleEntries.length ? `<div class="member-section-head" data-testid="group-fixed-section">
@@ -1568,12 +1694,12 @@ function groupPage(data, group) {
         }).join('')}` : ''}`
       : visibleEntries.map(entry => renderMemberRow(entry)).join(''))
     : `<div class="empty">
-    ${allEntries.length ? '当前筛选范围没有匹配成员' : `
+    ${allEntries.length ? '当前筛选范围没有匹配成员' : pendingImport ? '请先完成上方的成员配置' : `
       <strong>暂无成员</strong>
       <p class="small mt1">${groupDiagErrors.length
         ? '该策略组存在编排阻断问题，请先前往「配置检查」处理。'
         : group.frontEmptyFallback
-          ? '当前无可用前置成员；生成订阅时将派生唯一 REJECT 拒绝新流量，有效前置恢复后自动取消。'
+          ? '暂无可用前置。生成时本组只保留 REJECT，拒绝新连接。有可用前置后自动恢复。'
           : '生成订阅时将使用 REJECT 拒绝连接，有成员后自动取消。'}</p>
       <div class="row mt2" style="justify-content:center">
         ${b('设置自动添加', 'g-filter-toggle', group.name, 'sm', group.dynamic)}
@@ -1593,14 +1719,18 @@ function groupPage(data, group) {
       </div>
     </div>
     ${allEntries.length ? `<div class="toolbar"><div class="grow">${input('memberQuery', memberQuery, '搜索组内成员或机场原名')}</div></div>` : ''}
-    ${currentSortMode === 'custom' && fixedAllEntries.length && nodeAllEntries.length ? '<div class="small muted">当前为自定义顺序（支持策略组与节点自由混排）；在上方排序下拉切换为自动排序可恢复分组置顶并让新增节点自动归位。</div>' : ''}
+    ${missingEntries.length && !group.dynamic ? `<div class="path error-banner row between wrap" data-testid="missing-refs-banner">
+      <span>本组含 ${missingEntries.length} 项已删除或不存在的成员引用（${esc(missingEntries.map(e => e.name).join('、'))}），会导致保存受阻。</span>
+      ${b('一键清理失效引用', 'clean-missing-refs', group.name, 'sm')}
+    </div>` : ''}
+    ${currentSortMode === 'custom' && fixedAllEntries.length && nodeAllEntries.length ? '<div class="small muted">当前可混排节点和策略组。要让策略组排在前面、新节点自动排序，请在上方切换到自动排序。</div>' : ''}
     ${unstableOrder ? '<p class="small pendingtext">组内有无稳定身份的节点，无法保存该组人工排序。</p>' : ''}
   </div>
   ${membersListHtml}
   ${pausedInGroup.length ? `<div class="pad-sm section"><details class="refs" open><summary>暂未生效（${pausedInGroup.length}）· 不计入实际成员</summary>
     <div class="mt1">${pausedInGroup.map(line => actionRow(named(line),
-      `${pauseReasonLabels[line.pauseReason] ?? '依赖未生效'} · 原身份恢复后自动加入`, 'line',
-      b('查看线路', 'open-line', line.key, 'ghost sm'))).join('')}</div>
+      `${pauseReasonLabels[line.pauseReason] ?? '前置或落地暂不可用'} · 原节点恢复后自动加入`, 'line',
+      `<div class="row wrap">${b('查看线路', 'open-line', line.key, 'ghost sm')}${!group.dynamic ? b('移除', 'unassign-paused-line', line.id, 'ghost danger sm') : ''}</div>`)).join('')}</div>
   </details></div>` : ''}
   ${group.setting?.exclude?.length ? `<div class="pad-sm section"><details class="refs"><summary>人工排除（${group.setting.exclude.length}）</summary>
     <div class="mt1">${group.setting.exclude.map(id => actionRow(named(data.byKey.get(id)) || '暂未出现的节点', '已从自动匹配排除', 'node', b('取消排除', 'unexclude', id, 'ghost sm'))).join('')}</div>
@@ -1609,7 +1739,7 @@ function groupPage(data, group) {
   return `<div class="page">
     ${navReturnBarHTML()}
     <div class="page-head">
-      <div><h2>策略组</h2><p>维护策略组属性、使用位置、自动添加条件、手动成员与统一排序。</p></div>
+      <div><h2>策略组</h2><p>添加成员，设置自动筛选、排序和出站用途。</p></div>
     </div>
     ${engineHealthBannerHTML(data)}
     <div class="mobilepick">
@@ -1626,24 +1756,31 @@ function groupPage(data, group) {
           </div>
         </div>
         ${card('组属性', propsBody)}
-        ${usageCardHtml}
-        ${pendingImport ? card('原成员待处置', `<div class="pad-sm stack-sm">
+        ${pendingImport && !originalDetail?.blank ? card('核对原模板成员', `<div class="pad-sm stack-sm">
           <p class="small">${esc(originalDetail?.reason ?? '请核对原模板成员与当前成员设置。')}</p>
           ${originalDetail?.missing?.length ? `<p class="small">待绑定 · ${esc(originalDetail.missing.map(ref => ref.name).join('、'))}</p>` : ''}
           <div class="row wrap">
             ${originalDetail?.missing?.length ? b('核对待绑定节点', 'import-references', group.key, 'sm') : ''}
-            ${b('确认使用当前成员设置', 'import-resolve', group.key, 'primary sm', !group.members.length)}
+            ${!group.members.length && !currentRule
+              ? b(originalDetail?.missing?.length ? '放弃待绑定项，暂留空组' :
+                  originalDetail?.automatic?.length ? '放弃未转换条件，暂留空组' : '暂留空组（自动兜底）',
+                  'import-keep-empty', group.key, 'sm') : ''}
+            ${!group.members.length && !currentRule && !originalDetail?.missing?.length && !builtinMemberRestriction(group, 'REJECT')
+              ? b('仅使用拒绝', 'import-reject', group.key, 'ghost sm') : ''}
+            ${group.members.length || currentRule ? b(originalDetail?.missing?.length ? '放弃待绑定项，使用当前成员' :
+              originalDetail?.automatic?.length ? '放弃未转换的条件，使用当前设置' : '确认使用当前设置', 'import-resolve', group.key, 'primary sm') : ''}
           </div>
-        </div>`, '<span class="badge warn">待处置</span>') : ''}
+        </div>`, '<span class="badge warn">待配置</span>') : ''}
         ${card('成员设置', autoPanelBody)}
         ${card(`实际成员 <span class="badge">${group.members.length}</span>`, membersBody)}
+        ${usageCardHtml}
       </div>
     </div>
   </div>`;
 }
 
 function assignmentButton(line, assigned, compact = false) {
-  if (!line.active || line.paused || line.legacy) return '';
+  if ((!line.active && !isAssignablePausedLine(line)) || line.legacy) return '';
   return b(assigned.length ? '调整分配' : '＋ 加入策略组', 'line-assign', line.key,
     compact ? 'sm' : assigned.length ? '' : 'primary');
 }
@@ -1669,7 +1806,8 @@ function linesSubPage(data) {
           : !item.active
             ? '未生效'
             : '';
-      const sub = `${assigned.length ? `已加入 ${assigned.length} 个组` : '未分配'}${stateText ? ' · ' + stateText : ''}`;
+      const binding = item.target?.kind === 'group' ? '策略组前置' : item.target?.kind === 'node' ? '固定节点前置' : '未绑定前置';
+      const sub = `${binding} · ${assigned.length ? `已加入 ${assigned.length} 个组` : '未分配'}${stateText ? ' · ' + stateText : ''}`;
       return navigation(item, selectedLine?.key === item.key, sub);
     }).join('') || '<div class="empty">暂无链式线路</div>'}</div>
     <div class="list-pane-foot">
@@ -1696,12 +1834,12 @@ function linesSubPage(data) {
     const statusBadge = frontGroupDeleted || unboundTarget
       ? '<span class="badge error">前置需处理</span>'
       : selectedLine.paused
-        ? `<span class="badge warn">已暂停 · ${esc(pauseReasonLabels[selectedLine.pauseReason] ?? '依赖未生效')}</span>`
+        ? `<span class="badge warn">已暂停 · ${esc(pauseReasonLabels[selectedLine.pauseReason] ?? '前置或落地暂不可用')}</span>`
         : !selectedLine.active
           ? '<span class="badge warn">未生效</span>'
           : isFrontEmpty
             ? '<span class="badge warn">前置空组 · REJECT</span>'
-            : '<span class="badge good">依赖齐全</span>';
+            : '<span class="badge good">前置和落地已配置</span>';
 
     const frontKindLabel = selectedLine.target?.kind === 'group' ? '前置策略组'
       : selectedLine.target?.kind === 'node' ? '前置节点' : '前置绑定';
@@ -1727,20 +1865,20 @@ function linesSubPage(data) {
       ? b('查看节点', 'open', landingNode.key, 'ghost sm')
       : `<span class="badge warn">${esc(landingNode?.reason === 'AUTO_EXCLUDED' ? '自动排除' : landingNode?.reason === 'GLOBAL_FILTER' ? '已全局排除' : landingNode?.reason === 'UPSTREAM_REJECTED' ? '上游拒绝' : '未出现')}</span>${b('配置检查', 'open-stale', '', 'ghost sm')}`;
 
-    const modeDesc = selectedLine.target?.kind === 'group' ? '按前置策略组连接（前置与所属策略组独立）'
-      : selectedLine.target?.kind === 'node' ? '使用固定前置节点连接（前置与所属策略组独立）' : '待重新指定前置';
+    const modeDesc = selectedLine.target?.kind === 'group' ? '前置由策略组选择'
+      : selectedLine.target?.kind === 'node' ? '使用固定前置节点' : '待重新指定前置';
 
     const statusBanner = frontGroupDeleted
-      ? `<div class="path error-banner row between wrap"><span>前置策略组「${esc(selectedLine.target.name)}」已不存在，当前阻断正式保存与生成。</span>${b('编辑前置', 'editline', selectedLine.key, 'ghost sm')}</div>`
+      ? `<div class="path error-banner row between wrap"><span>前置策略组「${esc(selectedLine.target.name)}」已不存在。请先更换前置，再保存方案并生成订阅。</span>${b('编辑前置', 'editline', selectedLine.key, 'ghost sm')}</div>`
       : unboundTarget
         ? `<div class="path error-banner row between wrap"><span>模板迁移后原前置「${esc(unboundTarget)}」已移除，需重新选定前置或移除此线路。</span>${b('编辑前置', 'editline', selectedLine.key, 'ghost sm')}</div>`
         : selectedLine.paused
-          ? `<div class="path warn-banner">${esc(pauseReasonLabels[selectedLine.pauseReason] ?? '依赖未生效')}，本次生成会跳过此线路；原前置绑定与策略组分配均保留，原有效连接身份恢复后自动启用。不会取消前置直接连接落地。</div>`
+          ? `<div class="path warn-banner">${esc(pauseReasonLabels[selectedLine.pauseReason] ?? '前置或落地暂不可用')}。本次生成会跳过这条线路，不会绕过前置。前置和分组设置已保留，原节点恢复并通过筛选后自动启用。</div>`
           : isFrontEmpty
-            ? '<div class="path warn-banner">前置策略组当前暂无可用成员；生成时保留该前置绑定并由系统派生唯一 REJECT 拒绝新流量，有效前置恢复后自动撤销。</div>'
+            ? '<div class="path warn-banner">前置组暂无可用成员。生成时仍保留前置，组内只放 REJECT，拒绝新连接。有可用成员后自动恢复。</div>'
             : selectedLine.target?.kind === 'group'
-              ? '<div class="path info-banner">客户端从前置策略组中选择节点。前置组控制连接路径，下方「所在策略组」决定哪些策略组可以选用这条线路，二者完全独立。</div>'
-              : '<div class="path info-banner">此线路仅使用指定固定前置节点；该节点缺失时会暂停线路而不会自动改用其他前置或裸连落地。</div>';
+              ? '<div class="path info-banner">客户端从前置组中选择节点。「所在策略组」决定哪些组能使用这条线路。请在 Mihomo 中测试连接。</div>'
+              : '<div class="path info-banner">这条线路使用固定前置。前置缺失或被排除时，线路会暂停。单个节点的评级不能说明整条线路是否可用，请在 Mihomo 中测试。</div>';
 
     const flowCard = card('连接顺序（前置 → 落地）', `<div class="flow-grid">
       <div class="flow-step">
@@ -1768,7 +1906,11 @@ function linesSubPage(data) {
       }).join('')
       : `<div class="empty">
         <strong>尚未加入策略组</strong>
-        <p class="small mt1">${isPaused ? '线路暂停中，恢复后可分配到策略组。' : '可以同时加入多个策略组，也可以先留作备用。'}</p>
+        <p class="small mt1">${isAssignablePausedLine(selectedLine)
+          ? '现在就能分配到策略组。通过全局筛选后，这条线路会自动在组内生效。'
+          : isPaused
+            ? '前置或落地节点缺失，或已被来源排除。恢复后即可分配到策略组。'
+            : '可以同时加入多个策略组，也可以先留作备用。'}</p>
       </div>`;
 
     detailHTML = `<div class="detail-pane">
@@ -1813,7 +1955,7 @@ function nodePage(data, node, visibleNodes) {
     body = linesSubPage(data);
   } else if (nodeSub === 'auto') {
     body = card('自动排除', `<div class="pad stack">
-      <p class="small">自动识别并排除机场订阅中的配额、到期、官网、社群等公告信息条目；探测未通的代理节点保留在节点列表中，可在全局或策略组筛选中按需控制。恢复后仍按全局条件筛选，保存方案后会记住选择。</p>
+      <p class="small">自动排除流量余额、到期时间、官网等公告。检测失败的节点仍在节点列表里。恢复的条目仍受全局筛选限制，保存方案后会记住选择。</p>
       ${auto.map(item => {
         const excluded = item.reason === 'AUTO_EXCLUDED';
         const displayName = named(item);
@@ -1843,16 +1985,6 @@ function nodePage(data, node, visibleNodes) {
         ${!current && Object.hasOwn(project.sources, id) ? b('移除来源', 'source-remove', id, 'ghost danger sm') : ''}
       </div>`);
     }).join('') || '<div class="empty">暂无节点来源</div>';
-    const substoreGuideCard = `<div class="card pad-sm ops-shortcut-card" data-testid="substore-cache-log-guide">
-      <div class="grow">
-        <strong class="small">定时自动运行、Bark 推送与 Sub-Store 缓存/日志建议</strong>
-        <div class="small muted mt1">已统一收口至左侧「系统设置」，随时管理每日定时同步、加密 Bark 告警与缓存建议。</div>
-      </div>
-      <div class="row wrap">
-        ${b('定时与通知', 'ops-open', 'schedule', 'sm')}
-        ${b('使用指南', 'ops-open', 'guide', 'ghost sm')}
-      </div>
-    </div>`;
     body = `<div class="stack">
       ${card('订阅与节点来源', sourceRows,
         `${current ? `<span class="small">Sub-Store 组合 · ${esc(current.active.collection)}</span>${b('同步后台节点快照', 'latest', '', 'ghost sm', busy, 'title="仅同步后台定时任务或外部生成刚更新的节点状态与 IP 报告，不重新检测，也不生成 YAML"')}` : ''}${canMigrate ? b('预览合并重复节点', 'migrate-resources', '', 'ghost sm', busy) : ''}`)}
@@ -1863,7 +1995,6 @@ function nodePage(data, node, visibleNodes) {
         ${fileInput('nodes', '添加或更新来源 YAML', '.yaml,.yml,.json')}
         ${fileInput('snapshot', '导入脱敏快照 JSON', '.json')}
       </div>`) : ''}
-      ${substoreGuideCard}
     </div>`;
   } else if (nodeSub === 'filter') {
     if (!project.template && !data.nodes.length) {
@@ -1876,16 +2007,16 @@ function nodePage(data, node, visibleNodes) {
         ${b('停用筛选', 'f-disable', 'global', 'ghost sm', !project.policy.workbench?.globalRule && !isDirtyFilter)}
         ${b('应用筛选', 'f-apply', 'global', 'primary sm', !isDirtyFilter || !evalRes.valid)}`;
       const allowIds = project.policy.workbench?.globalAllow ?? [];
-      const allowCard = allowIds.length ? `<div data-testid="global-allow-list">${card(`豁免全局排除 <span class="badge">${allowIds.length}</span>`,
-        `<div class="pad-sm stack-sm"><p class="small">以下节点已加入全局豁免名单：无论当前或未来是否符合上方全局筛选条件，都不会被自动排除（适合固定前置或主力节点）；它们仍会正常进行 IP 体检并保留真实评级。</p>${allowIds.map(allowId => {
+      const allowCard = allowIds.length ? `<div data-testid="global-allow-list">${card(`跳过全局筛选的节点 <span class="badge">${allowIds.length}</span>`,
+        `<div class="pad-sm stack-sm"><p class="small">这些节点跳过所有全局筛选，包括来源、地区和高风险限制。免测设置、来源限制和节点用途仍然生效。</p>${allowIds.map(allowId => {
           const found = data.byKey.get(allowId);
           const sub = found
             ? `${from(found)} · 仍保留真实 IP 质量评级`
             : '当前快照暂未出现此节点（重新出现后自动生效）';
           return actionRow(found ? named(found) : allowId, sub, 'node',
-            `<div class="row wrap">${found ? b('查看', 'open', found.key, 'ghost sm') : ''}${b('取消豁免', 'toggle-global-allow', allowId, 'ghost sm')}</div>`);
+            `<div class="row wrap">${found ? b('查看', 'open', found.key, 'ghost sm') : ''}${b('恢复筛选', 'toggle-global-allow', allowId, 'ghost sm')}</div>`);
         }).join('')}</div>`)}</div>` : '';
-      body = `<div class="stack">${card('全局筛选条件', `<div class="pad">${inlineFilterHTML({ scope: 'global', draft: globalDraft, ...evalRes, isGroup: false })}</div>`, actions)}${allowCard}</div>`;
+      body = `<div class="stack">${card('全局筛选条件', `<div class="pad">${inlineFilterHTML({ scope: 'global', draft: globalDraft, ...evalRes, isGroup: false, detectionEnabled: project.policy.workbench?.engine?.enableIPLens !== false })}</div>`, actions)}${allowCard}</div>`;
     }
   } else {
     const toggleBtn = filteredCount ? b(showFiltered ? '隐藏已排除' : `显示已排除（${filteredCount}）`, 'togglefiltered', '', 'ghost sm') : '';
@@ -1927,7 +2058,11 @@ function nodePage(data, node, visibleNodes) {
       <div class="list-pane-foot"><span class="small">${visibleNodes.length} 个原始节点</span></div>
     </aside>`;
 
-    let detailHTML = `<div class="card"><div class="empty">${toggleBtn} ${nodeSource ? '此来源暂无符合条件的节点' : '暂无通过筛选的节点'}${nodeSource ? ' ' + b('查看全部来源', 'clear-source', '', 'ghost sm') : ''}</div></div>`;
+    let detailHTML = `<div class="card"><div class="empty">${toggleBtn} ${!data.nodes.length
+      ? (current
+        ? '还没有节点数据。 ' + b('刷新订阅节点', 'refresh-nodes', '', 'primary sm', busy) + ' ' + b('查看订阅来源', 'node-sub-open', 'sources', 'ghost sm')
+        : '还没有节点，请先导入本地节点。 ' + b('导入本地节点', 'node-sub-open', 'sources', 'primary sm'))
+      : (nodeSource ? '此来源暂无符合条件的节点' : '暂无通过筛选的节点') + ' ' + b('查看全局筛选', 'node-sub-open', 'filter', 'ghost sm')}${nodeSource ? ' ' + b('查看全部来源', 'clear-source', '', 'ghost sm') : ''}</div></div>`;
     if (node) {
       const { directGroups: direct, landingLines: lines, frontLines } = nodeUsage(project, data, node);
       const canLand = ['landing', 'all'].includes(node.role);
@@ -1941,8 +2076,10 @@ function nodePage(data, node, visibleNodes) {
         : node.reason === 'GLOBAL_FILTER'
           ? `<span class="badge warn">已排除</span>${b('全局筛选', 'node-sub', 'filter', 'ghost sm')}`
           : isAllowlisted
-            ? `<span class="badge info">已豁免全局排除</span>${b('取消豁免', 'toggle-global-allow', node.id, 'ghost sm')}`
-            : `<span class="badge good">已保留</span>${node.id ? b('豁免全局排除', 'toggle-global-allow', node.id, 'ghost sm', false, 'title="提前豁免全局排除：不受未来全局筛选或 IP 评分波动影响，仍保留真实 IP 评级"') : ''}`;
+            ? `<span class="badge info">已跳过全局筛选</span>${b('恢复筛选', 'toggle-global-allow', node.id, 'ghost sm')}`
+            : node.frontTransitKept
+              ? '<span class="badge good">已保留</span><span class="small muted">仅前置跳板不受出口 IP 质量预设限制</span>'
+              : `<span class="badge good">已保留</span>${node.id ? b('跳过全局筛选', 'toggle-global-allow', node.id, 'ghost sm', false, 'title="对这个节点跳过所有全局筛选条件，包括高风险限制。保留 IP 评级。"') : ''}`;
 
       const propsHtml = `<div class="prop-grid">
         ${propRow('节点协议', `<span class="mono">${esc(node.protocol)}</span>`)}
@@ -1967,7 +2104,7 @@ function nodePage(data, node, visibleNodes) {
       const linesHtml = lines.length ? `<div class="pad-sm stack-sm">${lines.map(line => {
         const target = line.target?.kind === 'group' ? line.target.name : named(data.byKey.get(line.target?.id)) || node.dialer || '前置引用未出现';
         const assigned = lineDirectGroups(project, data, line);
-        const pausedTag = line.paused ? ` <span class="badge warn">已暂停 · ${esc(pauseReasonLabels[line.pauseReason] ?? '依赖未生效')}</span>` : '';
+        const pausedTag = line.paused ? ` <span class="badge warn">已暂停 · ${esc(pauseReasonLabels[line.pauseReason] ?? '前置或落地暂不可用')}</span>` : '';
         const targetEntity = line.target?.kind === 'node'
           ? (data.byKey.get(line.target.id) ? entity('node', named(data.byKey.get(line.target.id)), line.target.id) : entity('reference', target))
           : referenceEntity(data, target);
@@ -1989,16 +2126,16 @@ function nodePage(data, node, visibleNodes) {
             </div>
           </div>
         </div>`;
-      }).join('')}</div>` : `<div class="pad-sm"><p class="small">暂未配置链式线路。${canLand ? '可为此落地节点创建链式线路并指定前置。' : '将节点用途设为「仅作为落地」或「不限制」后可创建链式线路。'}</p></div>`;
+      }).join('')}</div>` : `<div class="pad-sm"><p class="small">暂未配置链式线路。${canLand
+        ? (node.reason === 'GLOBAL_FILTER'
+          ? '可先创建线路。当前落地被全局筛选排除，符合条件后线路自动恢复。'
+          : '可为此落地节点创建链式线路并指定前置。')
+        : '将节点用途设为「仅作为落地」或「不限制」后可创建链式线路。'}</p></div>`;
 
-      const frontLockTip = frontLines.length && !node.reason && !isAllowlisted && node.id &&
-        project.policy.workbench?.globalRule && node.detection?.status !== 'exempt'
-        ? `<div class="pad-sm"><div class="path warn-banner row between wrap" data-testid="front-lock-tip"><span>此节点正用作链式固定前置；若未来 IP 评分波动被全局筛选排除，下列链式线路将自动暂停。建议提前加入全局豁免。</span>${b('豁免全局排除', 'toggle-global-allow', node.id, 'primary sm')}</div></div>`
-        : '';
       const frontLinesHtml = frontLines.length
-        ? frontLockTip + frontLines.map(line => {
+        ? frontLines.map(line => {
           const assigned = lineDirectGroups(project, data, line);
-          const sub = `用作此线路的固定前置${line.paused ? ` · 已暂停（${pauseReasonLabels[line.pauseReason] ?? '依赖未生效'}）` : ''}${assigned.length ? ' · 已加入 ' + assigned.map(a => a.group.name).join('、') : ' · 尚未加入策略组'}`;
+          const sub = `用作此线路的固定前置${line.paused ? ` · 已暂停（${pauseReasonLabels[line.pauseReason] ?? '前置或落地暂不可用'}）` : ''}${assigned.length ? ' · 已加入 ' + assigned.map(a => a.group.name).join('、') : ' · 尚未加入策略组'}`;
           return actionRow(named(line), sub, 'line', b('查看线路', 'open-line', line.key, 'ghost sm'));
         }).join('')
         : '';
@@ -2006,8 +2143,8 @@ function nodePage(data, node, visibleNodes) {
       const frontGroups = data.groups.filter(g => g.role === 'front');
       const frontRoleGuide = node.role === 'front' && !node.reason
         ? (frontGroups.length === 0
-          ? `<div class="path warn-banner row between wrap" data-testid="front-no-group-banner"><span>此节点用途为「仅前置」，但当前工作区尚无「前置专用组」，因此在所有策略组中均不可选。可将目标策略组（如 <code>Front Proxy</code>）用途设为「前置专用组」，或将此节点改为「普通节点」（普通节点同样可作链式前置）。</span><div class="row wrap">${b('前往策略组设置', 'view', 'group', 'ghost sm')}${node.id ? b('改为普通节点', 'node-role-normal', node.id, 'primary sm') : ''}</div></div>`
-          : `<div class="path info-banner small" data-testid="front-groups-hint">此节点用途为「仅前置」，仅可加入前置专用组（${esc(frontGroups.map(g => g.name).join('、'))}）或被链式线路选作前置，不会出现在普通策略组可选列表中。</div>`)
+          ? `<div class="path warn-banner row between wrap" data-testid="front-no-group-banner"><span>此节点为「仅前置」，目前没有可加入的前置专用组。可将目标组（如 <code>Front Proxy</code>）设为「前置专用」，或将节点改为「普通节点」。普通节点也可用作前置。</span><div class="row wrap">${b('前往策略组设置', 'view', 'group', 'ghost sm')}${node.id ? b('改为普通节点', 'node-role-normal', node.id, 'primary sm') : ''}</div></div>`
+          : `<div class="path info-banner small" data-testid="front-groups-hint">「仅前置」节点可用作链式代理的前置，只能加入前置专用组（${esc(frontGroups.map(g => g.name).join('、'))}）。</div>`)
         : '';
 
       const detailGradePill = renderNodeListQualityBadge(node);
@@ -2024,10 +2161,10 @@ function nodePage(data, node, visibleNodes) {
             ${b('编辑名称 / 影响预览', 'editnode', node.key, 'ghost sm', !node.id || node.reason === 'UPSTREAM_REJECTED')}
           </div>
         </div>
-        ${node.reason === 'GLOBAL_FILTER' ? `<div class="path warn-banner row between wrap" data-testid="global-excluded-banner"><span>该节点已被全局筛选排除，当前不会加入策略组。</span><div class="row wrap">${node.id ? b('豁免全局排除', 'toggle-global-allow', node.id, 'primary sm') : ''}${b('调整全局筛选', 'node-sub', 'filter', 'ghost sm')}</div></div>` : ''}
-        ${!node.reason && isAllowlisted ? `<div class="path info-banner row between wrap" data-testid="global-allow-banner"><span>已豁免全局排除：即使未来 IP 评分或全局筛选条件变化，也不会排除此节点；仍保留真实 IP 体检与评级。</span>${b('取消豁免', 'toggle-global-allow', node.id, 'ghost sm')}</div>` : ''}
+        ${node.reason === 'GLOBAL_FILTER' ? `<div class="path warn-banner row between wrap" data-testid="global-excluded-banner"><span>该节点已被全局筛选排除。仍可创建链式线路，符合条件后才会加入订阅。点「跳过全局筛选」会跳过全部条件，包括高风险限制。</span><div class="row wrap">${node.id ? b('跳过全局筛选', 'toggle-global-allow', node.id, 'ghost sm') : ''}${b('调整全局筛选', 'node-sub', 'filter', 'ghost sm')}</div></div>` : ''}
+        ${!node.reason && isAllowlisted ? `<div class="path info-banner row between wrap" data-testid="global-allow-banner"><span>已跳过全局筛选。此操作不影响 IP 检测和节点用途限制。</span>${b('恢复筛选', 'toggle-global-allow', node.id, 'ghost sm')}</div>` : ''}
         ${frontRoleGuide}
-        ${node.reason === 'UPSTREAM_REJECTED' ? '<div class="path error-banner">该节点未通过上游准入筛选，无法通过编排或手动添加恢复。</div>' : ''}
+        ${node.reason === 'UPSTREAM_REJECTED' ? '<div class="path error-banner">该节点已被来源排除。手动添加无法恢复，请检查订阅来源。</div>' : ''}
         ${card('节点属性', propsHtml)}
         ${card('IP 体检报告', `<div class="pad-sm">${renderNodeQualityReportHTML(node, { hideIp: engineStudio.hideIp })}</div>`,
           `<div class="row wrap">${node.detection?.status === 'ok' ? '<span class="badge good">缓存只读</span>' : (node.detection?.status === 'exempt' ? '<span class="badge info">免测保护</span>' : '')}${current && node.id && node.detection?.status !== 'exempt' && node.reason !== 'UPSTREAM_REJECTED' ? b('重测此节点', 'refresh-single-node', node.id, 'ghost sm', busy) : ''}</div>`)}
@@ -2037,7 +2174,8 @@ function nodePage(data, node, visibleNodes) {
             : '<div class="pad-sm"><span class="small">当前未直接加入任何策略组。</span></div>')}
         ${frontLines.length ? card(`用作前置的链式线路 <span class="badge">${frontLines.length}</span>`, frontLinesHtml) : ''}
         ${card(`链式线路 <span class="badge">${lines.length}</span>`, linesHtml,
-          b('＋ 创建链式线路', 'newline', node.key, 'sm', !canLand || !!node.reason || !node.id))}
+          b('＋ 创建链式线路', 'newline', node.key, 'sm', !canLand || !node.id ||
+            (!!node.reason && !(node.reason === 'GLOBAL_FILTER' && isStandard(project.policy)))))}
       </div>`;
     }
 
@@ -2050,7 +2188,7 @@ function nodePage(data, node, visibleNodes) {
 
   return `<div class="page">
     ${navReturnBarHTML()}
-    <div class="page-head"><div><h2>节点管理</h2><p>管理节点数据、订阅来源、全局筛选、节点用途与链式线路。</p></div></div>
+    <div class="page-head"><div><h2>节点管理</h2><p>刷新订阅节点，设置全局筛选、节点用途和链式线路。</p></div></div>
     ${subnav}
     ${dataBarHTML(data)}
     ${body}
@@ -2062,22 +2200,29 @@ function matrixConflict(before, after) {
   return matrix.error || assignmentError(before, after);
 }
 
+const isMatrixMember = (proj, group, item) =>
+  item?.kind === 'line' && isAssignablePausedLine(item)
+    ? declaredLineGroupNames(proj, item.id).has(group.name)
+    : isGroupMember(group, item);
+
 function matrixPage(data) {
-  const baseline = picture(manualBase());
+  const baseProj = manualBase();
+  const baseline = picture(baseProj);
+  const currentProj = matrix ? matrix.next : project;
   const rows = data.resources.filter(item => match([named(item), item.providerName, ...(item.providerNames ?? [])].filter(Boolean).join(' '), matrixQuery) && (
     matrixScope === 'all' || (matrixScope === 'available' &&
-      data.groups.some(group => isGroupMember(group, item) || !memberRestriction(data, group, item))) || matrixScope === item.kind));
+      data.groups.some(group => isMatrixMember(currentProj, group, item) || !memberRestriction(data, group, item))) || matrixScope === item.kind));
   const headActions = matrix
     ? b('放弃修改', 'mxcancel', '', '') + b('检查并应用', 'mxreview', '', 'primary')
     : b('分组排序', 'groupsort', '', '', data.groups.length < 2) + b('编辑分配', 'mxedit', '', 'primary', !data.groups.length);
 
   return `<div class="page">
     <div class="page-head">
-      <div><h2>总览矩阵</h2><p>${matrix ? '编辑模式：勾选或取消后统一检查应用，共享同一真实编排模型。' : '查看所有资源与策略组的直接成员分配关系。'}</p></div>
+      <div><h2>总览矩阵</h2><p>${matrix ? '勾选要加入的策略组，取消勾选即可移出。完成后点「检查并应用」。' : '查看节点、线路和其他策略组分别加入了哪些组。'}</p></div>
       <div class="row wrap">${headActions}</div>
     </div>
     ${data.namingPreviewChanged ? `<div class="path info-banner row between wrap" data-testid="matrix-naming-preview-banner">
-      <span class="small">当前已按「命名与检测」最新设置实时预览新节点名称；保存方案并生成正式订阅后生效。</span>
+      <span class="small">正在预览新名称。保存方案并重新生成订阅后生效。</span>
       ${b('前往命名与检测', 'view', 'engine', 'ghost sm')}
     </div>` : ''}
     <div class="toolbar">
@@ -2095,18 +2240,18 @@ function matrixPage(data) {
             ? renderDisplayNameHtml(named(item), { gradeKey: matrixGrade, fallbackIcon: matrixGrade ? '' : 'node' })
             : `${icon(item.kind)}<span>${renderDisplayNameHtml(named(item))}</span>`;
           return `<tr>
-          <td title="${esc(named(item))}"><span class="entity-mark">${matrixNameHtml}${item.kind === 'line' && !item.active ? ' <span class="badge warn">未生效</span>' : ''}</span></td>
+          <td title="${esc(named(item))}"><span class="entity-mark">${matrixNameHtml}${item.kind === 'line' && !item.active ? ` <span class="badge warn">${isAssignablePausedLine(item) ? '已暂停' : '未生效'}</span>` : ''}</span></td>
           ${data.groups.map(group => {
-            const checked = isGroupMember(group, item);
+            const checked = isMatrixMember(currentProj, group, item);
             const baselineGroup = baseline.byKey.get(group.key);
             const baselineItem = baseline.byKey.get(item.key);
-            const old = Boolean(baselineGroup && baselineItem && isGroupMember(baselineGroup, baselineItem));
+            const old = Boolean(baselineGroup && baselineItem && isMatrixMember(baseProj, baselineGroup, baselineItem));
             const blocked = checked ? '' : memberRestriction(data, group, item);
             const status = checked ? (old ? '✓' : '＋') : (old ? '−' : blocked ? '×' : '·');
             const css = checked !== old ? (checked ? 'pendingadd' : 'pendingremove') : (checked ? 'memberyes' : '');
             const label = named(item) + ' · ' + group.name;
-            const locked = group.dynamic || !!memberIdentityLimit(item) || (item.kind === 'line' && !item.active) || (!checked && !!blocked);
-            const hint = blocked && item.kind === 'line' && item.active
+            const locked = group.dynamic || !!memberIdentityLimit(item) || (item.kind === 'line' && !item.active && !isAssignablePausedLine(item)) || (!checked && !!blocked);
+            const hint = blocked && item.kind === 'line' && (item.active || isAssignablePausedLine(item))
               ? group.dynamic ? '只读' : group.role === 'front' && !item.legacy ? '前置专用' : '依赖循环'
               : '';
             return `<td class="member-cell ${css}" title="${esc(blocked || label)}">${matrix
@@ -2114,7 +2259,13 @@ function matrixPage(data) {
               : status}${matrix && hint ? `<span class="block small">${hint}</span>` : ''}</td>`;
           }).join('')}
         </tr>`;
-        }).join('') : `<tr><td colspan="${data.groups.length + 1}" class="empty">暂无匹配资源</td></tr>`}</tbody>
+        }).join('') : `<tr><td colspan="${data.groups.length + 1}" class="empty">${!project.template
+          ? '尚未载入 YAML 模板。 ' + b('前往 YAML 模板', 'view-open', 'template', 'ghost sm')
+          : !data.nodes.length
+            ? (current
+              ? '还没有节点数据。 ' + b('刷新订阅节点', 'refresh-nodes', '', 'primary sm', busy)
+              : '还没有节点数据。 ' + b('导入本地节点', 'node-sub-open', 'sources', 'primary sm'))
+            : '暂无符合当前筛选条件的节点。 ' + b('查看全局筛选', 'node-sub-open', 'filter', 'ghost sm')}</td></tr>`}</tbody>
       </table>
     </div>
     <div class="row between wrap small">
@@ -2130,10 +2281,10 @@ function templatePage(data) {
   const badge = templateMismatch
     ? '<span class="badge error">远程绑定不一致</span>'
     : needsPair()
-      ? '<span class="badge warn">已应用本地候选 · 待成对保存</span>'
+      ? '<span class="badge warn">已应用到本页 · 待保存</span>'
       : hasUnsavedText
         ? (!currentText.trim()
-          ? '<span class="badge warn">候选为空 · 未应用</span>'
+          ? '<span class="badge warn">模板内容为空 · 未应用</span>'
           : '<span class="badge warn">原文已修改 · 待检查</span>')
         : !project.template
           ? '<span class="badge">尚未载入模板</span>'
@@ -2170,24 +2321,40 @@ function templatePage(data) {
   return `<div class="page">
     ${navReturnBarHTML()}
     <div class="page-head">
-      <div><h2>YAML 模板 ${helpTip('template', 'p')}</h2><p>维护基础策略组结构、策略组类型、分流规则、DNS 与运行参数；在线更新须与编排方案成对保存。</p></div>
+      <div><h2>YAML 模板 ${helpTip('template', 'p')}</h2><p>在这里编辑策略组结构、分流规则、DNS 等设置。要调整组内成员，请到「策略组」。</p></div>
       <div class="row wrap">${badge}</div>
     </div>
-    ${templateMismatch ? '<div class="path error-banner">检测到远程 YAML 模板与正式方案的绑定摘要不一致。原生订阅生成将保持阻断；请重新读取并检查兼容性后成对保存。</div>' : ''}
+    ${templateMismatch ? '<div class="path error-banner">Sub-Store 中的模板和方案不匹配，暂时无法生成订阅。请重新读取模板，核对后点「保存模板和方案」。</div>' : ''}
+    ${project.policy.workbench?.pendingImport?.length ? `<div class="path warn-banner row wrap between">
+      <span>还有 ${project.policy.workbench.pendingImport.length} 个组需配置，暂不能正式生成。</span>
+      ${b('去配置成员', 'open', 'group:' + project.policy.workbench.pendingImport[0], 'sm')}</div>` : ''}
+    ${card('导入 YAML', `<div class="pad-sm">
+      ${fileInput('template', '选择本地文件，先预览策略组与成员的变化', '.yaml,.yml')}
+      <p class="small muted">导入后会转换为 ProxyFlow 标准模板。订阅来源单独管理。客户端 YAML 只能还原已有成员，要恢复自动筛选和排序，请同时导入配套的编排方案。</p>
+    </div>`)}
     ${rulesCardHtml}
     ${card(esc(project.templateLabel ?? fileLabel(remote?.templateFile) ?? (project.template ? '已载入的 YAML 模板' : '尚未载入模板')), `<div class="pad stack">
       <div class="row wrap between">
         <div class="row wrap">
           ${current ? b('重新读取 Sub-Store 模板', 'template-reload', '', '', busy) : ''}
-          ${b('检查并应用候选', 'template-check', '', 'primary', busy || !currentText.trim())}
-          ${b('导出当前候选', 'template-export-text', '', 'ghost', !currentText)}
+          ${b('预览修改', 'template-check', '', 'primary', busy || !currentText.trim())}
+          ${b('导出编辑中的 YAML', 'template-export-text', '', 'ghost', !currentText)}
         </div>
-        ${hasUnsavedText ? b('还原为已应用正文', 'template-reset-text', '', 'ghost sm') : ''}
+        ${hasUnsavedText ? b('还原到已应用的版本', 'template-reset-text', '', 'ghost sm') : ''}
       </div>
-      ${templateStatus ? `<div class="small info-text" role="status">${esc(templateStatus)}</div>` : ''}
-      ${fileInput('template', '或从本地导入 YAML 文件作为候选', '.yaml,.yml')}
+      ${templateStatus ? `<div class="small info-text" role="status">${esc(templateStatus)}</div>` : templateNextStep ? `<div class="small info-text">${esc(templateNextStep)}</div>` : ''}
+      ${project.template ? (() => {
+        const managedCount = data.groups.filter(g => g.members.length > 0 || g.membership?.rule).length;
+        return `<div class="path info-banner row between wrap">
+          <div class="grow">
+            <strong>组内成员（<code>proxies</code>）在「策略组」里管理</strong>
+            <p class="small mt1">当前有 ${managedCount}/${data.groups.length} 个组已设置成员或筛选条件。模板里不显示这些成员，生成订阅时会自动写回 YAML。</p>
+          </div>
+          ${data.groups.length ? b('查看策略组', 'open', data.groups[0].key, 'sm') : ''}
+        </div>`;
+      })() : '<p class="small muted">也可以粘贴包含策略组和分流规则的 YAML 再预览。</p>'}
       <div>
-        <label class="label" for="template-yaml-editor">YAML 模板原文</label>
+        <label class="label" for="template-yaml-editor">${project.template ? '编辑当前模板' : '粘贴 YAML'}</label>
         <textarea id="template-yaml-editor" class="full template-editor" data-field="templateText" aria-label="YAML 模板原文">${esc(currentText)}</textarea>
       </div>
       <div class="small">${current ? esc(singleEditor) + ' ' : ''}${esc(privateFiles)}</div>
@@ -2201,14 +2368,15 @@ function issuesPage(data) {
   const pausedLines = data.pausedLines ?? [];
   const staleWarnings = cats.warnings.filter(w => staleWarningCodes.has(w.code));
   const activeWarnings = cats.warnings.filter(w => !staleWarningCodes.has(w.code));
-  const activeVisible = [...cats.errors, ...activeWarnings, ...cats.infos];
+  const pending = cats.errors.filter(d => d.code === 'E_STANDARD_IMPORT_PENDING');
+  const activeVisible = [...cats.errors.filter(d => d.code !== 'E_STANDARD_IMPORT_PENDING'), ...activeWarnings, ...cats.infos];
   const staleTotal = missing.length + pausedLines.length;
-  const hasVisible = activeVisible.length > 0;
+  const hasVisible = activeVisible.length > 0 || pending.length > 0;
 
   const staleSection = staleTotal ? `<details class="card pad-sm stale-panel" data-stale-panel ${staleOpen ? 'open' : ''}>
     <summary class="small" style="cursor:pointer;font-weight:600">历史失效与未生效设置（${staleTotal} 项 · 默认折叠，不阻断正式保存）</summary>
     <div class="stack-sm mt2">
-      <p class="small">节点从订阅暂时消失或被筛选排除后，已有编排关系会暂停生效并保留；原有效连接身份恢复后自动启用。也可在此明确重绑或预览后清理指定条目（支持撤销）。</p>
+      <p class="small">节点暂时消失或被排除时，原设置会保留。同一节点恢复并通过筛选后，设置自动生效。也可改绑其他节点，或预览后清理。清理可以撤销。</p>
       ${pausedLines.length ? `<div class="section stack-sm">
         <h3>已暂停的链式线路（${pausedLines.length}）</h3>
         ${pausedLines.map(pl => {
@@ -2222,7 +2390,7 @@ function issuesPage(data) {
               ${b('查看线路', 'open-line', pl.id, 'ghost sm')}
               ${b('编辑前置', 'editline', pl.id, 'ghost sm')}
               ${!landingPresent ? b('重新绑定落地', 'rebind', pl.nodeId, 'ghost sm') : ''}
-              ${b('移除线路', 'prune-line', pl.id, 'ghost danger sm')}
+              ${b('删除线路', 'prune-line', pl.id, 'ghost danger sm')}
             </div>
           </div>`;
         }).join('')}
@@ -2246,18 +2414,18 @@ function issuesPage(data) {
 
   return `<div class="page">
     <div class="page-head">
-      <div><h2>配置检查</h2><p>展示共享 Core 的真实编排检查结果，按阻断、建议与提示分类。</p></div>
+      <div><h2>配置检查</h2><p>请先解决「需要处理」的问题。建议和提示不影响保存。</p></div>
     </div>
     <div class="diag-summary">
       <div class="diag-stat ${cats.errors.length ? 'has-error' : ''}">
         <span class="small">需要处理</span>
         <strong>${cats.errors.length}</strong>
-        <span class="small">阻断正式保存与生成</span>
+        <span class="small">解决后才能保存和生成</span>
       </div>
       <div class="diag-stat ${activeWarnings.length ? 'has-warn' : ''}">
         <span class="small">建议关注</span>
         <strong>${activeWarnings.length}</strong>
-        <span class="small">非阻断警告，可继续保存${staleTotal ? `（另有 ${staleTotal} 项已折叠失效设置）` : ''}</span>
+        <span class="small">可继续保存${staleTotal ? `（另有 ${staleTotal} 项已折叠失效设置）` : ''}</span>
       </div>
       <div class="diag-stat ${cats.infos.length ? 'has-info' : ''}">
         <span class="small">提示</span>
@@ -2266,18 +2434,24 @@ function issuesPage(data) {
       </div>
     </div>
     ${card('检查结果', hasVisible ? `<div class="pad-sm stack-sm">
+      ${pending.length ? `<details class="path warn-banner" data-pending-groups ${pending.length === 1 ? 'open' : ''}>
+        <summary>${pending.length} 个策略组需要配置成员或核对导入条件</summary>
+        <div class="row wrap mt1">${pending.map(d => b(d.detail, 'open', 'group:' + d.detail, 'sm')).join('')}</div>
+      </details>` : ''}
       ${diagnosticList(activeVisible, data)}
-    </div>` : `<div class="diag-empty">
+    </div>` : !project.template ? `<div class="empty">尚未载入 YAML 模板。 ${b('前往 YAML 模板', 'view-open', 'template', 'ghost sm')}</div>`
+      : !data.nodes.length ? `<div class="empty">尚未载入节点数据。 ${current ? b('刷新订阅节点', 'refresh-nodes', '', 'primary sm', busy) : b('导入本地节点', 'node-sub-open', 'sources', 'primary sm')}</div>`
+      : `<div class="diag-empty">
       <div class="diag-empty-icon">${icon('check')}</div>
       <h3>未发现编排阻断问题</h3>
-      <p class="small">当前节点准入、策略组成员、引用关系与角色保护检查均通过。${staleTotal ? `另有 ${staleTotal} 项历史失效设置已折叠保留。` : ''}</p>
+      <p class="small">节点、策略组成员、引用关系和用途限制均已通过检查。${staleTotal ? `另有 ${staleTotal} 项历史失效设置已折叠保留。` : ''}</p>
     </div>`)}
     ${staleSection}
     <details class="card pad-sm">
-      <summary class="small" style="cursor:pointer;font-weight:600">检查范围与技术保留说明${cats.notes.length ? `（${cats.notes.length} 项保留语义说明）` : ''}</summary>
+      <summary class="small" style="cursor:pointer;font-weight:600">检查范围和技术说明${cats.notes.length ? `（${cats.notes.length} 项补充说明）` : ''}</summary>
       <div class="stack-sm mt2">
-        <p class="small">ProxyFlow 检查自身管理的节点身份、全局与组筛选、显式成员、链式依赖、无循环及跨字段已知引用；不探测实际网络连通性，也不替代目标 Mihomo 内核的完整运行时校验。</p>
-        ${cats.notes.length ? diagnosticList(cats.notes, data) : '<p class="small">当前无额外的技术保留说明。</p>'}
+        <p class="small">ProxyFlow 会检查节点、筛选条件、策略组成员和链式线路，查找缺失或循环引用。这里不测试网络连通性。请在目标 Mihomo 客户端验证完整配置。</p>
+        ${cats.notes.length ? diagnosticList(cats.notes, data) : '<p class="small">暂无补充说明。</p>'}
       </div>
     </details>
   </div>`;
@@ -2298,14 +2472,14 @@ function outputPage(data) {
   const instructions = {
     'no-template': ['尚未载入 YAML 模板。', b('前往 YAML 模板', 'view', 'template', 'ghost sm')],
     'no-nodes': ['尚无节点数据。请先读取或刷新节点数据。', b('前往节点管理', 'view', 'node', 'ghost sm')],
-    blocked: ['当前编辑存在阻断性问题，修复「配置检查」中的错误后才能正式生成 YAML。', b('查看配置检查', 'view', 'issues', 'ghost sm')],
-    offline: ['已按当前离线输入通过共享 Core 生成配置。'],
-    generated: [`正式订阅已同步至 Sub-Store（修订 ${saved.policy.revision} · 输出文件「${current?.active?.outputFile || 'Output'}」），可直接同步至客户端或点击下方下载运行 YAML。`],
-    redacted: ['当前为脱敏快照，仅可核对策略组与成员结构；导入含完整连接参数的离线节点 YAML 后可导出完整 YAML。', b('导入离线来源', 'node-sub-open', 'sources', 'ghost sm')],
-    draft: ['存在尚未正式保存的编辑修改。正式生成只读取已保存的方案和模板，不会暗中混入未保存草稿。'],
-    unverified: ['已收到生成响应，但尚未完成快照与摘要核对，请核对后再使用。'],
-    stale: ['上次生成的 YAML 已落后于当前修改或快照。请重新执行正式生成。'],
-    online: ['当前展示的是静态结构预览；点击「生成正式订阅」由 Sub-Store 按已保存输入生成完整 YAML。'],
+    blocked: ['暂时无法生成订阅。请先解决「配置检查」中需要处理的问题。', b('查看配置检查', 'view', 'issues', 'ghost sm')],
+    offline: ['已用本地节点和当前方案生成 YAML。'],
+    generated: [`Sub-Store 已生成「${current?.active?.outputFile || 'Output'}」（修订 ${saved.policy.revision}）。可下载完整 YAML。使用 Gist 等同步服务时，还需发布到订阅地址。`],
+    redacted: ['当前节点数据已脱敏，只能核对策略组和成员。请先导入含连接参数的节点 YAML，再导出完整配置。', b('导入离线来源', 'node-sub-open', 'sources', 'ghost sm')],
+    draft: ['有未保存的修改。生成订阅只使用已保存的方案和模板，请先保存。'],
+    unverified: ['已收到生成结果，尚未确认是否与当前方案和节点一致。请核对后再使用。'],
+    stale: ['方案或节点已变更。请重新生成正式订阅。'],
+    online: ['这里预览的是配置结构。点「生成正式订阅」后，Sub-Store 会生成完整 YAML。'],
   };
   const [message, recovery] = instructions[output.state];
   const groups = data.groups.filter(g => previewHidden || !g.hidden);
@@ -2330,14 +2504,14 @@ function outputPage(data) {
   const isGeneratedCurrent = Boolean(current && output.state === 'generated' && output.yaml && !pendingGeneration?.inFlight);
   const isStaleGenerated = Boolean(current && output.state === 'stale' && !pendingGeneration?.inFlight);
   const generateBtnHtml = !current ? '' : isGeneratedCurrent
-    ? `<button type="button" data-act="generate" data-id="" class="subtle" ${!canGenerate ? 'disabled' : ''} title="当前正式订阅已与已保存方案同步；如需重新执行一次可点击">${icon('refresh')}<span>再生成一次</span></button>`
+    ? `<button type="button" data-act="generate" data-id="" class="subtle" ${!canGenerate ? 'disabled' : ''} title="已按保存的方案生成订阅。点击可再次生成。">${icon('refresh')}<span>再生成一次</span></button>`
     : b(pendingGeneration?.inFlight ? '正在生成中…' : (isStaleGenerated ? '重新生成正式订阅' : '生成正式订阅'), 'generate', '', 'primary', !canGenerate);
 
   const statusCard = card('主订阅生成与状态', `<div class="pad stack-sm">
     <div class="prop-grid" style="padding:0">
-      ${propRow('正式方案', current ? `修订 ${saved.policy.revision}${dirty() ? ' · <span class="pendingtext">有未保存修改</span>' : ' · <span class="good-text">已保存读回</span>'}` : '离线模式')}
+      ${propRow('正式方案', current ? `修订 ${saved.policy.revision}${dirty() ? ' · <span class="pendingtext">有未保存修改</span>' : ' · <span class="good-text">已保存并核对</span>'}` : '离线模式')}
       ${propRow('当前节点数据', esc(snapshotLabel(true)))}
-      ${propRow('订阅生成状态', `<span data-output-state="${esc(output.state)}">${output.state === 'generated' ? '<span class="badge good">已同步至 Sub-Store · 立即可用</span>' : output.state === 'offline' ? '<span class="badge good">离线已生成 YAML</span>' : output.state === 'unverified' ? '<span class="badge warn">待核对</span>' : output.state === 'blocked' ? '<span class="badge error">已阻断</span>' : output.state === 'stale' ? '<span class="badge warn">方案已更新 · 待重新生成</span>' : '<span class="badge">结构预览</span>'}</span>`)}
+      ${propRow('订阅生成状态', `<span data-output-state="${esc(output.state)}">${output.state === 'generated' ? '<span class="badge good">已在 Sub-Store 生成</span>' : output.state === 'offline' ? '<span class="badge good">离线已生成 YAML</span>' : output.state === 'unverified' ? '<span class="badge warn">待核对</span>' : output.state === 'blocked' ? '<span class="badge error">已阻断</span>' : output.state === 'stale' ? '<span class="badge warn">方案已更新 · 待重新生成</span>' : '<span class="badge">结构预览</span>'}</span>`)}
     </div>
     ${pendingGenerationCardHTML(data)}
     ${hideDuplicateStatusBanner ? '' : `<div class="path ${output.state === 'blocked' ? 'error-banner' : output.state === 'generated' ? 'good-banner' : ''}" data-output-state="${esc(output.state)}">
@@ -2346,17 +2520,19 @@ function outputPage(data) {
     ${output.issue ? diagnosticList([output.issue], data) : ''}
     <div class="row wrap">
       ${isGeneratedCurrent
-        ? b('下载运行 YAML', 'download-yaml', '', 'primary', !output.yaml) + generateBtnHtml
-        : generateBtnHtml + b('下载运行 YAML', 'download-yaml', '', output.yaml ? 'primary' : '', !output.yaml)}
+        ? b('下载完整 YAML', 'download-yaml', '', 'primary', !output.yaml) + generateBtnHtml
+        : generateBtnHtml + b('下载完整 YAML', 'download-yaml', '', output.yaml ? 'primary' : '', !output.yaml)}
       ${!current && isStandard(project.policy) && (!data.ok || dirty()) ? b('下载未验证草稿', 'export-draft', '', 'ghost sm') : ''}
-      ${!output.yaml && current && !pendingGeneration?.inFlight ? '<span class="small muted">点击「生成正式订阅」完成后将同步写入 Sub-Store 输出文件，并自动支持实时进度与超时后取回。</span>' : ''}
+      ${!output.yaml && current && !pendingGeneration?.inFlight ? '<span class="small muted">生成期间可在这里查看进度。网页请求超时后，工作台会继续查询后台结果。</span>' : ''}
     </div>
     <div class="delivery-panel small" data-testid="client-delivery-guide">
-      <div class="guide-title">如何让客户端拉取与定时同步？</div>
+      <div class="guide-title">如何更新客户端订阅？</div>
       <ul>
-        <li><strong>Sub-Store 同步（推荐 · 适用于 Cloudflare Access / 公网安全部署）</strong>：在 Sub-Store「同步」中将主输出文件 <code>${esc(current?.active?.outputFile || 'Output')}</code>（以及你在「多端分发」新建的附属文件）一并加入同一同步任务推送至 <strong>GitHub Secret Gist</strong> 或 <strong>GitLab Snippet</strong>；以后每次定时或手动同步都会自动串联推送，且共享同一份 IP 检测缓存（附属文件 0 额外额度）。</li>
-        <li><strong>内网直连 / 分享令牌</strong>：未启用 Access 的内网环境或已签发 <code>/share/file/...</code> 分享链接时，客户端每次刷新都会按最新已保存方案实时生成。</li>
+        <li><strong>通过 Sub-Store 同步（启用 Cloudflare Access 时推荐）</strong>。在「同步」中，将主订阅文件 <code>${esc(current?.active?.outputFile || 'Output')}</code>和需要的附属订阅加入同一个任务，推送到 <strong>GitHub Secret Gist</strong> 或 <strong>GitLab Snippet</strong>。主订阅和附属订阅共用检测缓存。</li>
+        <li><strong>手动同步前</strong>，先暂停定时任务，等正在上传的任务结束，以免旧文件覆盖新版本。生成成功后仍需同步。发布后请从客户端订阅地址下载文件核对。</li>
+        <li><strong>直接订阅</strong>。在未启用 Access 的内网中，或使用 <code>/share/file/...</code> 分享链接时，客户端每次刷新都会按最新保存的方案生成订阅。</li>
       </ul>
+      ${isGeneratedCurrent ? `<div class="row wrap">${fileInput('compare-published', '核对已发布的主订阅', '.yaml,.yml,.txt,text/plain')}<span class="muted">选择下载的原始 YAML，仅在本机比对本次生成结果。</span></div>` : ''}
       ${current && online?.generateUrl ? `<div class="row wrap">${b('复制主订阅文件链接', 'copy-output-url', '', 'subtle sm', false, 'title="含管理路径，请勿公开分享；若域名启用了 Cloudflare Access 请改用同步到 Gist/GitLab"')}<span class="muted">（仅限内网或无 Access 环境）</span></div>` : ''}
     </div>
   </div>`);
@@ -2376,7 +2552,7 @@ function outputPage(data) {
           <span class="small"> · ${g.members.length} 项实际成员${g.emptyFallback ? '（输出时 REJECT 兜底）' : ''}</span>
         </summary>
         ${!g.resolved ? '<p class="small mt1">模板中的引用，待输入齐全后核对。</p>' : ''}
-        ${g.dynamic ? '<p class="small mt1">实际成员由 Mihomo 运行时计算，仅展示显式引用。</p>' : ''}
+        ${g.dynamic ? '<p class="small mt1">实际成员由 Mihomo 决定。这里只列出模板中直接指定的成员。</p>' : ''}
         ${g.emptyFallback ? '<p class="small mt1 info-text">当前无实际成员；生成订阅时将输出 proxies: [REJECT]，有成员后自动取消。</p>' : ''}
         ${g.members.map(name => {
           const item = data.activeByName.get(name);
@@ -2423,7 +2599,7 @@ function outputPage(data) {
     </div>`;
   };
   const pureNodeTabHtml = `<div class="stack-sm">
-    <p class="small">只输出筛选、命名并按 IP 质量排好序的<strong>纯节点列表</strong>，不含策略组和分流规则。适用于本地使用固定配置文件、通过 <code>proxy-providers</code> 仅拉取节点列表的客户端（如 Surfing Magisk 等）。链式线路末尾自动标 <code>【链】</code> 隔离防循环，与 <code>[简称]</code> 零冲突且绝不裸露仅落地节点。</p>
+    <p class="small">适合已有本地配置、只想通过 <code>proxy-providers</code> 更新节点的客户端。<strong>纯节点列表</strong>不含策略组和分流规则。链式线路名称末尾带 <code>【链】</code>，用于避免循环引用。「仅落地」节点不会单独列出。</p>
     ${current && online ? `<div class="stack-xs">
       <div class="row wrap">
         <select data-field="provider-create-sort" aria-label="纯节点默认排序" style="width:auto">
@@ -2434,11 +2610,12 @@ function outputPage(data) {
       <div class="small muted">文件创建后，可以复制其链接，或在 Sub-Store「同步」推送到 Gist。配套配置通过 proxy-providers 读取这个节点列表。</div>
     </div>` : ''}
     <div class="row wrap">
-      ${b('导出配套 YAML 配置文件', 'export-provider-template', '', current ? '' : 'primary', !project.template, 'title="自动生成不含私人节点的固定配置框架，已按你当前策略组写好筛选规则与末尾 【链】 防循环隔离，填入纯节点订阅链接即可使用"')}
+      <p class="small muted">${esc(TEMPLATE_EXPORT_PRIVACY_NOTE)}</p>
+      ${b('导出配套 YAML 配置文件', 'export-provider-template', '', current ? '' : 'primary', !project.template, 'title="导出的配置不含节点，已按当前策略组设置筛选规则。请填入纯节点订阅链接。"')}
     </div>
     ${providerExportReport ? `<div class="path ${providerExportReport.downgrades.length ? 'warn-banner' : 'good-banner'} small" data-testid="provider-export-report">
       <div><strong>已导出配套 YAML 配置文件：</strong>共 ${providerExportReport.summary.groupCount} 个策略组（其中 ${providerExportReport.summary.providerGroupCount} 个已自动接入 <code>proxy1</code> 节点池${providerExportReport.summary.chainGroupCount ? `，含 ${providerExportReport.summary.chainGroupCount} 个链式组` : ''}）。</div>
-      ${providerExportReport.downgrades.length ? `<div class="mt1"><strong>以下 ${providerExportReport.downgrades.length} 项精细规则无法仅靠名称正则表达（已自动降级，完整订阅端仍 100% 生效）：</strong><ul class="mt1">${providerExportReport.downgrades.slice(0, 8).map(d => `<li><strong>${esc(d.group)}</strong>：${esc(d.reason)}</li>`).join('')}${providerExportReport.downgrades.length > 8 ? `<li>… 其余 ${providerExportReport.downgrades.length - 8} 项详见导出文件顶部注释</li>` : ''}</ul></div>` : '<div class="mt1">全部策略组规则已无损翻译为通用筛选正则，零降级项。</div>'}
+      ${providerExportReport.downgrades.length ? `<div class="mt1"><strong>以下 ${providerExportReport.downgrades.length} 项规则无法仅靠节点名称匹配。配套 YAML 已简化这些规则，主订阅不受影响。</strong><ul class="mt1">${providerExportReport.downgrades.slice(0, 8).map(d => `<li><strong>${esc(d.group)}</strong>：${esc(d.reason)}</li>`).join('')}${providerExportReport.downgrades.length > 8 ? `<li>… 其余 ${providerExportReport.downgrades.length - 8} 项详见导出文件顶部注释</li>` : ''}</ul></div>` : '<div class="mt1">所有策略组规则均已转换为按名称筛选的正则表达式。</div>'}
     </div>` : ''}
   </div>`;
 
@@ -2499,11 +2676,12 @@ function outputPage(data) {
             overlayExtractReport.addedKeys.length ? `新增 ${overlayExtractReport.addedKeys.join('、')}` : '',
             overlayExtractReport.modifiedKeys.length ? `覆盖 ${overlayExtractReport.modifiedKeys.join('、')}` : '',
             overlayExtractReport.removedKeys.length ? `移除 ${overlayExtractReport.removedKeys.join('、')}` : '',
-            overlayExtractReport.smartConverted ? `自动启用 url-test → smart 转换${overlayExtractReport.smartConvertedCount ? `（命中 ${overlayExtractReport.smartConvertedCount} 组）` : ''}` : '',
+            overlayExtractReport.smartConverted ? `仅将匹配的 ${overlayExtractReport.smartConvertedCount} 个测速组转为 Smart` : '',
           ].filter(Boolean).join('；') + '。'}</div>
       ${overlayExtractReport.ignoredKeys.length ? `<div class="mt1 muted">已安全跳过 ${overlayExtractReport.ignoredKeys.map(i => esc(i.key)).join('、')}（节点与分流规则继续统一由主工作台同步）。</div>` : ''}
     </div>` : ''}
     <textarea data-field="overlay-yaml" class="mono${overlayEditing && !overlayEditUnlocked ? ' overlay-editor-locked' : ''}" rows="9" spellcheck="false" aria-label="平台差异参数 YAML"${overlayEditing && !overlayEditUnlocked ? ' readonly' : ''} placeholder="# 仅填写与主模板不同的参数。设为 null 可移除对应项。&#10;# redir-port: 7892&#10;# tun: null">${esc(overlayYaml)}</textarea>
+    ${!overlaidFullReady ? `<p class="small muted">${esc(TEMPLATE_EXPORT_PRIVACY_NOTE)}</p>` : ''}
     ${current && online ? (overlayEditing ? `<div class="row wrap">
       ${b(overlayCreateBusy ? '保存中…' : `保存差异修改至 ${overlayEditing.targetFileName}`, 'save-overlay-file', '', 'primary sm', overlayCreateBusy || busy || !overlayEditUnlocked || !overlayValidation.ok)}
       ${b(overlaidDownloadLabel, 'export-overlaid-yaml', '', 'subtle sm', overlaidDownloadDisabled)}
@@ -2522,16 +2700,21 @@ function outputPage(data) {
   </div>`);
 
   const backupCard = card('导出留档与迁移', `<div class="pad stack-sm" data-testid="backup-export-card">
-    <p class="small muted">以下文件均在当前浏览器本地生成并下载，不含外部上传；按实际需要选择即可：</p>
+    <p class="small muted">这里只备份 ProxyFlow 工作区。重置前，请另存 Sub-Store 整库备份，并在配置相同的空白实例中试恢复。</p>
+    <details class="panelbox">
+      <summary>检查 Sub-Store 整库恢复请求大小</summary>
+      <p class="small">手动恢复时，上传请求可能超过默认的 1 MiB 限制。请核对后端和反向代理的上限。这里只在本机估算大小，不上传或恢复文件。</p>
+      ${fileInput('measure-restore', '选择 Sub-Store 整库 JSON', '.json')}
+    </details>
     ${data.ok ? installationSize() : ''}
     <div class="item">
-      <div class="grow"><strong>便携纯净模板 YAML</strong><div class="small muted">已合并你在工作台增删改过的策略组结构与引用，自动剥离全部私人节点与凭据；适合留档、分享、导入其他前端或重新打平回 ProxyFlow。</div></div>
-      ${b('导出便携纯净模板', 'export-portable-template', '', 'primary sm', !project.template)}
+      <div class="grow"><strong>结构模板 YAML</strong><div class="small muted">保留组结构与分流规则。单独导入后可能需重新分配成员。${esc(TEMPLATE_EXPORT_PRIVACY_NOTE)}</div></div>
+      ${b('导出结构模板', 'export-portable-template', '', 'primary sm', !project.template)}
     </div>
     <div class="item">
       <div class="grow"><strong>编排方案 JSON</strong><div class="small muted">${data.ok
-        ? '导出全部全局筛选、策略组分配、置顶顺序、节点用途、链式绑定与命名/检测设置（纯配置，不含模板正文与节点凭据）。'
-        : '当前存在待修复的配置检查项，仍可导出当前编排方案 JSON 本地留底，后续可通过下方导入继续调整。'}</div></div>
+        ? '包括全局筛选、策略组成员、排序、节点用途、链式线路、命名和检测设置。不含模板正文和节点凭据。'
+        : '方案还有问题，可以先导出 JSON。下次在这里导入后继续编辑。'}</div></div>
       ${b(data.ok ? '导出编排方案' : '导出编排方案（含待修项）', 'export-policy', '', 'sm', !project.policy)}
     </div>
     ${!current ? `<div class="item">
@@ -2546,11 +2729,11 @@ function outputPage(data) {
       <summary>更多原始与排错文件</summary>
       <div class="stack-sm mt2">
         <div class="item">
-          <div class="grow"><strong>原始主模板底板 YAML</strong><div class="small muted">最初导入/保存的未烘焙主 YAML 底板原文。</div></div>
-          ${b('导出原始底板', 'export-template', '', 'subtle sm', !project.baseText)}
+          <div class="grow"><strong>工作区模板原文 YAML</strong><div class="small muted">标准化后的基础模板。请搭配同一工作区的编排方案 JSON 恢复。</div></div>
+          ${b('导出工作区模板', 'export-template', '', 'subtle sm', !project.baseText)}
         </div>
         <div class="item">
-          <div class="grow"><strong>脱敏节点快照 JSON</strong><div class="small muted">仅包含不含连接密钥的节点列表与 IP 质量元数据，供离线复现或排错使用。</div></div>
+          <div class="grow"><strong>脱敏节点快照 JSON</strong><div class="small muted">包含节点列表和 IP 质量数据，方便离线排查问题。不含连接密钥。</div></div>
           ${b('导出脱敏快照', 'export-snapshot', '', 'subtle sm', project.snapshot?.kind !== 'preview' || !project.snapshot?.nodes?.length)}
         </div>
       </div>
@@ -2559,7 +2742,7 @@ function outputPage(data) {
   </div>`);
 
   const onlinePolicyImportCard = online && current ? card('从本地恢复编排方案', `<div class="pad stack-sm" data-testid="online-policy-import-card">
-    <p class="small muted">支持导入之前导出的「编排方案 JSON」（也兼容历史「未验证草稿 JSON」中的编排设置）。上传后先弹出变更对比核对，仅载入到当前编辑态，支持一键撤销，<strong>绝不会自动写入 Sub-Store</strong>。</p>
+    <p class="small muted">选择「编排方案 JSON」或旧版「未验证草稿 JSON」，先预览变化。确认后只应用到本页，可撤销。<strong>保存后才会写入 Sub-Store</strong>。</p>
     ${fileInput('online-policy', '选择编排方案 JSON', '.json')}
   </div>`) : '';
 
@@ -2571,7 +2754,7 @@ function outputPage(data) {
 
   return `<div class="page">
     <div class="page-head">
-      <div><h2>订阅输出 ${helpTip('output', 'p')}</h2><p>生成主订阅并查看实时进度、按需创建多端附属订阅，或导出迁移备份。</p></div>
+      <div><h2>订阅输出 ${helpTip('output', 'p')}</h2><p>生成主订阅，为其他客户端创建订阅文件，或备份工作区。</p></div>
       <div class="seg" role="tablist" aria-label="订阅输出分区">
         <button type="button" role="tab" data-act="output-tab" data-id="main" aria-selected="${outputTab === 'main'}" class="${outputTab === 'main' ? 'on' : ''}">主订阅生成</button>
         <button type="button" role="tab" data-act="output-tab" data-id="multi" aria-selected="${outputTab === 'multi'}" class="${outputTab === 'multi' ? 'on' : ''}">多端分发${companionOutputs.length ? ` (${companionOutputs.length})` : ''}</button>
@@ -2583,11 +2766,13 @@ function outputPage(data) {
 }
 
 function settingsPage() {
-  const recoveryCard = pairRecovery ? card('成对更新恢复', `<div class="pad stack-sm">
+  const canExportJournal = Boolean(pairRecovery?.journal?.previousTemplateContent && pairRecovery?.journal?.previousPolicyContent);
+  const recoveryCard = pairRecovery && pairRecovery.type !== 'updating' ? card('成对更新恢复', `<div class="pad stack-sm">
     ${pairRecovery.type === 'resume'
-      ? `<div class="path warn-banner">发现一次中断的模板和方案更新：Template 已写入，Policy 尚未完成。原生生成当前保持阻断；请核对后继续写入 Policy。</div>
-         <div class="row">${b('核对并继续成对更新', 'pair-resume', '', 'primary', busy)}</div>`
-      : '<div class="path error-banner">成对更新状态不明。为防止覆盖，工作台不会自动回退或覆写远程文件；请在 Sub-Store 核对两个文件并使用私密恢复包。</div>'}
+      ? `<div class="path warn-banner">上次只保存了模板，方案尚未保存。生成已暂停，请核对后继续保存方案。</div>
+         <div class="row wrap">${b('核对并继续成对更新', 'pair-resume', '', 'primary', busy)}${canExportJournal ? b('下载中断现场恢复备份', 'pair-journal-export', '', 'ghost sm', busy) : ''}</div>`
+      : `<div class="path error-banner">上次保存可能只完成了一半。为防止覆盖，工作台不会自动回退或覆写远程文件；请在 Sub-Store 核对模板和方案${canExportJournal ? '，必要时可下载下方中断现场恢复备份' : '并使用私密恢复包'}。</div>
+         ${canExportJournal ? `<div class="row wrap">${b('下载中断现场恢复备份', 'pair-journal-export', '', 'sm', busy)}</div>` : ''}`}
   </div>`, '<span class="badge error">优先处理</span>') : '';
 
   const onlineCard = online ? card('Sub-Store 工作区连接', `<div class="pad stack-sm">
@@ -2600,8 +2785,8 @@ function settingsPage() {
       ${propRow('节点快照文件', esc(current.active.snapshotFile))}
       ${propRow('编排方案文件', esc(fileLabel(remote.policyFile)))}
       ${propRow('YAML 模板文件', esc(fileLabel(remote.templateFile)))}
-      ${propRow('正式方案修订', `修订 ${saved.policy.revision}${dirty() ? ' · 有未保存修改' : ' · 已保存读回'}`)}
-      ${propRow('模板绑定状态', templateMismatch ? '<span class="error">不一致 · 生成受阻</span>' : needsPair() ? '<span class="pendingtext">有待保存的模板候选</span>' : '<span class="good-text">绑定一致</span>')}
+      ${propRow('正式方案修订', `修订 ${saved.policy.revision}${dirty() ? ' · 有未保存修改' : ' · 已保存并核对'}`)}
+      ${propRow('模板绑定状态', templateMismatch ? '<span class="error">不一致 · 生成受阻</span>' : needsPair() ? '<span class="pendingtext">模板修改待保存</span>' : '<span class="good-text">绑定一致</span>')}
     </div>` : '<p class="small">点击下方按钮连接 Sub-Store，读取活动入口、模板、方案与最近成功快照。</p>'}
     <div class="row wrap">
       ${b(current ? '重新连接并核对' : '连接 Sub-Store', 'connect', '', 'primary', busy)}
@@ -2636,32 +2821,31 @@ function settingsPage() {
   const draft = ensureOpsDraft(settingsTab === 'upgrade' ? 'upgrade' : settingsTab === 'guide' ? 'cache' : 'schedule');
   const wbName = online ? decodeURIComponent(location.pathname.split('/').pop() || '') : '';
   const opsOpts = { online: Boolean(online && current), active: current?.active, busy, workbenchName: wbName };
-  const barkActive = Boolean(engineStudio.binding?.notify?.barkConfigured && engineStudio.binding.notify.barkMode !== 'off');
 
   let tabBody = '';
   if (settingsTab === 'schedule') {
     const sched = renderOpsTabSection('schedule', draft, engineStudio.binding, opsOpts);
     const bark = renderOpsTabSection('bark', draft, engineStudio.binding, opsOpts);
     tabBody = `<div class="stack">
-      ${card('每日定时自动同步', `<div class="pad">${sched.content}</div>`)}
-      ${card('Bark 推送告警', `<div class="pad">${bark.content}</div>`, bark.footerActions)}
+      ${card('定时同步（可选）', `<div class="pad">${sched.content}</div>`)}
+      ${card('Bark 通知（可选）', `<div class="pad">${bark.content}</div>`, bark.footerActions)}
     </div>`;
   } else if (settingsTab === 'upgrade') {
     const upg = renderOpsTabSection('upgrade', draft, engineStudio.binding, opsOpts);
     tabBody = card('版本与在线升级', `<div class="pad">${upg.content}</div>`);
   } else if (settingsTab === 'guide') {
     const guide = renderOpsTabSection('cache', draft, engineStudio.binding, opsOpts);
-    tabBody = card('Sub-Store 缓存与日志最佳实践', `<div class="pad">${guide.content}</div>`);
+    tabBody = card('Sub-Store 常见问题', `<div class="pad">${guide.content}</div>`);
   } else {
     tabBody = `${recoveryCard}${onlineCard}${draftCard}${offlineCard}${themeCard}`;
   }
 
-  return `<div class="page" data-testid="settings-page">
+  return `<div class="page settings-page" data-testid="settings-page">
     <div class="page-head">
-      <div><h2>系统设置</h2><p>统一管理工作区连接、定时同步、Bark 推送、在线升级与 Sub-Store 调优指南。</p></div>
-      <div class="seg" role="tablist" aria-label="系统设置分区">
+      <div><h2>系统设置</h2><p>管理工作区连接、界面偏好和版本更新。</p></div>
+      <div class="seg settings-tabs" role="tablist" aria-label="系统设置分区">
         <button type="button" role="tab" data-act="settings-tab" data-id="connection" aria-selected="${settingsTab === 'connection'}" class="${settingsTab === 'connection' ? 'on' : ''}">连接与偏好</button>
-        <button type="button" role="tab" data-act="settings-tab" data-id="schedule" aria-selected="${settingsTab === 'schedule'}" class="${settingsTab === 'schedule' ? 'on' : ''}">定时与通知${barkActive ? ' · 已开启' : ''}</button>
+        <button type="button" role="tab" data-act="settings-tab" data-id="schedule" aria-selected="${settingsTab === 'schedule'}" class="${settingsTab === 'schedule' ? 'on' : ''}">定时与通知</button>
         <button type="button" role="tab" data-act="settings-tab" data-id="upgrade" aria-selected="${settingsTab === 'upgrade'}" class="${settingsTab === 'upgrade' ? 'on' : ''}">版本与升级</button>
         <button type="button" role="tab" data-act="settings-tab" data-id="guide" aria-selected="${settingsTab === 'guide'}" class="${settingsTab === 'guide' ? 'on' : ''}">使用指南</button>
       </div>
@@ -2724,16 +2908,29 @@ const nameTaken = (data, name, key, includePausedLines = true) => data.resources
 const showBlockedChoices = drawer => drawer.showBlocked ??
   (drawer.mode === 'member' && Boolean(drawer.query || drawer.scope === 'line' || drawer.scope === 'group'));
 
+function groupHint(item) {
+  return [item.base && item.base !== item.name && '原名 ' + item.base, item.hidden && '客户端隐藏'].filter(Boolean).join(' · ');
+}
+
 function picker(drawer, data) {
   const group = data.byKey.get('group:' + drawer.group);
   const choices = data.resources.filter(item =>
-    (item.kind !== 'line' || item.active) &&
-    (drawer.mode !== 'front' || item.kind !== 'builtin') && match(named(item), drawer.query) &&
-    (drawer.scope === 'all' || drawer.scope === item.kind) && (drawer.mode === 'front' || !isGroupMember(group, item)));
+    (item.kind !== 'line' || item.active || (drawer.mode === 'member' && isAssignablePausedLine(item))) &&
+    (drawer.mode !== 'front' || item.kind !== 'builtin') &&
+    (match(named(item), drawer.query) || (item.kind === 'group' && item.base && match(item.base, drawer.query))) &&
+    (drawer.scope === 'all' || drawer.scope === item.kind));
   const showBlocked = showBlockedChoices(drawer);
   let blockedCount = 0;
   const rows = choices.map(item => {
-    const rawReason = drawer.mode === 'front' ? frontChoice(item, drawer.parent.nodeId, data) : memberRestriction(data, group, item);
+    const isPausedLine = isAssignablePausedLine(item);
+    const existing = drawer.mode === 'member' && (isPausedLine
+      ? declaredLineGroupNames(project, item.id).has(group.name)
+      : isGroupMember(group, item));
+    const hint = item.kind === 'group' ? groupHint(item) : '';
+    if (existing) return actionRow(named(item),
+      ['已在本组', isPausedLine ? '暂未生效（恢复后自动启用）' : group.automatic?.includes(item.id) ? '自动添加' : '手动添加', hint].filter(Boolean).join(' · '), item.kind,
+      `<input type="checkbox" checked disabled aria-label="${esc(named(item))}">`);
+    const rawReason = drawer.mode === 'front' ? frontChoice(item, drawer.parent, data) : memberRestriction(data, group, item);
     const reason = rawReason === '仅供前置使用'
       ? '用途限制：仅供前置使用（需先将目标组设为前置专用组，或在节点管理改回普通节点）'
       : rawReason === '仅用作落地'
@@ -2741,15 +2938,19 @@ function picker(drawer, data) {
         : rawReason;
     if (reason) blockedCount++;
     if (reason && !showBlocked) return '';
+    const pending = item.reason === 'GLOBAL_FILTER' ? '已被全局筛选排除，选用后线路暂停'
+      : isPausedLine ? `已暂停（${pauseReasonLabels[item.pauseReason] ?? '前置或落地暂不可用'}）· 可提前加入，恢复后自动输出`
+      : '';
+    const controlHtml = `<input type="${drawer.mode === 'front' ? 'radio' : 'checkbox'}" name="choice" data-choice="${esc(item.key)}" aria-label="${esc(named(item))}" ${drawer.selected.includes(item.key) ? 'checked' : ''} ${reason ? 'disabled' : ''}>`;
     return actionRow(named(item),
-      reason || (item.kind === 'node' ? from(item) : item.kind === 'group' ? '策略组' : item.description ?? '链式线路'), item.kind,
-      `<input type="${drawer.mode === 'front' ? 'radio' : 'checkbox'}" name="choice" data-choice="${esc(item.key)}" aria-label="${esc(named(item))}" ${drawer.selected.includes(item.key) ? 'checked' : ''} ${reason ? 'disabled' : ''}>`);
+      reason || pending || (item.kind === 'node' ? from(item) : item.kind === 'group' ? hint || '策略组' : item.description ?? '链式线路'), item.kind,
+      controlHtml);
   }).join('');
   const kinds = [['all', '全部类型'], ['node', '原始节点'], ['line', '链式线路'], ['group', '策略组']];
   if (drawer.mode !== 'front') kinds.push(['builtin', '内置出站']);
   return [drawer.mode === 'front' ? '选择前置' : '添加成员 · ' + group.name,
     `<div class="stack-sm">
-      <div class="row wrap"><div class="grow">${input('query', drawer.query, drawer.mode === 'front' ? '搜索前置节点或策略组' : '搜索未加入的节点、线路或组')}</div>
+      <div class="row wrap"><div class="grow">${input('query', drawer.query, drawer.mode === 'front' ? '搜索前置节点或策略组' : '搜索节点、线路、组名或原名')}</div>
         ${select('scope', drawer.scope, '资源类型', kinds)}</div>
       ${drawer.error ? `<div class="path error-banner" role="alert">${esc(drawer.error)}</div>` : ''}
       <div class="row between"><span class="small">已选 ${drawer.selected.length} 项${blockedCount && !showBlocked ? ` · ${blockedCount} 项因用途或筛选受限已隐藏` : ''}</span>
@@ -2760,9 +2961,31 @@ function picker(drawer, data) {
       'picker-apply', '', 'primary', !drawer.selected.length)];
 }
 
+async function copyValue(value, label, success, link = false) {
+  const parent = panel;
+  try {
+    await navigator.clipboard.writeText(value);
+    setNotice(success, 'good');
+  } catch {
+    notice = null;
+    panel = { type: 'manual-copy', value, label, link, parent };
+  }
+}
+
 function drawPanel(draft, data) {
   const cancel = b('取消', 'close', '', 'ghost');
   switch (draft.type) {
+    case 'restore-size': return ['整库恢复请求大小',
+      `<p>预计发送 <strong>${draft.bytes.toLocaleString('zh-CN')} 字节</strong>（约 ${(draft.bytes / nativeDefaultBytes).toFixed(2)} MiB）。</p>
+       ${draft.bytes > nativeDefaultBytes
+         ? '<p class="path warn-banner">超过默认 1 MiB，手动恢复可能返回 HTTP 413。请让维护者核对 SUB_STORE_BODY_JSON_LIMIT 和代理上限，均需覆盖此请求。</p>'
+         : '<p>未超过默认 1 MiB。实际限制取决于部署。</p>'}
+       <p class="small muted">仅估算所选文件的手动导入请求大小，未校验备份内容。请先在空白实例试恢复，再清空原数据。</p>`,
+      b('关闭', 'close', '', 'primary')];
+    case 'manual-copy': return ['请手动复制' + draft.label,
+      `<p>浏览器未允许自动复制。请选择下方内容后复制。${draft.link ? '链接含管理路径，请勿公开分享。' : ''}</p>
+       <textarea aria-label="手动复制内容" class="mono" rows="3" spellcheck="false" readonly>${esc(draft.value)}</textarea>`,
+      b('关闭', 'close', '', 'primary')];
     case 'picker': return picker(draft, data);
     case 'migration': {
       const { policy: nextPolicy, conflicts, retainedMissing = [] } = draft;
@@ -2781,22 +3004,25 @@ function drawPanel(draft, data) {
       cancel + b('应用迁移', 'migrate-apply', '', 'primary', !canApply)];
     }
     case 'source-role': return ['来源默认用途 · ' + draft.id,
-      `<p class="small">设置此来源下节点的默认用途限制；单个节点的用途冲突仍会由共享 Core 拦截。</p>
+      `<p class="small">为这个来源的节点设置默认用途。如果与单个节点的用途冲突，请先解决冲突。</p>
       <label class="label">默认用途</label>${select('role', draft.role, '来源默认用途', Object.entries(roles).filter(([value]) => value !== 'blocked'))}`,
       cancel + b('应用修改', 'source-apply', '', 'primary')];
     case 'template-review': {
       const mappings = new Map(draft.plan.renamedGroups);
       const origins = [...draft.plan.removedSettings, ...mappings.keys()];
       const targets = name => mappings.has(name) ? [mappings.get(name), ...draft.plan.addedGroups] : draft.plan.addedGroups;
-      return [project.template ? '应用 YAML 模板候选' : '确认模板导入',
+      return [project.template ? '应用 YAML 模板' : '确认模板导入',
       `<div class="stack-sm">
-        ${draft.same ? '<div class="path">模板与当前内容相同。继续会按此文件重建策略组。</div>' : ''}
+        <p class="small import-review"><strong>${esc(draft.options.label)}</strong> · ${draft.plan.groupCount} 个策略组 · 只应用到草稿，不会写入或同步订阅</p>
+        ${memberDecision(draft.plan, true)}
+        ${importOverview(draft.plan)}
+        ${hasTemplateTextEdit() && draft.options.intent === 'import' ? '<div class="path warn-banner">应用此文件会替换编辑框内尚未应用的文字。取消可保留原文。</div>' : ''}
         ${draft.extracted
-          ? '<div class="path warn-banner">同时提取顶层节点会新增离线节点来源并重置本次会话的编辑历史基线；应用后无法通过撤销回到提取前状态。</div>'
+          ? '<div class="path warn-banner">提取顶层节点会新增离线来源，并清空本页的编辑历史。应用后无法撤销。</div>'
           : dirty() && project.template ? '<div class="path info-banner">当前已有未保存编排。应用后可在「编辑历史」或撤销中恢复。</div>' : ''}
-        ${draft.remoteBaseline ? '<div class="path warn-banner">这是从 Sub-Store 重新读取的远程模板。应用后仍须通过「保存模板和方案」完成成对更新。</div>' : ''}
+        ${draft.remoteBaseline ? '<div class="path warn-banner">这是从 Sub-Store 重新读取的模板。应用后，请点「保存模板和方案」。</div>' : ''}
         ${draft.plan.removedSettings.length ? `<div class="path warn-banner">将移除「${esc(draft.plan.removedSettings.join('」、「'))}」的设置或引用。若只是改名，请先核对新旧组的对应关系。</div>` : ''}
-        ${origins.length && (draft.plan.addedGroups.length || mappings.size) ? `<div class="section stack-sm"><strong>明确映射改名策略组</strong><p class="small">只有手动选择后才迁移旧组设置。</p>
+        ${origins.length && (draft.plan.addedGroups.length || mappings.size) ? `<div class="section stack-sm"><strong>匹配改名前后的策略组</strong><p class="small">只有手动选择后才迁移旧组设置。</p>
           ${origins.map(name => `<label class="row between"><span>${esc(name)} →</span><select data-field="templateMap" data-name="${esc(name)}" aria-label="迁移 ${esc(name)} 到新策略组">
             ${[['', '不迁移'], ...targets(name).map(target => option(target))].map(([value, labelText]) =>
               `<option value="${esc(value)}" ${value === (mappings.get(name) ?? '') ? 'selected' : ''}>${esc(labelText)}</option>`).join('')}</select></label>`).join('')}</div>` : ''}
@@ -2804,9 +3030,9 @@ function drawPanel(draft, data) {
           [['no', '只导入模板'], ['yes', '同时提取到独立离线来源']]) : ''}
         ${templateImpact({ ...draft.plan, extracted: draft.extracted })}
       </div>`,
-      cancel + b(draft.same ? '按同一模板重建' : '应用为模板候选', 'template-apply', '', 'primary', busy)];
+      cancel + b('应用到草稿', 'template-apply', '', 'primary', busy || (draft.plan.conflicts.length && !draft.options.members))];
     }
-    case 'import-report': return ['模板导入影响', templateImpact(project.importSummary), b('关闭', 'close', '', 'primary')];
+    case 'import-report': return ['导入时的影响', memberDecision(project.importSummary) + importOverview(project.importSummary) + templateImpact(project.importSummary), b('关闭', 'close', '', 'primary')];
     case 'import-references': return ['核对原成员 · ' + draft.group,
       draft.refs.map(ref => {
         const node = resolveImportReference(ref, data.nodes);
@@ -2880,17 +3106,30 @@ function drawPanel(draft, data) {
       const target = draft.target?.kind === 'group' ? draft.target.name : named(data.byKey.get(draft.target?.id));
       const label = draft.type === 'binding' ? '编辑原始资源的前置绑定' : '编辑链式线路';
       const name = lineName(draft, data);
+      const frontNode = draft.target?.kind === 'node' ? data.byKey.get(draft.target.id) : null;
+      const canPromoteFront = Boolean(frontNode && frontNode.id && frontNode.role !== 'front' && frontNode.reason === 'GLOBAL_FILTER' && (() => {
+        const testProj = changePolicy(project, (_p, s) => { (s.nodeRoles ??= {})[frontNode.id] = 'front'; });
+        const testPic = picture(testProj);
+        return !testPic.byKey.get(frontNode.id)?.reason && !newErrorDiagnostics(data, testPic).length;
+      })());
+      const frontFiltered = Boolean(frontNode?.reason === 'GLOBAL_FILTER' && !(canPromoteFront && draft.promoteFront));
+      const pending = [
+        data.byKey.get(draft.nodeId)?.reason === 'GLOBAL_FILTER' && '落地',
+        frontFiltered && '前置',
+      ].filter(Boolean).join('和');
       const invalid = !draft.target || (draft.type === 'line' && (!validName(name) || nameTaken(data, name, draft.id)));
       return [label, `<div class="stack-sm">
         <p class="small">落地节点 · <strong>${esc(named(data.byKey.get(draft.nodeId)) || '暂未出现的落地节点')}</strong></p>
         ${draft.type === 'line' ? `<label class="label">线路名称（留空则自动生成）</label>${input('name', draft.name, name)}<div>${b('恢复自动名称', 'line-auto', '', 'ghost sm')}</div>` : ''}
         ${field('前置目标', `<span>${esc(target || '尚未选择')}</span> ${b('选择前置', 'choosefront', '', 'sm')}`)}
+        ${canPromoteFront ? `<label class="toggle-wrap small"><input type="checkbox" data-field="line-promote-front" ${draft.promoteFront ? 'checked' : ''}><span>将该前置节点设为「仅前置」用途（不进入普通策略组，不受出口 IP 质量筛选限制）</span></label>` : ''}
+        ${pending && draft.type === 'line' && !draft.legacy ? `<div class="path warn-banner" data-testid="line-paused-preview">${pending}已被全局筛选排除。可以先创建线路并分配策略组。通过筛选前，订阅中不会包含这条线路。创建线路不会修改筛选规则。</div>` : ''}
         ${draft.target?.kind === 'group' ? '<p class="small">实际前置由 Mihomo 客户端按所选策略组决定。</p>' : ''}
       </div>`, cancel + b('应用修改', 'line-apply', '', 'primary', invalid)];
     }
     case 'sort': return [draft.group ? '批量调整组内成员顺序' : '调整策略组顺序',
       `${draft.group ? `<div class="stack-sm mb2">
-        <p class="small muted">保存后将设为「自定义顺序」（允许策略组与节点自由混排）；如需新增节点也自动归位，请直接在成员列表右上角选择自动排序方式。</p>
+        <p class="small muted">保存后使用「自定义顺序」，可混排策略组和节点。要让新节点自动排序，请在成员列表右上角选择排序方式。</p>
         <div class="row wrap">
           ${b('置顶策略组', 'sort-quick', 'groups-first', 'ghost sm')}
           ${b('节点按首字母', 'sort-quick', 'alpha', 'ghost sm')}
@@ -2912,25 +3151,27 @@ function drawPanel(draft, data) {
       </div>`, cancel + b('应用修改', 'mxapply', '', 'primary', !!conflict)];
     }
     case 'save-pair': {
-      const canSave = data.ok && !!project.snapshot?.nodes.length && (current || project.snapshot.kind === 'production');
+      const preSnapOk = Boolean(current && canSaveOnlineBeforeSnapshot(project, data));
+      const canSave = ((data.ok || data.startingDetection) && !!project.snapshot?.nodes.length && (current || project.snapshot.kind === 'production')) || preSnapOk;
       const errs = data.diagnostics.filter(d => d.severity === 'error');
       return ['保存模板和方案', `<div class="stack-sm">
-        <div class="path warn-banner">
+        <div class="path info-banner">
           <strong>模板与方案将按顺序更新</strong>
-          <p class="small mt1">YAML 模板保存基础结构与分流规则，编排方案保存筛选、成员、用途与链式关系。Sub-Store Files 不提供跨文件事务或 CAS；先写 Template、再写 Policy，两者摘要不一致时原生 Output 会拒绝生成。</p>
+          <p class="small mt1">工作台会依次保存并核对模板和方案。出错时会尝试恢复原文件。请等核对完成后再关闭页面。</p>
         </div>
-        ${templateMismatch ? '<div class="path error-banner">当前远程配对已不一致，原生输出可能已受阻；成功快照仍保留。</div>' : ''}
+        ${templateMismatch ? '<div class="path error-banner">Sub-Store 中的模板和方案不匹配，可能无法生成订阅。上次成功的数据仍保留。</div>' : ''}
         <p class="small">${esc(singleEditor)}</p>
-        <p class="small">${esc(privateFiles)}</p>
-        <div class="panelbox stack-sm">
-          <div>${b('下载更新前后的私密恢复备份', 'pair-export', '', '', !canSave || busy)}</div>
-          <label class="row"><input type="checkbox" data-field="pairBackupSaved" ${pairDownloadConfirmed ? 'checked' : ''} ${!pairDownloadIssued || busy ? 'disabled' : ''}>
-            <span class="small">我已确认恢复备份已保存到私密位置</span></label>
+        <div class="panelbox row between wrap">
+          <div class="grow">
+            <strong class="small">私密恢复备份（可选）</strong>
+            <p class="small muted mt1">${pairDownloadIssued ? '已发起更新前后的备份文件下载，请妥善保存在私密位置。' : '如需留档，可下载更新前后的完整文件。跳过下载也能保存。'}</p>
+          </div>
+          ${b('下载恢复备份（可选）', 'pair-export', '', 'ghost sm', !canSave || busy)}
         </div>
         ${canSave ? installationSize(true) : ''}
         ${workspaceReview()}
         ${errs.length ? section('需先处理的阻断项', diagnosticList(errs, data)) : ''}
-      </div>`, cancel + b('更新模板和方案', 'pair-apply', '', 'primary', !canSave || !pairDownloadConfirmed || busy)];
+      </div>`, cancel + b('更新模板和方案', 'pair-apply', '', 'primary', !canSave || busy)];
     }
     case 'history': {
       const entries = editHistory.entries;
@@ -2972,7 +3213,7 @@ function drawPanel(draft, data) {
 
       return ['编辑历史', `<div class="stack-sm">
         <p class="small">本次会话 · 最近 ${editHistory.limit} 次有效编排修改 · 已记录 ${entries.length} 次${editHistory.dropped ? `（另有 ${editHistory.dropped} 条更早记录已淘汰）` : ''}</p>
-        <p class="small">回到某一步完成后的编辑状态，并基于当前最新节点重新计算；不会恢复旧节点数据、写入远端或修改成功生成记录。</p>
+        <p class="small">回到某一步后，会按最新节点重新计算。旧节点不会恢复，已保存的方案和订阅不受影响。</p>
         ${pairRecovery ? '<div class="path error-banner">当前存在待处理的成对更新恢复，请先完成恢复后再执行历史回退。</div>' : ''}
         <div class="history-list">${rows.join('')}</div>
         ${confirmBox}
@@ -3018,7 +3259,7 @@ function drawPanel(draft, data) {
       const choiceRows = visibleGroups.map(g => {
         const isBefore = before.has(g.name);
         const isChecked = chosen.has(g.name);
-        const lockedReason = isBefore ? (g.dynamic ? '原生动态组（只读）' : (lineObj.paused || !lineObj.active ? eligibilityMap.get(g.name) : '')) : eligibilityMap.get(g.name);
+        const lockedReason = isBefore ? (g.dynamic ? '原生动态组（只读）' : '') : eligibilityMap.get(g.name);
         const locked = Boolean(lockedReason);
         const delta = !locked && isChecked !== isBefore
           ? (isChecked ? '<span class="badge good">将加入</span>' : '<span class="badge warn">将移出</span>')
@@ -3034,6 +3275,9 @@ function drawPanel(draft, data) {
 
       const listNames = arr => arr.slice(0, 3).map(n => `「${esc(n)}」`).join('、') + (arr.length > 3 ? ` 等 ${arr.length} 个组` : '');
       const impactLines = [`已选 ${chosen.size} 个组`];
+      if (lineObj.paused) {
+        impactLines.push(`线路已暂停（${esc(pauseReasonLabels[lineObj.pauseReason] ?? '前置或落地暂不可用')}）。可以先分配策略组，线路恢复后自动生效。`);
+      }
       if (plan.ok) {
         if (plan.addedGroups.length) impactLines.push(`将加入：${listNames(plan.addedGroups)}`);
         if (plan.removedGroups.length) impactLines.push(`将移出：${listNames(plan.removedGroups)}`);
@@ -3047,7 +3291,7 @@ function drawPanel(draft, data) {
         if (plan.frontEmptyRejected) impactLines.push('前置策略组当前为空，这条线路将拒绝连接。');
       }
       const noEligibleBanner = !eligibleCount
-        ? '<div class="path warn-banner">当前方案中没有可供该线路加入的策略组（如仅有前置专用组、动态只读组或依赖冲突组）；可先保留线路，待新建合适策略组后再分配。</div>'
+        ? '<div class="path warn-banner">暂无可加入的策略组。可以先保留线路，等有合适的普通策略组后再分配。</div>'
         : '';
       const titleText = before.size ? '调整分配' : '加入策略组';
       const applyDisabled = !!draft.error || !plan.ok || !plan.changed;
@@ -3055,7 +3299,7 @@ function drawPanel(draft, data) {
         <div class="row wrap">
           ${entityMark({ kind: 'line', name: named(lineObj) })}
         </div>
-        <p class="small">可多选，支持零到多个策略组。仅调整所属策略组，前置绑定与落地节点保持不变。</p>
+        <p class="small">可多选，也可不选。这里只调整线路所属的策略组，前置和落地不变。</p>
         ${noEligibleBanner}
         ${input('assignQuery', query, '搜索策略组')}
         <div class="assign-choices">${choiceRows || '<div class="empty">没有匹配的策略组，清空搜索可恢复全部列表。</div>'}</div>
@@ -3065,7 +3309,7 @@ function drawPanel(draft, data) {
       </div>`, cancel + b('应用', 'line-assign-apply', '', 'primary', applyDisabled)];
     }
     case 'api-secrets':
-      return renderApiSecretsModal(draft, engineStudio.binding, { online: Boolean(online && current), busy });
+      return renderApiSecretsModal(draft, engineStudio.binding, { online: Boolean(online && current), busy, nodes: data.nodes });
     case 'ops-center':
       return renderOpsCenterModal(draft, engineStudio.binding, {
         online: Boolean(online && current),
@@ -3091,7 +3335,7 @@ function drawPanel(draft, data) {
         ? `${b('取消', 'close', '', 'ghost')}${b(`放弃暂存并${actionLabel}`, 'staged-resolve-discard', '', 'ghost danger')}${canApplyAll ? b(`应用全部并${actionLabel}`, 'staged-resolve-apply', '', 'primary') : ''}`
         : b('关闭', 'close', '', 'primary');
       return ['有待应用的暂存修改', `<div class="stack-sm" data-testid="staged-review-modal">
-        <p class="small muted">以下编辑尚停留在页面暂存态，还未合并到当前方案。你可以一键应用或放弃，也可以逐项跳转查看：</p>
+        <p class="small muted">以下修改尚未应用到方案。可以逐项查看，也可以一起应用或放弃。</p>
         <div class="card">${rowsHtml}</div>
       </div>`, footerBtns];
     }
@@ -3108,12 +3352,12 @@ function drawPanel(draft, data) {
           <strong>${esc(draft.fileName)}</strong>
           <span class="badge">${esc(kindLabel)}</span>
         </div>
-        ${draft.hasDifferentTemplate ? '<div class="path info-banner small">该文件附带了不同的 YAML 模板正文；在线导入仅恢复编排方案，不会覆盖当前线上模板。如需更换模板，请先前往「YAML 模板」导入对应模板。</div>' : ''}
+        ${draft.hasDifferentTemplate ? '<div class="path warn-banner small">该编排方案对应的模板与当前线上模板不一致；在线导入仅恢复编排方案，不会覆盖当前线上模板。如需更换模板，请先前往「YAML 模板」导入对应模板。</div>' : ''}
         ${hasChanges
           ? `<div class="small muted">以下变更将载入到当前编辑态（共 ${draft.changes.length} 项）：</div>${changesHTML(draft.changes)}`
           : '<div class="path good-banner small">导入的编排方案与当前编辑完全一致，无需变更。</div>'}
         ${blocking.length ? `<div class="path warn-banner small">检测到 ${blocking.length} 项配置检查问题（例如引用了当前模板中不存在的策略组）。载入后可在「配置检查」逐项修复，修复前不会允许保存到 Sub-Store。</div>${diagnosticList(blocking, picture(draft.proposed))}` : ''}
-        <p class="small muted">点击「载入到当前编辑」仅更新本页编辑态，不会写入 Sub-Store；载入后可随时点底栏「撤销」回退，确认无误后再点「保存方案」提交。</p>
+        <p class="small muted">「载入到当前编辑」只更新本页。可点底部「撤销」还原。确认无误后，点「保存方案」写入 Sub-Store。</p>
       </div>`, cancel + b('载入到当前编辑', 'policy-import-apply', '', 'primary', !hasChanges)];
     }
     case 'confirm': return [draft.title, `<div class="stack-sm">
@@ -3145,23 +3389,27 @@ function render() {
   lineKey = activeLine?.key ?? '';
 
   const isDirty = dirty();
+  const recoveryNeeded = pairRecovery && pairRecovery.type !== 'updating';
   const cats = categorizeDiagnostics(data.diagnostics);
   const stagedList = stagedEntries(data);
   const staged = stagedList.map(e => e.label);
   const activeEl = document.activeElement;
-  const activeField = activeEl?.dataset?.field;
-  const cursor = activeEl?.selectionStart;
+  const engineTabFocused = activeEl?.dataset?.act === 'engine-tab';
+  const isTextEditable = activeEl instanceof HTMLTextAreaElement ||
+    (activeEl instanceof HTMLInputElement && !['checkbox', 'radio', 'file', 'button', 'submit', 'reset'].includes(activeEl.type));
+  const activeField = isTextEditable ? activeEl?.dataset?.field : '';
+  const cursor = isTextEditable ? activeEl?.selectionStart : null;
   const prevCtx = lastRenderContext;
-  const viewChanged = Boolean(prevCtx && (prevCtx.view !== view || prevCtx.nodeSub !== nodeSub || prevCtx.outputTab !== outputTab || prevCtx.settingsTab !== settingsTab));
+  const viewChanged = Boolean(prevCtx && (prevCtx.view !== view || prevCtx.nodeSub !== nodeSub || prevCtx.outputTab !== outputTab || prevCtx.engineTab !== engineTab || prevCtx.settingsTab !== settingsTab));
   const entityChanged = Boolean(prevCtx && !viewChanged && (
     (view === 'group' && prevCtx.groupKey !== groupKey) ||
     (view === 'node' && nodeSub === 'list' && prevCtx.nodeKey !== nodeKey) ||
     (view === 'node' && nodeSub === 'lines' && prevCtx.lineKey !== lineKey)
   ));
-  lastRenderContext = { view, nodeSub, outputTab, settingsTab, groupKey, nodeKey, lineKey };
+  lastRenderContext = { view, nodeSub, outputTab, engineTab, settingsTab, groupKey, nodeKey, lineKey };
   if (viewChanged || entityChanged) pendingScrollAnchor = null;
 
-  const scrolling = ['.sidelist', '.workspace-main', '.drawerbody', '.tablewrap', '.preview-list', '.assign-choices', '#template-yaml-editor'].map(selector => {
+  const scrolling = ['.primary-nav', '.sidelist', '.workspace-main', '.drawerbody', '.tablewrap', '.preview-list', '.assign-choices', '#template-yaml-editor'].map(selector => {
     const el = root.querySelector(selector);
     return [selector, el?.scrollLeft ?? 0, el?.scrollTop ?? 0];
   });
@@ -3187,7 +3435,7 @@ function render() {
     const dialogClass = `drawer dialog${sizeClass}${extraDialogClass}`;
     const closeBtn = panel.parent
       ? b('返回', 'close', '', 'ghost sm')
-      : iconButton('close', '关闭', 'close', '', 'ghost icon-only modal-close-btn');
+      : iconButton('close', '关闭', 'close', '', 'ghost icon-only modal-close-btn', panel.type === 'api-secrets' && panel.saving);
     dialog = `<div class="overlay center" data-overlay-backdrop="1"><aside class="${dialogClass}" role="dialog" aria-modal="true" aria-label="${esc(heading)}">
       <div class="drawerhead"><div class="grow"><h3>${esc(heading)}</h3></div>${closeBtn}</div>
       <div class="drawerbody">${body}</div>
@@ -3198,7 +3446,6 @@ function render() {
   const activeIssueCount = cats.errors.length + cats.warnings.filter(w => !staleWarningCodes.has(w.code)).length + cats.infos.length;
   const issueBadgeClass = cats.errors.length ? 'has-error' : cats.warnings.filter(w => !staleWarningCodes.has(w.code)).length ? 'has-warn' : cats.infos.length ? 'has-info' : '';
 
-  const barkReady = Boolean(engineStudio.binding?.notify?.barkConfigured && engineStudio.binding.notify.barkMode !== 'off');
 
   const navHtml = `<nav class="primary-nav" aria-label="主导航" ${panel ? 'inert' : ''}>
     ${navItems.map(item => `
@@ -3206,7 +3453,7 @@ function render() {
       <button type="button" class="nav-btn ${view === item.id ? 'on' : ''}${item.bottom ? ' nav-bottom' : ''}" data-act="view" data-id="${item.id}" ${item.id === 'settings' ? 'data-testid="sidebar-settings-btn"' : ''} ${view === item.id ? 'aria-current="page"' : ''} ${matrix && view !== item.id ? 'disabled' : ''}>
         ${icon(item.icon)}<span>${esc(item.label)}</span>
         ${item.id === 'issues' && activeIssueCount ? `<span class="nav-count ${issueBadgeClass}">${activeIssueCount}</span>` : ''}
-        ${item.id === 'settings' && pairRecovery ? '<span class="nav-count has-error">!</span>' : (item.id === 'settings' && online && current && !barkReady ? '<span class="nav-ops-dot pending" title="可在「系统设置 → 定时与通知」开启定时与 Bark 告警" aria-hidden="true"></span>' : '')}
+        ${item.id === 'settings' && recoveryNeeded ? '<span class="nav-count has-error" title="上次保存需要核对">!</span>' : ''}
       </button>`).join('')}
   </nav>`;
 
@@ -3215,10 +3462,9 @@ function render() {
   else if (view === 'node') pageHtml = nodePage(data, node, visibleNodes);
   else if (view === 'matrix') pageHtml = matrixPage(data);
   else if (view === 'template') pageHtml = templatePage(data);
-  else if (view === 'engine') pageHtml = renderEngineStudioPage(engineStudio, project.policy, { ...data, snapshot: project.snapshot }, { online: Boolean(online && current), busy });
   else if (view === 'issues') pageHtml = issuesPage(data);
   else if (view === 'output') pageHtml = outputPage(data);
-  else pageHtml = settingsPage();
+  else if (view !== 'engine') pageHtml = settingsPage();
 
   const awayStaged = stagedList.filter(e => !isStagedOnCurrentScreen(e));
   const stagedAwayBarHtml = awayStaged.length ? `<div class="staged-away-bar" role="status" data-testid="staged-away-bar">
@@ -3253,45 +3499,89 @@ function render() {
         <div class="row wrap">${b('清除旧暂存', 'draft-discard', '', 'ghost sm', busy)}</div>
       </div>`;
     }
-    if (localDraftState === 'template-candidate') {
+    if (localDraftState === 'template-candidate' && !localDraftSignature) {
       return `<div class="staged-away-bar local-draft-bar is-warn" role="status" data-testid="local-draft-recovery-bar">
-        <div class="grow"><strong>本机有一份旧模板候选暂存记录（不含模板正文）</strong><span class="small"> · 如需恢复请导入对应 YAML 模板或清除此记录</span></div>
-        <div class="row wrap">${b('清除记录', 'draft-discard', '', 'ghost sm', busy)}</div>
+        <div class="grow"><strong>本机有未保存的编排和命名设置</strong><span class="small"> · 未存储模板正文，请重新选择上次导入的 YAML。</span></div>
+        <div class="row wrap">${fileInput('draft-template', '选择原 YAML 并恢复编排', '.yaml,.yml,.json')}${b('清除记录', 'draft-discard', '', 'ghost sm', busy)}</div>
       </div>`;
     }
     return '';
   })();
 
   const pairNeeded = needsPair();
-  const primarySaveLabel = pairNeeded ? '保存模板和方案' : current ? '保存方案' : '下载并保存';
+  const canAutoApplyFilterOnSave = stagedList.length > 0 && stagedList.every(e => e.valid && e.kind === 'filter');
+  const effectiveSaveProject = canAutoApplyFilterOnSave ? previewStagedProject(project, stagedList) : project;
+  const effectiveSaveData = effectiveSaveProject === project ? data : picture(effectiveSaveProject);
+  const preSnapCanSave = Boolean(current && canSaveOnlineBeforeSnapshot(effectiveSaveProject, effectiveSaveData));
+  const noOutput = Boolean(project.snapshot?.nodes?.length && !effectiveSaveData.startingDetection &&
+    effectiveSaveData.diagnostics.some(d => d.code === 'E_NO_ACCEPTED_NODES'));
   const canOfflineOrOnlineSave = current || project.snapshot?.kind === 'production';
-  const primarySaveDisabled = (!isDirty && !pairNeeded) || !!matrix || busy ||
-    (!pairNeeded && (!data.ok || !project.snapshot?.nodes.length || !canOfflineOrOnlineSave));
+  const hasPendingChanges = isDirty || pairNeeded || canAutoApplyFilterOnSave;
+  const canPersistSave = preSnapCanSave ||
+    ((effectiveSaveData.ok || effectiveSaveData.startingDetection) && !!project.snapshot?.nodes?.length && canOfflineOrOnlineSave);
+
+  if (view === 'engine') {
+    pageHtml = renderEngineStudioPage(
+      engineStudio,
+      project.policy,
+      { ...data, snapshot: project.snapshot },
+      {
+        online: Boolean(online && current),
+        busy,
+        dirty: hasPendingChanges,
+        needsPair: pairNeeded,
+        canSave: canPersistSave && !matrix,
+        progressHtml: pendingGenerationCardHTML(data),
+        tab: engineTab,
+      },
+    );
+  }
+
+  const awaitingBackup = !current && pendingOfflineBackup === project;
   const genStateText = generated?.state === 'verified' ? '正式订阅已生成' : generated?.state === 'stale' ? '生成已过期' : generated?.state === 'unverified' ? '生成待核对' : '未重新生成';
-  const footMainClass = pairRecovery ? 'error' : (pairNeeded || isDirty) ? 'pendingtext' : 'good-text';
-  const footMainText = pairRecovery ? '存在中断的成对更新待恢复'
-    : pairNeeded ? '模板候选已应用 · 需保存模板和方案'
-    : isDirty
-      ? (project.importBaseline ? '已导入，尚未正式保存' : '有未保存修改 · 尚未提交至 Sub-Store')
-      : '正式方案已保存';
-  const blockedSaveHint = !data.ok && cats.errors.length
-    ? `存在 ${cats.errors.length} 项阻断问题，修复后即可正式保存${online && current && draftSavedCurrent ? '（本机已自动暂存，刷新不丢）' : ''}` : '';
+  const {
+    label: primarySaveLabel,
+    disabled: primarySaveDisabled,
+    mainClass: footMainClass,
+    mainText: footMainText,
+  } = describeFooterSaveState({
+    current,
+    online,
+    connectionStatus,
+    hasTemplate: Boolean(project.template),
+    awaitingBackup,
+    pairNeeded,
+    pairRecovery,
+    recoveryNeeded,
+    hasPendingChanges,
+    canPersistSave,
+    noOutput,
+    startingDetection: Boolean(effectiveSaveData.startingDetection),
+    importBaseline: Boolean(project.importBaseline),
+    matrix,
+    busy,
+  });
+  const blockedSaveHint = hasPendingChanges && !noOutput && !canPersistSave && cats.errors.length
+    ? `还有 ${cats.errors.length} 项问题需要处理，请先查看「配置检查」${online && current && draftSavedCurrent ? '（本机已自动暂存）' : ''}` : '';
   const footMetaParts = [
     current ? `正式方案 修订 ${saved.policy.revision}` : '离线工作区',
     ...(online && current && isDirty && draftSavedCurrent ? ['本机已自动暂存'] : []),
+    ...(isDirty && localDraftState === 'template-candidate' && localDraftSignature === comparable(project)
+      ? ['编排已暂存 · 刷新后须重选原 YAML'] : []),
+    ...(isDirty && localDraftState === 'unavailable' ? ['本机暂存不可用，请先保存再刷新'] : []),
     genStateText,
     `${data.nodes.length} 节点 / ${data.groups.length} 组`,
   ];
   const connBadge = current
-    ? `<span class="badge ${pairRecovery || templateMismatch ? 'error' : 'good'}"><span class="badge-dot"></span>${esc(connectionStatus)}</span>`
+    ? `<span class="badge ${recoveryNeeded || templateMismatch ? 'error' : 'good'}"><span class="badge-dot"></span>${esc(connectionStatus)}</span>`
     : online
       ? `<span class="badge warn"><span class="badge-dot"></span>${esc(connectionStatus)}</span>`
       : '<span class="badge"><span class="badge-dot"></span>离线模式</span>';
 
-  const noticeMeta = classifyToastNotice(notice);
+  const noticeMeta = notice ?? { tone: 'info', autoHideMs: 0 };
   const noticeIconKind = noticeMeta.tone === 'good' ? 'check' : noticeMeta.tone === 'error' || noticeMeta.tone === 'warn' ? 'issues' : 'refresh';
   const noticeHtml = notice
-    ? `<div class="notice tone-${noticeMeta.tone}" data-notice-tone="${noticeMeta.tone}" role="${noticeMeta.tone === 'error' ? 'alert' : 'status'}"><span class="notice-icon" aria-hidden="true">${icon(noticeIconKind)}</span><div class="notice-body">${typeof notice === 'string' ? esc(notice) : diagnosticList(notice, data)}</div>${iconButton('close', '关闭提示', 'dismiss-notice', '', 'ghost icon-only notice-close')}</div>`
+    ? `<div class="notice tone-${noticeMeta.tone}" data-notice-tone="${noticeMeta.tone}" role="${noticeMeta.tone === 'error' ? 'alert' : 'status'}"><span class="notice-icon" aria-hidden="true">${icon(noticeIconKind)}</span><div class="notice-body">${typeof notice.content === 'string' ? esc(notice.content) : diagnosticList(notice.content, data)}</div>${iconButton('close', '关闭提示', 'dismiss-notice', '', 'ghost icon-only notice-close')}</div>`
     : '';
 
   root.innerHTML = `<div class="shell">
@@ -3315,7 +3605,7 @@ function render() {
       ${navHtml}
       <main class="workspace-main">${localDraftBarHtml}${stagedAwayBarHtml}${pageHtml}</main>
     </div>
-    ${noticeHtml}
+    ${noticeHtml ? `<div class="notice-anchor">${noticeHtml}</div>` : ''}
     <footer class="foot" ${panel ? 'inert' : ''}>
       <div class="foot-status">
         <div class="foot-main ${footMainClass}">${esc(footMainText)}</div>
@@ -3327,6 +3617,7 @@ function render() {
         ${b('查看变更', 'changes', '', 'ghost sm', !!matrix)}
         ${b('撤销', 'undo', '', 'ghost sm', !editHistory.entries.length || !!matrix || busy || !!pairRecovery)}
         ${b(`编辑历史${editHistory.entries.length ? ' (' + editHistory.entries.length + ')' : ''}`, 'history-open', '', 'ghost sm', !!matrix)}
+        ${awaitingBackup ? b('已收到备份', 'backup-confirm', '', 'sm', busy || !!matrix) : ''}
         ${b(primarySaveLabel, pairNeeded ? 'save' : 'save-direct', '', 'primary', primarySaveDisabled)}
       </div>
     </footer>
@@ -3343,8 +3634,8 @@ function render() {
         noticeTimer = setTimeout(() => {
           noticeTimer = null;
           if (!noticeHovered && lastNoticeKey === activeKey) {
-            notice = '';
-            lastNoticeKey = '';
+            notice = null;
+            lastNoticeKey = null;
             render();
           }
         }, 2500);
@@ -3384,6 +3675,14 @@ function render() {
     if (selector === '.sidelist' && viewChanged) continue;
     root.querySelector(selector)?.scrollTo(x, y);
   }
+  if (viewChanged) {
+    const nav = root.querySelector('.primary-nav');
+    const selected = nav?.querySelector('.nav-btn.on');
+    if (selected && nav.scrollWidth > nav.clientWidth) {
+      const box = nav.getBoundingClientRect(), item = selected.getBoundingClientRect(), pad = 8;
+      nav.scrollLeft += Math.max(0, item.right + pad - box.right) + Math.min(0, item.left - pad - box.left);
+    }
+  }
   if (entityChanged && !viewChanged) {
     const mainEl = root.querySelector('.workspace-main');
     const splitEl = mainEl?.querySelector('.split-pane');
@@ -3417,13 +3716,17 @@ function render() {
   pendingFocusField = '';
   const restore = focusTargetField && root.querySelector('[data-field="' + CSS.escape(focusTargetField) + '"]');
   if (restore && !restore.closest('[inert]')) {
+    restoringFocus = true;
     restore.focus({ preventScroll: true });
+    restoringFocus = false;
     if (cursor !== null && cursor !== undefined && focusTargetField === activeField &&
         (restore instanceof HTMLTextAreaElement || (restore instanceof HTMLInputElement && restore.type === 'text'))) {
       restore.setSelectionRange(cursor, cursor);
     }
   } else if (panel) {
     root.querySelector('.drawerhead button')?.focus({ preventScroll: true });
+  } else if (engineTabFocused) {
+    root.querySelector('[data-act="engine-tab"][aria-pressed="true"]')?.focus({ preventScroll: true });
   }
 }
 
@@ -3474,9 +3777,11 @@ function handleBackdropClick() {
     close();
     return;
   }
-  panel.backdropHint = busy || panel.saving || panel.testing
-    ? '当前正在执行操作，请稍候完成。'
-    : '当前有未提交的选择或修改，请点击下方「取消」放弃或点击主按钮确认。';
+  panel.backdropHint = panel.type === 'api-secrets' && panel.saving
+    ? '正在加密写入并核验 API 密钥，通常需数秒，完成后会自动关闭，请稍候。'
+    : busy || panel.saving || panel.testing
+      ? '当前正在执行操作，请稍候完成。'
+      : '当前有未提交的选择或修改，请点击下方「取消」放弃或点击主按钮确认。';
   panel.backdropPulse = true;
   render();
   setTimeout(() => {
@@ -3497,6 +3802,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', concealApiSecrets);
 
 function close() {
+  if (panel?.type === 'api-secrets' && panel.saving) return;
   historyRollbackTarget = null;
   if (panel?.type === 'api-secrets') {
     hideApiProvider(panel);
@@ -3550,7 +3856,7 @@ async function connect(replace = true) {
   if (!online) return;
   busy = true;
   connectionStatus = '正在连接';
-  notice = '正在核对活动入口、方案、模板和成功快照…';
+  setNotice('正在核对活动入口、方案、模板和成功快照…', 'progress');
   render();
   try {
     const loaded = await online.load();
@@ -3565,22 +3871,34 @@ async function connect(replace = true) {
     }
     loaded.configDigest = await digestIdentity([loadedTemplate, loadedPolicy]);
     if (loadedPolicy.profileId !== loaded.active.profileId || !Array.isArray(loadedTemplate['proxy-groups'])) throw new Error('E_ONLINE_BINDING');
-    const snapshot = loaded.snapshotText ? readSnapshot(loaded.snapshotText, loaded.active) : null;
+    let snapshot = null;
+    if (loaded.snapshotError?.code === 'E_ONLINE_SIZE') {
+      loaded.snapshotError = userFailure(new Error('E_SNAPSHOT_TOO_LARGE'));
+    }
+    if (loaded.snapshotText) {
+      try { snapshot = readSnapshot(loaded.snapshotText, loaded.active); }
+      catch (error) {
+        if (!['E_INPUT_LIMIT', 'E_ONLINE_SIZE', 'E_ONLINE_SNAPSHOT_FORMAT'].includes(error.message)) throw error;
+        loaded.snapshotError = userFailure(
+          ['E_INPUT_LIMIT', 'E_ONLINE_SIZE'].includes(error.message) ? new Error('E_SNAPSHOT_TOO_LARGE') : error,
+        );
+      }
+    }
     connectionStatus = '已连接';
-    if (snapshot && snapshot.revision > loadedPolicy.revision) throw new Error('E_ONLINE_SNAPSHOT_BINDING');
+    if (snapshot && snapshot.revision > loadedPolicy.revision) throw new Error('E_SNAPSHOT_NEWER');
     if (replace && dirty()) {
       if (remote && JSON.stringify(loaded.active) === JSON.stringify(remote.active) &&
           loaded.policyFile.content === remote.policyFile.content && loaded.templateFile.content === remote.templateFile.content) {
         if (snapshot) acceptSnapshot(snapshot);
         else invalidateGenerated();
-        notice = loaded.snapshotError ? [loaded.snapshotError] : '已连接，保留未保存修改。';
+        setNotice(loaded.snapshotError ? [loaded.snapshotError] : '已连接，保留未保存修改。', 'good');
         panel = null;
         return;
       }
       if (!confirm('活动工作区或文件有变化。要用已保存内容替换未保存的修改吗？')) {
         connectionStatus = '连接待核对';
         invalidateGenerated();
-        notice = '远端输入有变化，已保留未保存修改。';
+        setNotice('远端输入有变化，已保留未保存修改。', 'warn');
         return;
       }
     }
@@ -3589,6 +3907,7 @@ async function connect(replace = true) {
         JSON.stringify(project.snapshot) !== JSON.stringify(snapshot)) invalidateGenerated();
     remote = loaded;
     current = { active: loaded.active };
+    pendingOfflineBackup = null;
     await loadEngineBinding(loaded.active, loadedPolicy);
     project = { policy: loadedPolicy, template: loadedTemplate, baseText: loaded.templateFile.content, sources: {}, snapshot };
     saved = project;
@@ -3596,6 +3915,7 @@ async function connect(replace = true) {
     templateMismatch = mismatch;
     templateText = null;
     templateStatus = '';
+    templateNextStep = '';
     templateCandidateBaseline = null;
     pairDownloadConfirmed = false;
     pairDownloadIssued = false;
@@ -3609,11 +3929,16 @@ async function connect(replace = true) {
     await inspectLocalDraft(loaded, localDraftKey);
     try { pairRecovery = await pairJournalState(loaded, localDraftKey); }
     catch (error) { pairRecovery = { type: 'unknown', error }; }
-    notice = loaded.snapshotError ? [loaded.snapshotError] :
-      pairRecovery?.type === 'resume' ? '发现一次未完成的成对更新。远程生成仍应失败关闭；请核对恢复记录后继续。' :
-      pairRecovery ? '发现成对更新状态不明。请核对远程文件和私密恢复包。' :
+    const snapWarn = Boolean(loaded.snapshotError && loaded.snapshotError.code !== 'E_NO_SNAPSHOT');
+    setNotice(loaded.snapshotError ? [loaded.snapshotError] :
+      pairRecovery?.type === 'resume' ? '上次保存中断，模板已写入。请核对恢复记录，继续保存方案。' :
+      pairRecovery ? '上次保存可能只完成了一半。请在系统设置中核对模板和方案。' :
       mismatch ? '检测到远程 YAML 模板与正式方案的绑定摘要不一致。原成功快照保留；请在模板页检查并重新绑定。' :
-      '已读取活动方案 · 修订 ' + loadedPolicy.revision;
+      '已读取活动方案 · 修订 ' + loadedPolicy.revision, snapWarn || pairRecovery ? 'warn' : mismatch ? 'error' : 'good');
+    if (!replace && !mismatch && !pairRecovery && localDraftState === 'ready') {
+      try { await restoreLocalDraft(undefined, loaded); }
+      catch (error) { setNotice([userFailure(error)]); }
+    }
     if (loaded.snapshotError || mismatch || pairRecovery) {
       view = 'settings';
     }
@@ -3647,17 +3972,17 @@ async function refresh() {
   render();
   try {
     const snapshot = readSnapshot(await online.latest(current.active, remote.policyFile, remote.templateFile.content), current.active);
-    if (snapshot.revision > project.policy.revision) throw new Error('E_ONLINE_CONFLICT');
+    if (snapshot.revision > project.policy.revision) throw new Error('E_SNAPSHOT_NEWER');
     if (project.snapshot?.kind === 'preview' && !project.snapshot.generation &&
         JSON.stringify(project.snapshot.nodes) !== JSON.stringify(snapshot.nodes) &&
-        !confirm('读取上次成功节点数据会替换本页当前获取的节点列表；未保存的编排方案会保留。继续？')) {
+        !confirm('要用上次成功生成的节点数据替换本页列表吗？未保存的方案修改会保留。')) {
       nodeOperation = { state: 'cancelled', type: 'last-success' };
-      notice = '已取消读取上次成功节点数据，保留当前节点数据。';
+      setNotice('已取消读取上次成功节点数据，保留当前节点数据。', 'good');
       return;
     }
     const changed = acceptSnapshot(snapshot);
     nodeOperation = { state: 'success', type: 'last-success', capturedAt: snapshot.capturedAt };
-    notice = changed ? '已读取最近成功的节点数据。' : '已核对，仍是当前显示的节点数据。';
+    setNotice(changed ? '已读取最近成功的节点数据。' : '已核对，仍是当前显示的节点数据。', 'good');
   } catch (error) {
     nodeOperation = { state: 'failed', type: 'last-success' };
     throw error;
@@ -3684,14 +4009,10 @@ function formatRunStateProgress(st) {
   if (!st || !st.running) return '';
   const sec = Math.max(0, Math.round((Date.now() - (st.startedAt || Date.now())) / 1000));
   const dur = sec >= 60 ? `${Math.floor(sec / 60)} 分 ${sec % 60} 秒` : `${sec} 秒`;
-  const countText = st.total > 0 ? `（${st.done}/${st.total}）` : '';
-  const phaseLabel = {
-    reading_subs: '正在读取订阅来源',
-    eip: `正在探测节点出口 IP${countText}`,
-    intel: `正在查询第三方 IP 情报${st.total > 0 ? `（${st.done}/${st.total} 个出口 IP）` : ''}`,
-    compiling: '检测已完成，正在编译 YAML 并写入快照',
-  }[st.phase] || '正在后台执行中';
-  return `Sub-Store 后台运行中：${phaseLabel}，已耗时 ${dur}。`;
+  const phaseLabel = runPhaseText(st.phase, st.done, st.total);
+  const latest = st.updatedAt ? ' · 上次进度更新 ' + new Date(st.updatedAt).toLocaleTimeString('zh-CN') : '';
+  const hint = st.phase === 'intel' ? '。首次检测或缓存过期时，部分服务需按调用频率排队，可能需要十几分钟。' : '';
+  return `${phaseLabel} · 已用时 ${dur}${latest}${hint}`;
 }
 
 function computeAdaptivePollInterval(pg, baseIntervalMs) {
@@ -3755,7 +4076,6 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
     const bind = await online.readRunStatus(current.active, pg.requestId);
     if (pendingGeneration !== pg) return;
     pg.trackingUnavailable = false;
-    pg.lastCheckedAt = Date.now();
     const st = bind?.runState || bind?.inspectState || null;
     const expectedKind = pg.kind === 'refresh-nodes' ? 'inspect' : 'generate';
     const matchesRun = Boolean(st && (!st.kind || st.kind === expectedKind) && (
@@ -3763,6 +4083,7 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
     ));
 
     if (matchesRun && st) {
+      pg.lastCheckedAt = Date.now();
       if (st.phase) pg.phase = st.phase;
       if (Number.isInteger(st.done)) pg.done = st.done;
       if (Number.isInteger(st.total)) pg.total = st.total;
@@ -3771,13 +4092,14 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
 
     if (matchesRun && st.running) {
       pg.idleSince = 0;
-      pg.message = formatRunStateProgress(st);
+      pg.message = pg.progressText = formatRunStateProgress(st);
       return;
     }
     if (pg.inFlight) return;
 
     if (matchesRun && st.ok === false) {
-      stopWithFailure(st.errorCode || '', st.errorCode
+      const failedSources = st.errorCode === 'E_COLLECTION_READ' && Array.isArray(st.failedSources) && st.failedSources.join('、');
+      stopWithFailure(st.errorCode || '', failedSources ? '请在 Sub-Store 单独预览出错来源「' + failedSources + '」。' : st.errorCode
         ? `Sub-Store 后台执行中止：${feedbackText(st.errorCode)}`
         : 'Sub-Store 后台执行返回异常，请检查订阅来源或「配置检查」。');
       return;
@@ -3811,8 +4133,8 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       pg.completed = true;
       pg.nodesReady = true;
       pg.completedAt = Date.now();
-      pg.message = `后台节点刷新已完成（共 ${snapshot.nodes.length} 条记录），已自动同步到当前页面（未保存的编排修改已保留，不生成 YAML）。`;
-      notice = `后台节点刷新已完成，本页 ${snapshot.nodes.length} 条节点已自动更新！`;
+      pg.message = `本页已更新 ${snapshot.nodes.length} 条节点记录。未保存的修改已保留，本次未生成 YAML。`;
+      setNotice(`已更新本页的 ${snapshot.nodes.length} 条节点记录。`, 'good');
       return;
     }
 
@@ -3832,20 +4154,24 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
     const snapshot = readSnapshot(text, current.active);
     if (pendingGeneration !== pg) return;
     const nowMs = Date.now();
-    pg.lastCheckedAt = nowMs;
     pg.consecutiveErrors = 0;
     const capturedMs = Date.parse(snapshot.capturedAt);
-    // A concurrent sync may also advance the snapshot. Bind the receipt before
-    // accepting a timestamp or marking the user's own generation complete.
+    // A matching request and verified snapshot can predate the browser clock.
     let verifiedYaml;
-    if (capturedMs >= pg.startedAt - 2000 && pg.requestId && online.fetchCompletedGeneration) {
+    if (pg.requestId && online.fetchCompletedGeneration) {
       try {
         const fetched = await online.fetchCompletedGeneration(current.active, pg.requestId);
         const full = parseTemplate(fetched.yaml);
         if (fetched.receipt === 'advanced:' + pg.requestId + ':' + await digestIdentity(snapshot) &&
             Array.isArray(full?.proxies) && Array.isArray(full?.['proxy-groups']) &&
             await generationMatches(fetched.yaml, snapshot, savedConfig())) verifiedYaml = fetched.yaml;
-      } catch { /* a newer snapshot can arrive before the request's RAM result */ }
+      } catch (error) {
+        if (error?.message === 'E_GEN_FETCH_EXPIRED') {
+          if (pendingGeneration === pg) stopWithFailure('结果不可用', feedbackText(userFailure(error)));
+          return;
+        }
+        throw error;
+      }
       if (pendingGeneration !== pg) return;
     }
     if (verifiedYaml) {
@@ -3855,14 +4181,11 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       pg.completedAt = capturedMs;
       pg.yamlReady = true;
       generated = { state: 'verified', yaml: verifiedYaml };
-      pg.message = `正式订阅已完成（${snapshot.nodes.length} 条记录，修订 ${snapshot.revision ?? saved.policy.revision}），完整 YAML 已自动同步到本页（零重复运行），可直接点击「下载运行 YAML」。`;
-      notice = '后台正式生成已完成，完整 YAML 已自动就绪！';
+      pg.message = `正式订阅已生成（${snapshot.nodes.length} 条记录，修订 ${snapshot.revision ?? saved.policy.revision}）。完整 YAML 已同步到本页，可直接下载。`;
+      setNotice('后台正式生成已完成，完整 YAML 已自动就绪！', 'good', 10000);
     } else {
       pg.idleSince ||= nowMs;
-      const latestLabel = Number.isFinite(capturedMs) ? new Date(capturedMs).toLocaleTimeString('zh-CN') : '未知';
-      pg.message = capturedMs >= pg.startedAt - 2000
-        ? '快照已更新，尚未核对本次生成回执，继续追踪中…'
-        : `快照尚未更新（当前最新为 ${latestLabel}），后台可能仍在继续检测或刚收尾，自动继续追踪中…`;
+      pg.message = '尚未核对本次生成回执，最新快照可能来自另一项任务。正在继续追踪…';
     }
   } catch (error) {
     if (pendingGeneration === pg) {
@@ -3872,7 +4195,6 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
         stopWithFailure('工作区已更新', '当前配置或模板已变化。重新打开工作台后，再发起新的任务。');
       } else {
         pg.trackingUnavailable = true;
-        pg.lastCheckedAt = Date.now();
         pg.consecutiveErrors = (pg.consecutiveErrors || 0) + 1;
         pg.message = '只读检查暂未完成：' + feedbackText(userFailure(error));
       }
@@ -3903,21 +4225,21 @@ async function refreshNodes(refreshOpts = {}) {
   const engineExpected = !engCfg || engCfg.enableIPLens !== false || engCfg.enableNodeForm !== false;
   if (!refreshOpts?.skipPendingConfirm && engineExpected && engineStudio.binding?.hasEngineOperator === false) {
     const repairHint = engineStudio.binding?.canRepairEngine
-      ? '建议先取消并点上方红色横幅里的「一键修复组合引擎脚本」无损恢复。'
+      ? '建议先取消并点上方红色横幅里的「一键修复组合引擎脚本」恢复。'
       : '建议先恢复组合中的 ProxyFlow 引擎脚本后再刷新。';
-    if (!confirm(`当前组合缺少有效的 ProxyFlow 命名与检测脚本，此时刷新只能读回无 IP 评分的原始节点（在严格全局筛选下会被大面积排除）。${repairHint}确定仍要继续刷新吗？`)) return;
+    if (!confirm(`组合中的命名与检测脚本未生效。刷新后只能获取没有 IP 评级的原始节点，可能被全局筛选排除。${repairHint}确定仍要继续刷新吗？`)) return;
   }
   if (!refreshOpts?.skipPendingConfirm && pendingGeneration && !pendingGeneration.completed && !pendingGeneration.failed &&
-      !confirm('上一次长任务被网关断开，后台可能仍在执行。建议先点「检查后台是否完成」；确定仍要重新刷新订阅节点吗？')) return;
+      !confirm('上次请求已断开，后台可能还在运行。建议先点「立即刷新进度」。仍要重新刷新节点吗？')) return;
   if (scope === 'eip' &&
-      !confirm('将重新探测全部非免测节点的出口 IP，但继续复用 7–14 天 IP 情报缓存（出口未变的节点 0 API 消耗）。预计耗时 1–2 分钟，确定继续吗？')) return;
+      !confirm('要重测所有节点的出口 IP 吗？免测节点会跳过。已有的 IP 情报会优先使用缓存，缓存缺失时可能消耗 API 额度。')) return;
   if (scope === 'full' &&
-      !confirm('全量强制重测将绕过出口缓存与 IP 情报缓存，重新查询已启用的第三方数据源（仍受每日额度软上限与免测保护约束）。预计耗时 2–4 分钟，可能触发网关超时并转入后台运行。确定继续吗？')) return;
+      !confirm('要跳过缓存，重新检测所有非免测节点吗？可能消耗 API 额度，仍受每日预算限制。')) return;
   const startedAt = Date.now();
   const reqId = crypto.randomUUID();
   busy = true;
   nodeOperation = { state: 'loading', type: 'refresh' };
-  const targetLabel = refreshOpts?.targetLabel || refreshOpts?.targetNodeId || '';
+  const targetLabel = refreshOpts.batch ? ' ' + refreshOpts.targetLabel : `节点「${refreshOpts.targetLabel || refreshOpts.targetNodeId || ''}」`;
   stopPendingPoll();
   pendingGeneration = {
     startedAt,
@@ -3936,20 +4258,20 @@ async function refreshNodes(refreshOpts = {}) {
     phase: 'reading_subs',
     done: 0,
     total: 0,
-    logs: [{ t: startedAt, text: scope === 'node' ? `开始单独重测节点「${targetLabel}」` : '正在向 Sub-Store 发起节点刷新与检测…' }],
+    logs: [{ t: startedAt, text: scope === 'node' ? `开始重测${targetLabel}` : '正在向 Sub-Store 发起节点刷新与检测…' }],
     autoPoll: true,
     pollCount: 0,
     pollTimer: null,
     message: '',
   };
   startLiveRunPoll(4000);
-  notice = scope === 'node'
-    ? `正在单独重测节点「${targetLabel}」的出口与 IP 情报（其余节点复用缓存，预计 3–8 秒）…`
+  setNotice(scope === 'node'
+    ? `正在重测${targetLabel}的出口与 IP 情报，其他节点复用缓存…`
     : scope === 'eip'
-      ? '正在重测全部非免测节点的出口 IP（继续复用已有 IP 情报缓存，此操作不生成 YAML）…'
+      ? '正在重测出口 IP，跳过免测节点。优先使用 IP 情报缓存，本次不生成 YAML。'
       : scope === 'full'
         ? '正在全量强制重测所有非免测节点（含出口与 IP 情报），请勿重复点击…'
-        : '正在按 Sub-Store 缓存设置获取订阅节点。正在实时同步进度…';
+        : '正在按 Sub-Store 缓存设置获取订阅节点。正在实时同步进度…', 'progress');
   render();
   try {
     const snapshot = readInspectionSnapshot(
@@ -3960,23 +4282,23 @@ async function refreshNodes(refreshOpts = {}) {
       current.active);
     if (!scope && project.snapshot?.kind === 'preview' && !project.snapshot.generation &&
         JSON.stringify(project.snapshot.nodes) !== JSON.stringify(snapshot.nodes) &&
-        !confirm('本次刷新会替换本页当前的节点列表；未保存的编排方案会保留。继续？')) {
+        !confirm('要用新节点列表替换本页的列表吗？未保存的方案修改会保留。')) {
       clearPendingGeneration();
       nodeOperation = { state: 'cancelled', type: 'refresh' };
-      notice = '已取消节点刷新，保留当前节点数据。';
+      setNotice('已取消节点刷新，保留当前节点数据。', 'good');
       return;
     }
     const changed = acceptSnapshot(snapshot);
     clearPendingGeneration();
     nodeOperation = { state: 'success', type: 'refresh', capturedAt: snapshot.capturedAt, count: snapshot.nodes.length };
-    notice = scope === 'node'
-      ? `已完成节点「${targetLabel}」的重新检测（其余节点已复用缓存）· 仅保留在本页会话。`
+    setNotice(scope === 'node'
+      ? `已完成${targetLabel}的重新检测（其余节点已复用缓存）· 仅保留在本页会话。`
       : scope === 'eip'
         ? `已完成 ${snapshot.nodes.length} 个节点的出口重测（未变 IP 已复用情报缓存）· 仅保留在本页会话。`
         : scope === 'full'
           ? `已完成 ${snapshot.nodes.length} 个节点的全量强制重测 · 仅保留在本页会话。`
           : (changed ? `已获取 ${snapshot.nodes.length} 个节点（按 Sub-Store 缓存设置）· 仅保留在本页会话，不生成 YAML。` :
-            `已核对 ${snapshot.nodes.length} 个节点（按 Sub-Store 缓存设置）· 仅保留在本页会话。`);
+            `已核对 ${snapshot.nodes.length} 个节点（按 Sub-Store 缓存设置）· 仅保留在本页会话。`), 'good');
   } catch (error) {
     if (error?.message === 'E_ONLINE_PROCESSING_INTERRUPTED') {
       nodeOperation = { state: 'background', type: 'refresh' };
@@ -3986,11 +4308,17 @@ async function refreshNodes(refreshOpts = {}) {
         pendingGeneration.logs = [...(pendingGeneration.logs || []), { t: Date.now(), text: '网页请求已断开，开始查询本次刷新进度' }];
       }
       startLiveRunPoll(5000);
-      notice = '正在确认本次节点刷新结果。';
+      setNotice('正在确认本次节点刷新结果。', 'progress');
       return;
     }
     nodeOperation = { state: 'failed', type: 'refresh' };
     clearPendingGeneration();
+    if (error?.message === 'E_COLLECTION_READ') {
+      const status = await online.readRunStatus(current.active, reqId).catch(() => null);
+      const run = status?.runState;
+      if (run?.requestId === reqId && run.kind === 'inspect' && run.errorCode === error.message &&
+          Array.isArray(run.failedSources)) error.detail = run.failedSources.join('、');
+    }
     if (error instanceof Error) error.operation = 'refresh-nodes';
     throw error;
   } finally {
@@ -3999,42 +4327,40 @@ async function refreshNodes(refreshOpts = {}) {
   }
 }
 
-async function persistAutoLocalDraft() {
+async function persistAutoLocalDraft(manual = false) {
   if (autoDraftTimer) {
     clearTimeout(autoDraftTimer);
     autoDraftTimer = null;
   }
-  if (!online || !current || !localDraftKey) return;
-  if (!dirty()) {
-    if (localDraftState === 'ready') {
-      try { clearLocalDraft(localStorage, localDraftKey); } catch {}
-      localDraft = null;
-      localDraftState = 'none';
-      localDraftSignature = '';
-    }
-    return;
-  }
-  if (project.baseText !== remote?.templateFile?.content) return;
+  if (!online || !current || !localDraftKey || !dirty()) return;
+  const key = localDraftKey;
+  const candidate = project.baseText !== remote.templateFile.content;
   const sig = comparable(project);
-  if (localDraftState === 'ready' && localDraftSignature === sig) return;
+  if (!manual && localDraftSignature === sig) return;
   try {
     const record = await createLocalDraft({
       policy: project.policy,
       workspace: workspaceScope(current.active),
-      template: project.template,
+      template: remote.templateFile.content,
+      templateCandidate: candidate ? project.template : undefined,
       baselinePolicyContent: remote.policyFile.content,
     });
-    writeLocalDraft(localStorage, localDraftKey, record);
-    if (comparable(project) === sig) {
-      localDraft = record;
-      localDraftState = 'ready';
-      localDraftSignature = sig;
-      const focused = document.activeElement;
-      if (!focused || !focused.matches?.('input, textarea, select')) render();
+    if (key !== localDraftKey || !dirty() || comparable(project) !== sig) return;
+    writeLocalDraft(localStorage, key, record);
+    if (manual) {
+      if (readLocalDraft(localStorage, key)?.savedAt !== record.savedAt) throw new Error('E_LOCAL_DRAFT_STORAGE');
+      setNotice('草稿已保存在此浏览器。' + (candidate ? '刷新后，请重新选择原 YAML 恢复。' : '刷新后会自动恢复。'), 'warn');
     }
+    localDraft = record;
+    localDraftState = candidate ? 'template-candidate' : 'ready';
+    localDraftSignature = sig;
   } catch {
-    // Silent best-effort local crash recovery; never interrupts editing.
+    if (key !== localDraftKey || comparable(project) !== sig) return;
+    localDraftState = 'unavailable';
+    localDraftSignature = '';
+    if (manual) setNotice('草稿保存失败，请保留当前页面，检查浏览器存储空间和权限。', 'error');
   }
+  if (!document.activeElement?.matches?.('input, textarea, select')) render();
 }
 
 function scheduleAutoLocalDraft() {
@@ -4044,7 +4370,7 @@ function scheduleAutoLocalDraft() {
   }
   if (!online || !current || !localDraftKey) return;
   if (!dirty()) {
-    if (localDraftState === 'ready') {
+    if (localDraftSignature) {
       try { clearLocalDraft(localStorage, localDraftKey); } catch {}
       localDraft = null;
       localDraftState = 'none';
@@ -4052,25 +4378,7 @@ function scheduleAutoLocalDraft() {
     }
     return;
   }
-  if (project.baseText !== remote?.templateFile?.content) return;
-  autoDraftTimer = setTimeout(() => { void persistAutoLocalDraft(); }, 500);
-}
-
-async function saveLocalDraft() {
-  if (!current || !localDraftKey) throw new Error('E_ONLINE_BINDING');
-  if (project.baseText !== remote.templateFile.content) throw new Error('E_LOCAL_DRAFT_PAIR');
-  if (guardStaged('保存本机草稿', 'draft-save')) return;
-  const record = await createLocalDraft({
-    policy: project.policy,
-    workspace: workspaceScope(current.active),
-    template: project.template,
-    baselinePolicyContent: remote.policyFile.content,
-  });
-  const size = writeLocalDraft(localStorage, localDraftKey, record);
-  localDraft = record;
-  localDraftState = 'ready';
-  localDraftSignature = comparable(project);
-  notice = `本机暂存已更新 · ${new Date(record.savedAt).toLocaleString('zh-CN')} · ${size.toLocaleString()} 字节。未写入 Sub-Store。`;
+  void persistAutoLocalDraft();
 }
 
 function pairBaseline() {
@@ -4082,7 +4390,7 @@ async function pairRevision() {
   return Math.max(parsePolicy(baseline.policyFile.content).revision, project.policy.revision) + 1;
 }
 
-async function exportPairRecovery() {
+async function exportPairRecovery(fromConflict = false) {
   if (!current || !needsPair()) throw new Error('E_TEMPLATE_PAIR_CONTRACT');
   const baseline = pairBaseline();
   const next = await prepareProject(project, await pairRevision());
@@ -4102,21 +4410,45 @@ async function exportPairRecovery() {
     candidate: { policy: candidatePolicy, template: candidateTemplate },
   };
   download('proxyflow-template-pair-recovery.json', JSON.stringify(recovery, null, 2) + '\n');
+  if (fromConflict) {
+    setNotice('已发起私密备份下载，包含本页的模板和方案。请确认文件已下载，再重新读取工作区。', 'info');
+    return;
+  }
   pairDownloadIssued = true;
-  pairDownloadConfirmed = false;
-  notice = '已发起私密恢复备份下载。请确认文件已保存，再勾选确认后更新远程模板和方案。';
+  pairDownloadConfirmed = true;
+  // The download status is shown inside the dialog, clear of its action buttons.
+  setNotice(null);
+}
+
+function exportPairJournalRecovery() {
+  const j = pairRecovery?.journal;
+  if (!j?.previousTemplateContent || !j?.previousPolicyContent) return;
+  const recovery = {
+    kind: 'proxyflow-template-pair-recovery',
+    schemaVersion: 1,
+    createdAt: j.startedAt || new Date().toISOString(),
+    binding: {
+      profileId: j.profileId,
+      outputFile: current?.active?.outputFile ?? '',
+      policyFile: j.policyFile,
+      templateFile: j.templateFile,
+    },
+    previous: { policy: j.previousPolicyContent, template: j.previousTemplateContent },
+    candidate: { policy: j.targetPolicyContent, template: j.targetTemplateContent ?? '' },
+  };
+  download('proxyflow-template-pair-recovery.json', JSON.stringify(recovery, null, 2) + '\n');
+  setNotice('已发起中断现场的私密恢复备份下载。', 'good');
 }
 
 async function updateTemplatePair() {
   if (!current || !localDraftKey || !needsPair()) throw new Error('E_TEMPLATE_PAIR_CONTRACT');
-  if (!pairDownloadIssued || !pairDownloadConfirmed) throw new Error('E_PAIR_BACKUP_REQUIRED');
   if (!isStandard(project.policy) || project.policy.workbench?.contract !== 'explicit-members-v1') {
     throw new Error('E_TEMPLATE_PAIR_CONTRACT');
   }
   const baseline = pairBaseline();
   const next = await prepareProject(project, await pairRevision());
   await verifyTemplate(next.policy, next.template);
-  const policyContent = policyForSave(next);
+  const policyContent = policyForSave(next, saved.policy, { allowPreSnapshot: true });
   const templateContent = project.baseText;
   if (await digestIdentity(parseTemplate(templateContent)) !== await digestIdentity(next.template)) throw new Error('E_TEMPLATE_PAIR_CONTRACT');
   const journal = {
@@ -4130,12 +4462,15 @@ async function updateTemplatePair() {
     targetPolicyDigest: await digestIdentity(policyForLocalDraft(next.policy)),
     targetTemplateDigest: await digestIdentity(next.template),
     targetPolicyContent: policyContent,
+    previousTemplateContent: baseline.templateFile.content,
+    previousPolicyContent: baseline.policyFile.content,
+    targetTemplateContent: templateContent,
   };
-  writePairJournal(localStorage, localDraftKey, journal);
+  // The first journal write belongs to template-writing, after the lock and baseline check.
   busy = true;
   pairRecovery = { type: 'updating', journal };
   connectionStatus = '正在更新模板和方案';
-  notice = '正在依次更新 Template 与 Policy。中间阶段原生生成应因 templateId 不一致而失败关闭。';
+  setNotice('正在保存模板和方案，核对完成前请勿刷新页面或生成订阅。', 'progress');
   render();
   try {
     const result = await online.updatePair(current.active, baseline.policyFile, baseline.templateFile,
@@ -4155,6 +4490,7 @@ async function updateTemplatePair() {
     saved = project = baselineOf(next);
     templateText = null;
     templateStatus = '';
+    templateNextStep = '';
     focusedRuleId = '';
     invalidateGenerated();
     resetStagedInputs();
@@ -4164,11 +4500,12 @@ async function updateTemplatePair() {
     localDraftState = 'none';
     localDraftSignature = '';
     connectionStatus = '已连接';
-    notice = 'Template 与 Policy 已分别写入并读回核对。Sub-Store Files 不提供跨文件事务或 CAS。';
+    setNotice('模板和方案已保存到 Sub-Store，并已核对。重新生成后，订阅才会更新。', 'good');
     pairDownloadIssued = false;
     pairDownloadConfirmed = false;
     panel = null;
   } catch (error) {
+    if (error.message === 'E_ONLINE_CONFLICT') panel = null;
     if (error.message === 'E_TEMPLATE_PAIR_UNKNOWN') {
       templateMismatch = true;
       connectionStatus = '远程配对待核对';
@@ -4177,7 +4514,10 @@ async function updateTemplatePair() {
         pairRecovery = await pairJournalState({ active: current.active, ...currentPair }, localDraftKey) ?? { type: 'unknown', journal };
       } catch { pairRecovery = { type: 'unknown', journal }; }
     } else {
-      try { pairRecovery = readPairJournal(localStorage, localDraftKey) ? { type: 'unknown', journal } : null; }
+      try {
+        const stored = readPairJournal(localStorage, localDraftKey);
+        pairRecovery = stored ? { type: 'unknown', journal: stored } : null;
+      }
       catch { pairRecovery = { type: 'unknown', journal }; }
       if (!pairRecovery) connectionStatus = '已连接';
     }
@@ -4207,7 +4547,7 @@ async function resumeTemplatePair() {
   }
   await verifyTemplate(targetPolicy, remoteTemplate);
   const targetProject = { ...project, policy: targetPolicy, template: remoteTemplate, baseText: pair.templateFile.content };
-  policyForSave(targetProject);
+  policyForSave(targetProject, remotePolicy, { allowPreSnapshot: true });
   const result = await online.resumePair(current.active, pair.policyFile, pair.templateFile, journal.targetPolicyContent);
   remote.policyFile = result.policyFile;
   remote.templateFile = result.templateFile;
@@ -4225,14 +4565,14 @@ async function resumeTemplatePair() {
   editHistory = createHistory(project, `正式方案 修订 ${targetPolicy.revision}`);
   invalidateGenerated();
   connectionStatus = '已连接';
-  notice = '已根据恢复记录完成 Policy 写入并读回核对。原生生成仍须单独执行验证。';
+  setNotice('已恢复并核对编排方案。请重新生成订阅并检查结果。', 'good');
 }
 
-async function restoreLocalDraft() {
-  if (!current || !localDraftKey || localDraftState !== 'ready') throw new Error('E_LOCAL_DRAFT_CONFLICT');
+async function restoreLocalDraft(candidate, loadedPair) {
+  if (!current || !localDraftKey || localDraftState !== (candidate ? 'template-candidate' : 'ready')) throw new Error('E_LOCAL_DRAFT_CONFLICT');
   const record = readLocalDraft(localStorage, localDraftKey);
-  const pair = await online.refreshTemplate(current.active);
-  if (!record || !localDraftMatchesWorkspace(record, workspaceScope(current.active)) ||
+  const pair = loadedPair ?? await online.refreshTemplate(current.active);
+  if (!record || Boolean(record.candidateTemplateId) !== Boolean(candidate) || !localDraftMatchesWorkspace(record, workspaceScope(current.active)) ||
       record.baselinePolicyDigest !== await digestIdentity(pair.policyFile.content) ||
       record.workspace.templateId !== await digestIdentity(parseTemplate(pair.templateFile.content))) {
     localDraftState = 'conflict';
@@ -4240,14 +4580,22 @@ async function restoreLocalDraft() {
   }
   const draftPolicy = parsePolicy(JSON.stringify(record.policy));
   if (draftPolicy.profileId !== current.active.profileId ||
-      (draftPolicy.workbench?.templateId !== undefined && draftPolicy.workbench.templateId !== record.workspace.templateId)) {
+      (draftPolicy.workbench?.templateId !== undefined && draftPolicy.workbench.templateId !== (record.candidateTemplateId ?? record.workspace.templateId))) {
     localDraftState = 'conflict';
     throw new Error('E_LOCAL_DRAFT_CONFLICT');
   }
+  let restoredProject = { ...project, policy: draftPolicy };
+  if (candidate) {
+    const { next, ...summary } = await planTemplateImport(project, parseTemplate(candidate.text), { ...candidate, online: true });
+    if (await digestIdentity(next.template) !== record.candidateTemplateId) throw new Error('E_LOCAL_DRAFT_TEMPLATE');
+    const restoredSummary = { ...summary, pending: [...(draftPolicy.workbench?.pendingImport ?? [])] };
+    const base = summary.conflicts.length ? { ...next, policy: draftPolicy } : next;
+    restoredProject = { ...next, policy: draftPolicy, importBaseline: baselineOf(base), importDetails: summary.details, importSummary: restoredSummary };
+    templateCandidateBaseline = pair;
+  }
   resetStagedInputs();
-  const restoredProject = { ...project, policy: draftPolicy };
   localDraftSignature = comparable(restoredProject);
-  commitEdit(restoredProject, { title: '恢复本机暂存编辑', detail: '恢复浏览器自动暂存的编排设置' }, '已恢复上次未提交的本机编辑 · 尚未保存到 Sub-Store');
+  commitEdit(restoredProject, { title: '恢复本机暂存编辑', detail: '恢复浏览器自动暂存的编排设置' }, '已恢复上次未提交的本机编辑 · 尚未保存到 Sub-Store', 'warn');
 }
 
 function discardLocalDraft() {
@@ -4260,40 +4608,60 @@ function discardLocalDraft() {
   localDraft = null;
   localDraftState = 'none';
   localDraftSignature = '';
-  notice = '已清除本机未提交暂存；Sub-Store 云端方案未变化。';
+  setNotice('已清除本机未提交暂存；Sub-Store 云端方案未变化。', 'good');
 }
 
-async function save() {
+function openPairSave() {
+  setNotice(null);
+  panel = { type: 'save-pair', center: true };
+}
+
+async function save({ quiet = false } = {}) {
   if (needsPair()) {
-    panel = { type: 'save-pair', center: true };
+    openPairSave();
     render();
-    return;
+    return false;
   }
-  if (guardStaged('保存方案', 'save')) return;
+  if (guardStaged('保存方案', 'save')) return false;
   const check = picture();
-  if (!check.ok || !project.snapshot?.nodes.length || (!current && project.snapshot?.kind !== 'production')) {
-    notice = (!current && project.snapshot?.kind !== 'production')
+  const preSnapOk = Boolean(current && canSaveOnlineBeforeSnapshot(project, check));
+  const validWithNodes = (check.ok || check.startingDetection) && !!project.snapshot?.nodes?.length && (current || project.snapshot?.kind === 'production');
+  if (!validWithNodes && !preSnapOk) {
+    setNotice((!current && project.snapshot?.kind !== 'production')
       ? '完整备份需要包含连接数据的本地节点 YAML；脱敏快照仅支持导出配置方案 JSON。'
-      : '当前配置存在阻断项或缺少节点数据，请先在「配置检查」中处理。';
-    if (!check.ok) view = 'issues';
+      : (current && project.snapshot?.nodes?.length && check.diagnostics.some(d => d.code === 'E_NO_ACCEPTED_NODES'))
+        ? '筛选后没有可用节点，正式方案未更改。请先调整筛选或完成检测，再保存方案。'
+        : '当前配置存在阻断项或缺少节点数据，请先在「配置检查」中处理。', 'error');
+    if (!check.ok && !check.diagnostics.some(d => d.code === 'E_NO_ACCEPTED_NODES')) view = 'issues';
     render();
-    return;
+    return false;
   }
   busy = true;
   render();
   try {
+    const original = project;
     const revision = current ? Math.max(remote.policyFile.content
       ? parsePolicy(remote.policyFile.content).revision : 0, project.policy.revision) + 1 : project.policy.revision;
-    const next = await prepareProject(project, revision);
+    const next = await prepareProject(original, revision);
     if (current) {
-      const content = policyForSave(next);
+      const content = policyForSave(next, saved.policy, { allowPreSnapshot: true });
       const configDigest = await digestIdentity([next.template, next.policy]);
       remote.policyFile = await online.save(current.active, remote.policyFile, remote.templateFile.content, content);
       remote.configDigest = configDigest;
-      notice = '已保存并读回配置方案 · 修订 ' + next.policy.revision;
+      if (!quiet) {
+        setNotice(check.startingDetection
+          ? '已保存 IP 检测设置。请刷新订阅节点，获取首次评级。'
+          : '方案已保存到 Sub-Store，并已核对 · 修订 ' + next.policy.revision, 'good');
+      }
     } else {
       await exportBackup(next);
-      notice = '已发起可恢复备份下载。请在浏览器中确认文件已下载。';
+      if (project !== original) {
+        setNotice('已发起下载。之后的修改未包含在备份中，请重新下载。', 'warn');
+        return false;
+      }
+      pendingOfflineBackup = original;
+      setNotice('已发起备份下载，请在浏览器中确认文件已下载，再点「已收到备份」。未下载成功可以重试。', 'info');
+      return false;
     }
     saved = project = baselineOf(next);
     invalidateGenerated();
@@ -4305,15 +4673,26 @@ async function save() {
         autoDraftTimer = null;
       }
       try { clearLocalDraft(localStorage, localDraftKey); }
-      catch { notice += '；本机旧暂存未能清理'; }
+      catch { if (!quiet) setNotice(notice.content + '；本机旧暂存未能清理', 'warn'); }
       localDraft = null;
       localDraftState = 'none';
       localDraftSignature = '';
     }
     panel = null;
+    return true;
   } finally {
     busy = false;
   }
+}
+
+async function saveAndRefreshFromEngine() {
+  if (!current || !remote || busy) return;
+  if (guardStaged('保存并立即检测', 'save-and-refresh')) return;
+  if (dirty() || needsPair()) {
+    const ok = await save({ quiet: true });
+    if (!ok) return;
+  }
+  await refreshNodes();
 }
 
 async function finishPlatformDownload(pg, { yaml, receipt }) {
@@ -4326,7 +4705,7 @@ async function finishPlatformDownload(pg, { yaml, receipt }) {
   stopPendingPoll();
   Object.assign(pg, { inFlight: false, completed: true, completedAt: Date.now(), yamlReady: true, yaml, phase: 'done' });
   download(`${pg.platform}.yaml`, yaml, 'application/yaml');
-  notice = '已生成并下载 OpenClash YAML。';
+  setNotice('已生成并下载 OpenClash YAML。', 'good');
 }
 
 async function generate({ skipConfirm = false, platform = '' } = {}) {
@@ -4335,7 +4714,7 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
     const msg = pendingGeneration && !pendingGeneration.completed && !pendingGeneration.failed
       ? '上一次任务仍在后台追踪。确定要发起新的生成吗？'
       : platform ? '将按已保存的方案和平台设置生成 OpenClash YAML。是否继续？'
-      : '正式生成会按当前 Sub-Store 组合及其缓存策略采集节点，并使用已保存的方案和模板生成完整 YAML。是否继续？';
+      : '要生成正式订阅吗？Sub-Store 会按缓存设置获取组合订阅中的节点，再用已保存的方案和模板生成完整 YAML。';
     if (!confirm(msg)) return;
   }
   const startedAt = Date.now();
@@ -4370,9 +4749,9 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
   };
   const pg = pendingGeneration;
   startLiveRunPoll(4000);
-  notice = skipConfirm
+  setNotice(skipConfirm
     ? '正在直接复用热缓存获取完整 YAML…'
-    : '正在生成正式订阅，进度与阶段日志将在下方实时更新。';
+    : '正在生成正式订阅，进度与阶段日志将在下方实时更新。', 'progress');
   render();
   try {
     const { yaml, receipt, requestId } = await online.generate(current.active, remote.policyFile, remote.templateFile.content, reqId, platform);
@@ -4406,14 +4785,19 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
         yamlReady: true,
         phase: 'done',
         logs: [...(pendingGeneration?.logs || []), { t: Date.now(), text: `生成完成（${full.proxies.length} 个节点、${full['proxy-groups'].length} 个策略组），完整 YAML 已就绪` }],
-        message: '已生成完整 YAML 并核对回执，可直接点击「下载运行 YAML」或在下方预览。',
+        message: '已生成完整 YAML 并核对结果。可以在下方预览，或点「下载完整 YAML」。',
       };
       generated = { state: 'verified', yaml };
-      notice = '已生成完整 YAML 并核对回执，可直接下载或同步至客户端。';
+      setNotice('已生成完整 YAML 并核对结果。使用 Gist 等同步服务时，还需在 Sub-Store 中同步。', 'good', 10000);
     } catch (error) {
       clearPendingGeneration();
       generated = { state: 'unverified', issue: userFailure(error, '核对生成结果') };
-      notice = '已收到订阅 YAML，当前结果待核对。';
+      setNotice(
+        ['W_SNAPSHOT_NOT_ADVANCED', 'W_SNAPSHOT_CACHE_WRITE'].includes(error?.message)
+          ? 'YAML 已生成，最近成功节点数据未更新（当前结果待核对）。'
+          : '已收到订阅 YAML，当前结果待核对。',
+        'warn',
+      );
     }
   } catch (error) {
     if (error?.message === 'E_ONLINE_PROCESSING_INTERRUPTED') {
@@ -4425,7 +4809,7 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
       startLiveRunPoll(5000);
       view = 'output';
       outputTab = platform ? 'multi' : 'main';
-      notice = '网页请求已断开，正在确认本次生成结果。';
+      setNotice('网页请求已断开，正在确认本次生成结果。', 'progress');
       return;
     }
     stopPendingPoll();
@@ -4442,11 +4826,37 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
 }
 
 async function loadLocal(action, file) {
+  if (action === 'measure-restore') {
+    // Mirror the native POST body without retaining a second copy of a private database.
+    let bytes = byteSize(JSON.stringify({ content: '' }));
+    const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += byteSize(JSON.stringify(value)) - 2;
+    }
+    panel = { type: 'restore-size', bytes };
+    return;
+  }
   if (current && ['nodes', 'snapshot'].includes(action)) throw new Error('E_RESTRICTED');
   if (file.size > (action === 'backup' ? maxBackupBytes : maxInputBytes)) {
     throw new Error(action === 'backup' ? 'E_BACKUP_SIZE' : 'E_IMPORT_SIZE');
   }
   const text = await file.text();
+  if (action === 'draft-template') return restoreLocalDraft({ text, label: file.name });
+  if (action === 'compare-published') {
+    const output = previewState(picture());
+    if (output.state !== 'generated' || pendingGeneration?.inFlight) {
+      setNotice('当前没有可核对的正式生成结果，请生成后重试。', 'warn');
+    } else {
+      const normalized = yaml => yaml.trim().replaceAll('\r\n', '\n');
+      const matches = normalized(text) === normalized(output.yaml);
+      setNotice(matches
+        ? '核对通过，所选文件与本次生成的主订阅一致。'
+        : '所选文件与本次生成的主订阅不一致。请确认下载的是原始主订阅，等待旧任务结束后重新同步并核对。', matches ? 'good' : 'warn');
+    }
+    return;
+  }
   if (action === 'nodes') {
     const sourceId = offlineSourceId.trim() || file.name;
     if (sourceId.length > 256 || ['__proto__', 'constructor', 'prototype'].includes(sourceId)) throw new Error('E_SOURCE_ID');
@@ -4454,7 +4864,7 @@ async function loadLocal(action, file) {
     const next = await addNodeSource(project, sourceId, nodes);
     if (Object.hasOwn(project.sources, sourceId) && project.sources[sourceId] !== next.sources[sourceId]) {
       const impact = changeSummary({ ...project, sources: next.sources }, next).length;
-      if (!confirm(`替换节点来源 ${sourceId}？当前预览有 ${impact} 项编排影响；节点来源更新不进入编辑历史，无法通过撤销恢复旧来源。`)) return;
+      if (!confirm(`要替换「${sourceId}」的节点吗？将影响 ${impact} 项编排，替换后无法撤销。`)) return;
     }
     offlineSourceId = '';
     applyResourceUpdate(
@@ -4478,15 +4888,12 @@ async function loadLocal(action, file) {
     }
     applyResourceUpdate(
       { ...project, policy: nextPolicy, snapshot, sources: {}, nodeImpact: project.snapshot },
-      profileChanged ? '已导入脱敏快照（工作区身份已变更，编辑历史基线已重置）' : '已导入脱敏快照',
+      profileChanged ? '已导入脱敏快照（工作区身份已变更，编辑历史已重置）' : '已导入脱敏快照',
       profileChanged ? '导入脱敏快照后的基线' : null,
     );
   }
   if (action === 'template') {
-    const raw = parseTemplate(text);
-    if (!Array.isArray(raw?.['proxy-groups'])) throw new Error('E_TEMPLATE_STRUCTURE');
-    templateText = text;
-    templateStatus = '已读取本地 YAML · 等待检查';
+    const raw = readMainTemplate(text);
     if (!current && !project.template && project.policyImported) {
       await verifyTemplate(project.policy, raw);
       panel = null;
@@ -4494,10 +4901,10 @@ async function loadLocal(action, file) {
       focusedRuleId = '';
       const next = { ...project, template: raw, baseText: text, templateLabel: file.name };
       commitEdit({ ...next, importBaseline: baselineOf(next) },
-        { title: '载入配套模板', target: file.name }, '已载入配套模板 · 尚未保存');
+        { title: '载入配套模板', target: file.name }, '已载入配套模板 · 尚未保存', 'warn');
       return;
     }
-    await stageTemplateText(text, file.name);
+    await stageTemplateText(text, file.name, null, 'import', raw);
   }
   if (action === 'online-policy') {
     if (!current || !project.template) throw new Error('E_ONLINE_BINDING');
@@ -4515,6 +4922,7 @@ async function loadLocal(action, file) {
     const candidate = asWorkbench(rawPolicy);
     requirePolicy(candidate);
     const liveTemplateId = await digestIdentity(project.template);
+    if (candidate.workbench?.templateId && candidate.workbench.templateId !== liveTemplateId) hasDifferentTemplate = true;
     const aligned = {
       ...candidate,
       profileId: project.policy.profileId,
@@ -4558,7 +4966,7 @@ async function loadLocal(action, file) {
       lineKey = '';
       applyResourceUpdate(
         { ...next, importBaseline: baselineOf(next) },
-        '已导入配置方案（工作区身份已变更，编辑历史基线已重置）',
+        '已导入配置方案（工作区身份已变更，编辑历史已重置）',
         '导入配置方案后的基线',
       );
       return;
@@ -4573,12 +4981,15 @@ async function loadLocal(action, file) {
     nodeKey = '';
     lineKey = '';
     templateStatus = '';
+    templateNextStep = '';
+    pendingOfflineBackup = null;
     if (draft) {
       panel = null;
       applyResourceUpdate(
         { ...restored, importBaseline: baselineOf(restored) },
-        '已恢复未验证草稿（编辑历史基线已重置）· 尚未保存',
+        '已恢复未验证草稿（编辑历史已重置）· 尚未保存',
         '恢复未验证草稿后的基线',
+        'warn',
       );
       return;
     }
@@ -4587,7 +4998,7 @@ async function loadLocal(action, file) {
     resetStagedInputs();
     editHistory = createHistory(project, '恢复的离线项目基线');
     panel = null;
-    notice = '已恢复离线项目';
+    setNotice('已恢复离线项目', 'good');
   }
 }
 
@@ -4595,19 +5006,31 @@ function openPicker(mode, group, parent = null) {
   panel = { type: 'picker', mode, group, parent, query: '', scope: 'all', selected: [] };
 }
 
-function renameOrRemoveGroup(name) {
+function renameOrRemoveGroup(name, data) {
   return changePolicy(project, (nextPolicy, settings) => {
     settings.layout = groupLayout(project).filter(group => group.name !== name);
     if (settings.groupRoles) settings.groupRoles = settings.groupRoles.filter(value => value !== name);
     delete nextPolicy.groups[name];
     if (settings.memberships) delete settings.memberships[name];
+    const memberships = settings.memberships ??= {};
+    for (const parent of data?.groups ?? []) {
+      if (parent.name === name || parent.dynamic) continue;
+      const spec = Object.hasOwn(memberships, parent.name) ? memberships[parent.name] : null;
+      const hasFixed = spec ? Array.isArray(spec.fixed) && spec.fixed.includes(name) : (parent.fixed ?? []).includes(name);
+      const hasOrder = Boolean(spec && Array.isArray(spec.order) && spec.order.includes(name));
+      if (!hasFixed && !hasOrder) continue;
+      const target = spec ?? (memberships[parent.name] = { fixed: [...(parent.fixed ?? [])] });
+      if (Array.isArray(target.fixed)) target.fixed = target.fixed.filter(ref => ref !== name);
+      if (Array.isArray(target.order)) target.order = target.order.filter(ref => ref !== name);
+    }
+    if (!Object.keys(memberships).length) delete settings.memberships;
     if (settings.pendingImport?.includes(name)) resolvePending(settings, name);
   });
 }
 
 function commitEngineUpdate(res, coalesceKey = '') {
   if (!res.policyChanged) {
-    if (res.notice) notice = res.notice;
+    if (res.notice) setNotice(res.notice, 'warn');
     render();
     return;
   }
@@ -4619,7 +5042,7 @@ function commitEngineUpdate(res, coalesceKey = '') {
   if (top && top.coalesceKey === coalesceKey) {
     project = next;
     top.after = extractEditState(next);
-    if (res.notice) notice = res.notice;
+    if (res.notice) setNotice(res.notice, 'good');
     invalidateGenerated();
     render();
     return;
@@ -4635,7 +5058,7 @@ function commitEngineUpdate(res, coalesceKey = '') {
 async function runAction(action, id) {
   if (action === 'toggle-hide-ip') {
     engineStudio.hideIp = !engineStudio.hideIp;
-    notice = engineStudio.hideIp ? '已开启截图隐私保护：隐藏出口 IP 与外链' : '已显示出口 IP';
+    setNotice(engineStudio.hideIp ? '已开启截图隐私保护：隐藏出口 IP 与外链' : '已显示出口 IP', 'good');
     render();
     return;
   }
@@ -4645,18 +5068,13 @@ async function runAction(action, id) {
     return;
   }
   if (action === 'copy-exit-ip') {
-    if (id) {
-      if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(id).catch(() => {});
-      notice = `已复制出口 IP：${id}`;
-    }
+    if (id) await copyValue(id, '出口 IP', `已复制出口 IP：${id}`);
     render();
     return;
   }
   if (action === 'copy-output-url') {
-    if (online?.generateUrl) {
-      if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(online.generateUrl).catch(() => {});
-      notice = '已复制 Sub-Store 输出文件链接（含管理路径，请勿公开分享；若启用了 Cloudflare Access 或局域网部署，请在 Sub-Store 同步到 Gist 后订阅）。';
-    }
+    if (online?.generateUrl) await copyValue(online.generateUrl, '主订阅链接',
+      '已复制 Sub-Store 输出文件链接（含管理路径，请勿公开分享，启用了 Access 时请改用 Gist 同步）。', true);
     render();
     return;
   }
@@ -4672,8 +5090,29 @@ async function runAction(action, id) {
   }
   if (panel?.type === 'api-secrets' && action.startsWith('sec-')) {
     const draft = panel;
+    if (draft.saving) return;
     const wasViewing = draft.viewing?.id === id;
     hideApiProvider(draft);
+    if (action === 'sec-test') {
+      if (!online || !current || draft.saving || draft.testing || draft.editing[id] || draft.cleared[id] ||
+          !engineStudio.binding?.configuredApis?.includes(id)) return;
+      if (!confirm('使用已保存的密钥，由 Sub-Store 向该服务查询一次公共 IP 1.1.1.1。可能消耗一次额度，不会重测节点。继续吗？')) return;
+      draft.testing = id;
+      draft.revealed = {};
+      draft.results ??= {};
+      render();
+      try {
+        const fresh = await online.readEngineBinding(current.active, undefined, id);
+        if (panel !== draft) return;
+        engineStudio.binding = fresh;
+        draft.results[id] = fresh.testResult ?? 'unavailable';
+      } catch {
+        draft.results[id] = 'failed';
+      } finally {
+        draft.testing = '';
+      }
+      return;
+    }
     if (action === 'sec-view') {
       if (!online || !current || wasViewing || draft.saving) return;
       draft.error = '';
@@ -4722,7 +5161,7 @@ async function runAction(action, id) {
     const jsonText = buildApiSecretsTemplate(panel);
     try {
       await navigator.clipboard.writeText(jsonText);
-      notice = '已复制占位模板，请在 Sub-Store 私有文件中填写密钥';
+      setNotice('已复制占位模板，请在 Sub-Store 私有文件中填写密钥', 'good');
     } catch {
       if (panel?.type === 'api-secrets') panel.error = '复制失败，请检查浏览器剪贴板权限。';
     }
@@ -4737,17 +5176,6 @@ async function runAction(action, id) {
     draft.tab = nextTab === 'upgrade' ? 'upgrade' : nextTab === 'guide' ? 'cache' : 'schedule';
     render();
     refreshOpsStatusAsync(draft, nextTab === 'upgrade');
-    return;
-  }
-  if (action === 'ops-open') {
-    const mappedTab = id === 'upgrade' ? 'upgrade' : (id === 'cache' || id === 'guide') ? 'guide' : 'schedule';
-    panel = null;
-    view = 'settings';
-    settingsTab = mappedTab;
-    const draft = ensureOpsDraft(mappedTab === 'upgrade' ? 'upgrade' : mappedTab === 'guide' ? 'cache' : 'schedule');
-    draft.tab = mappedTab === 'upgrade' ? 'upgrade' : mappedTab === 'guide' ? 'cache' : 'schedule';
-    render();
-    refreshOpsStatusAsync(draft, mappedTab === 'upgrade');
     return;
   }
   if (activeOpsDraft() && action.startsWith('ops-')) {
@@ -4808,7 +5236,8 @@ async function runAction(action, id) {
       if (!online || !current || !draft.upgradeResult?.latestTag || draft.upgradeApplying || draft.upgradeRollingBack) return;
       const targetTag = draft.upgradeResult.latestTag;
       const targetVer = draft.upgradeResult.latestVersion || targetTag;
-      if (!confirm(`确认将当前工作区升级至 v${targetVer}（${targetTag}）？\n\n升级前会自动校验全部文件 SHA-256 并保存旧版备份，你的策略（Policy）、模板与密钥保持零改动。`)) return;
+      const actionLabel = draft.upgradeResult.repair ? '修复为发布版' : '升级至';
+      if (!confirm(`确认将当前工作区${actionLabel} v${targetVer}？请先备份整库，暂停同步并等上传结束。`)) return;
       draft.upgradeApplying = true;
       draft.upgradeError = '';
       draft.upgradeStage = '正在启动安全升级…';
@@ -4839,7 +5268,7 @@ async function runAction(action, id) {
     if (action === 'ops-upgrade-rollback') {
       if (!online || !current || draft.upgradeApplying || draft.upgradeRollingBack) return;
       const verLabel = draft.rollbackInfo?.version || '上一版本';
-      if (!confirm(`确认将工作区代码回退至 ${verLabel}？\n\n仅恢复旧版核心、入口、工作台与引擎脚本，不会改动你已保存的策略（Policy）、模板与密钥。`)) return;
+      if (!confirm(`确认将工作区程序回退至 ${verLabel}？请先备份整库，暂停同步并等上传结束。`)) return;
       draft.upgradeRollingBack = true;
       draft.upgradeError = '';
       draft.upgradeStage = '正在读取旧版本备份…';
@@ -4869,9 +5298,9 @@ async function runAction(action, id) {
       try {
         await navigator.clipboard.writeText(text);
         draft.copiedCmd = id;
-        notice = id === 'link' ? '已复制远程引擎链接。' : '已复制部署/核验命令。';
+        setNotice(id === 'link' ? '已复制远程引擎链接。' : '已复制部署/核验命令。', 'good');
       } catch {
-        notice = '请手动选中复制上方命令或链接。';
+        setNotice('请手动选中复制上方命令或链接。', 'warn');
       }
       render();
       return;
@@ -4880,9 +5309,9 @@ async function runAction(action, id) {
       try {
         await navigator.clipboard.writeText(id);
         draft.copiedCron = id;
-        notice = `已复制定时表达式：${id}`;
+        setNotice(`已复制定时表达式：${id}`, 'good');
       } catch {
-        notice = `请手动复制定时表达式：${id}`;
+        setNotice(`请手动复制定时表达式：${id}`, 'warn');
       }
       render();
       return;
@@ -4975,7 +5404,7 @@ async function runAction(action, id) {
                 ? `已加密保存 Bark 通知设置（目标：${savedNotify.notify.barkHost}）。`
                 : '已清除 Bark 推送地址。',
             };
-            notice = draft.feedback.text;
+            setNotice(draft.feedback.text, 'good');
             render();
             return;
           }
@@ -5019,22 +5448,35 @@ async function runAction(action, id) {
     }
     const draft = panel;
     const submission = collectApiSecretsSubmission(draft);
+    hideApiProvider(draft);
+    draft.revealed = {};
     panel.saving = true;
+    panel.saveStage = '正在准备加密并写入 Sub-Store…';
+    panel.backdropHint = '';
     panel.error = '';
     render();
     try {
-      const result = await online.saveApiSecrets(current.active, submission);
+      const result = await online.saveApiSecrets(current.active, submission, {
+        onStage: msg => {
+          if (panel === draft && draft.saving) {
+            draft.saveStage = msg;
+            render();
+          }
+        },
+      });
       engineStudio.binding = result.binding;
       draft.values = {};
       draft.revealed = {};
+      draft.saveStage = '';
       if (panel !== draft) return;
       panel = null;
-      notice = result.autoBound
+      setNotice(result.autoBound
         ? `已创建并绑定 Sub-Store 私有密钥文件，当前共配置 ${result.configuredApiCount}/15 个官方数据源`
-        : `已更新 Sub-Store 私有密钥文件，当前共配置 ${result.configuredApiCount}/15 个官方数据源`;
+        : `已更新 Sub-Store 私有密钥文件，当前共配置 ${result.configuredApiCount}/15 个官方数据源`, 'good');
     } catch (error) {
       if (panel === draft) {
         panel.saving = false;
+        panel.saveStage = '';
         panel.error = userFailure(error).message;
       }
     }
@@ -5053,6 +5495,7 @@ async function runAction(action, id) {
   const item = data.byKey.get(id);
   const group = data.byKey.get(groupKey);
   switch (action) {
+    case 'view-open':
     case 'view': {
       if (view === 'settings' && id !== 'settings' && opsDraft) {
         hideApiProvider(opsDraft);
@@ -5061,6 +5504,7 @@ async function runAction(action, id) {
       view = id;
       if (id !== 'template') focusedRuleId = '';
       if (id === 'settings') {
+        if (pairRecovery && pairRecovery.type !== 'updating') settingsTab = 'connection';
         const d = ensureOpsDraft(settingsTab === 'upgrade' ? 'upgrade' : settingsTab === 'guide' ? 'cache' : 'schedule');
         refreshOpsStatusAsync(d, settingsTab === 'upgrade');
       }
@@ -5105,11 +5549,11 @@ async function runAction(action, id) {
       const label = item ? named(item) : targetId;
       const wasExcluded = item?.reason === 'GLOBAL_FILTER';
       return commitEdit(next, {
-        title: allow ? (wasExcluded ? '加入全局豁免放行' : '加入豁免全局排除') : '取消豁免全局排除',
+        title: allow ? (wasExcluded ? '恢复节点并跳过全局筛选' : '跳过全局筛选') : '恢复节点的全局筛选',
         target: label,
       }, allow
-        ? `已将「${label}」豁免全局排除（不受未来全局筛选波动影响，保留真实 IP 评分），可随时撤销。`
-        : `已取消「${label}」的全局豁免。`);
+        ? `已将「${label}」设为跳过全局筛选。IP 评级仍会保留，可随时撤销。`
+        : `「${label}」已重新参与全局筛选。`);
     }
     case 'node-sub-open': view = 'node'; nodeSub = id; break;
     case 'navgroup': groupKey = id; memberQuery = ''; memberTab = 'all'; break;
@@ -5117,8 +5561,8 @@ async function runAction(action, id) {
     case 'navline': lineKey = id; break;
     case 'member-tab': memberTab = id; break;
     case 'dismiss-notice':
-      notice = '';
-      lastNoticeKey = '';
+      notice = null;
+      lastNoticeKey = null;
       if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
       break;
     case 'theme-set': setThemePreference(id); break;
@@ -5178,7 +5622,7 @@ async function runAction(action, id) {
     }
     case 'line-assign': {
       const targetLine = data.lines.find(l => l.key === id || l.id === id);
-      if (!targetLine || targetLine.paused || !targetLine.active || targetLine.legacy) break;
+      if (!targetLine || (!targetLine.active && !isAssignablePausedLine(targetLine)) || targetLine.legacy) break;
       panel = {
         type: 'line-assign',
         center: true,
@@ -5188,6 +5632,14 @@ async function runAction(action, id) {
         error: '',
       };
       break;
+    }
+    case 'unassign-paused-line': {
+      if (!group || group.dynamic || !id) break;
+      const targetLine = data.lines.find(l => l.id === id);
+      if (!targetLine) break;
+      return commitEdit(adjustMember(project, group, targetLine, 'restore'),
+        { title: '移除暂未生效线路', target: group.name, detail: named(targetLine) },
+        `已从「${group.name}」移出线路「${named(targetLine)}」（线路本身仍保留）。`);
     }
     case 'line-assign-apply': {
       if (draft?.type !== 'line-assign' || draft.error) break;
@@ -5250,11 +5702,11 @@ async function runAction(action, id) {
         type: 'confirm',
         center: true,
         parent: draft,
-        title: `移除失效链式线路「${lineTitle}」`,
+        title: `删除失效链式线路「${lineTitle}」`,
         subject: { kind: 'line', name: lineTitle },
-        text: '仅移除该条失效线路及其在策略组和前置绑定中的引用，不影响其他线路或仍生效的节点设置（支持撤销）。',
+        text: '将删除此线路及相关的策略组和前置引用。其他线路和节点设置不变。此操作可以撤销。',
         proposed,
-        run: () => commitEdit(proposed, { title: '移除失效链式线路', target: lineTitle }, `已移除失效线路「${lineTitle}」`),
+        run: () => commitEdit(proposed, { title: '删除失效链式线路', target: lineTitle }, `已删除失效线路「${lineTitle}」`),
       };
       break;
     }
@@ -5296,7 +5748,7 @@ async function runAction(action, id) {
     case 'staged-apply-one': {
       const target = stagedEntries(data).find(e => e.id === id);
       if (target && applySingleStaged(target)) {
-        notice = `已应用「${target.label.replace(/待应用$/, '')}」。`;
+        setNotice(`已应用「${target.label.replace(/待应用$/, '')}」。`, 'good');
       }
       break;
     }
@@ -5304,7 +5756,7 @@ async function runAction(action, id) {
       const target = stagedEntries(data).find(e => e.id === id);
       if (target) {
         discardSingleStaged(target);
-        notice = `已放弃「${target.label}」。`;
+        setNotice(`已放弃「${target.label}」。`, 'good');
         if (panel?.type === 'staged-review' && !stagedEntries().length) panel = null;
       }
       break;
@@ -5316,8 +5768,8 @@ async function runAction(action, id) {
       for (const entry of items) applySingleStaged(entry);
       panel = null;
       if (after === 'save') { await save(); return; }
-      if (after === 'draft-save') { await saveLocalDraft(); return; }
-      notice = '已应用全部暂存修改。';
+      if (after === 'save-and-refresh') { await saveAndRefreshFromEngine(); return; }
+      setNotice('已应用全部暂存修改。', 'good');
       break;
     }
     case 'staged-resolve-discard': {
@@ -5325,12 +5777,19 @@ async function runAction(action, id) {
       for (const entry of stagedEntries(data)) discardSingleStaged(entry);
       panel = null;
       if (after === 'save') { await save(); return; }
-      if (after === 'draft-save') { await saveLocalDraft(); return; }
-      notice = '已放弃全部暂存修改。';
+      if (after === 'save-and-refresh') { await saveAndRefreshFromEngine(); return; }
+      setNotice('已放弃全部暂存修改。', 'good');
       break;
     }
     case 'changes': panel = { type: 'changes' }; break;
-    case 'save': panel = { type: 'save-pair', center: true }; break;
+    case 'save': openPairSave(); break;
+    case 'backup-confirm':
+      if (!online && pendingOfflineBackup === project && !busy && !matrix) {
+        saved = project = baselineOf(project);
+        pendingOfflineBackup = null;
+        setNotice('已确认本次备份。后续修改需要重新下载。', 'good');
+      }
+      break;
     case 'save-direct': await save(); break;
     case 'history-open':
       historyRollbackTarget = null;
@@ -5356,7 +5815,7 @@ async function runAction(action, id) {
         resetStagedInputs();
         scheduleAutoLocalDraft();
         panel = null;
-        notice = `已回到「${res.label}」（撤销后续 ${res.revertedCount} 条编辑），并按当前节点重算。`;
+        setNotice(`已回到「${res.label}」（撤销后续 ${res.revertedCount} 条编辑），并按当前节点重算。`, 'good');
       }
       break;
     }
@@ -5373,7 +5832,7 @@ async function runAction(action, id) {
         pairDownloadConfirmed = false;
         resetStagedInputs();
         scheduleAutoLocalDraft();
-        notice = `已撤销：${res.entry.title}`;
+        setNotice(`已撤销：${res.entry.title}`, 'good');
       }
       break;
     }
@@ -5401,17 +5860,6 @@ async function runAction(action, id) {
       applyQualityPresetToDraft(fd, id);
       break;
     }
-    case 'quick-relax-quality': {
-      const fd = ensureUnifiedDraft(openFilter(scopeExistingRule('global'), null, false, null));
-      applyQualityPresetToDraft(fd, 'exclude-high-risk');
-      const nextRule = filterTree(fd);
-      delete filterDrafts.global;
-      return commitEdit(filteredProject('global', nextRule), {
-        title: '临时切回「排除高风险」',
-        target: '全局筛选',
-        detail: '保留未检测节点，待引擎检测恢复后可切回',
-      }, '已切回「排除高风险」（保留未检测节点），可随时撤销。');
-    }
     case 'quick-exempt-source': {
       const src = String(id || '').trim();
       if (!src) break;
@@ -5420,7 +5868,7 @@ async function runAction(action, id) {
       if (list.includes(src)) break;
       const joined = [...list, src].join(',');
       if (joined.length > 512) {
-        notice = '免测保护来源列表已超过 512 字符上限，请前往「命名与检测」精简后再添加。';
+        setNotice('免测保护来源列表已超过 512 字符上限，请前往「命名与检测」精简后再添加。', 'warn');
         break;
       }
       const next = changePolicy(project, (_policy, settings) => {
@@ -5435,7 +5883,7 @@ async function runAction(action, id) {
       return commitEdit(next, {
         title: '将订阅来源加入免测保护',
         target: src,
-      }, `已将「${src}」加入免测保护（保存方案并重新生成后生效，将跳过探测并直接放行），可随时撤销。`);
+      }, `已将「${src}」设为免测。保存方案后，下次检测会跳过该来源。全局筛选和用途限制仍然生效。`);
     }
     case 'quick-unexempt-source': {
       const src = String(id || '').trim();
@@ -5629,7 +6077,7 @@ async function runAction(action, id) {
     case 'f-cancel': {
       delete filterDrafts[id];
       if (id.startsWith('group:')) delete groupAutoEnabledDraft[id.slice(6)];
-      notice = '已放弃未应用的筛选修改';
+      setNotice('已放弃未应用的筛选修改', 'good');
       break;
     }
     case 'f-disable': {
@@ -5642,6 +6090,7 @@ async function runAction(action, id) {
         target: id === 'global' ? '全局筛选' : id.slice(6),
       });
     }
+    case 'f-replace':
     case 'f-apply': {
       const groupName = id.startsWith('group:') ? id.slice(6) : null;
       if (groupName && groupAutoEnabledDraft[groupName] === false) {
@@ -5658,7 +6107,9 @@ async function runAction(action, id) {
       if (groupName) delete groupAutoEnabledDraft[groupName];
       const existing = scopeExistingRule(id);
       if (JSON.stringify(rule) === JSON.stringify(existing)) break;
-      return commitEdit(filteredProject(id, rule), {
+      const next = filteredProject(id, rule);
+      if (action === 'f-replace' && pendingFilterReplacement(data.byKey.get(id))) resolvePending(next.policy.workbench, groupName);
+      return commitEdit(next, {
         title: id === 'global' ? '修改全局筛选' : '修改自动添加筛选',
         target: id === 'global' ? '全局筛选' : groupName,
       });
@@ -5753,6 +6204,21 @@ async function runAction(action, id) {
       return commitEdit(adjustMember(project, group, resource, pin ? 'add' : 'restore'),
         { title: pin ? '固定在此组' : '取消固定在此组', target: group.name, detail: id });
     }
+    case 'clean-missing-refs': {
+      const targetGroup = data.groups.find(g => g.name === id) ?? group;
+      if (!targetGroup || targetGroup.dynamic) break;
+      const missingNames = targetGroup.members.filter(name => !data.activeByName.get(name) && (targetGroup.fixed ?? []).includes(name));
+      if (!missingNames.length) break;
+      const next = changePolicy(project, (_policy, settings) => {
+        const spec = membership(settings, targetGroup.name);
+        const drop = new Set(missingNames);
+        const baseFixed = spec.fixed ?? targetGroup.fixed ?? [];
+        spec.fixed = baseFixed.filter(ref => !drop.has(ref));
+        if (Array.isArray(spec.order)) spec.order = spec.order.filter(ref => !drop.has(ref));
+      });
+      return commitEdit(next, { title: '清理失效引用', target: targetGroup.name, detail: missingNames.join('、') },
+        `已从「${targetGroup.name}」清理 ${missingNames.length} 项失效引用（${missingNames.join('、')}）。`);
+    }
     case 'removemember': {
       if (!group || group.dynamic) break;
       const resource = data.activeByName.get(id) ?? { name: id };
@@ -5772,24 +6238,24 @@ async function runAction(action, id) {
     case 'template-check': {
       const candidate = currentTemplateText();
       if (!candidate.trim()) {
-        templateStatus = '模板候选为空或仅包含空白字符，无法检查或应用。';
+        templateStatus = '模板内容为空。请粘贴 YAML 后再预览。';
         break;
       }
-      templateStatus = '正在检查模板结构与现有编排兼容性…';
-      render();
-      await stageTemplateText(candidate, project.templateLabel ?? fileLabel(remote?.templateFile) ?? '工作区模板');
-      templateStatus = '检查完成 · 请确认影响后应用';
+      await stageTemplateText(candidate, project.templateLabel ?? fileLabel(remote?.templateFile) ?? '工作区模板', null, 'edit');
       break;
     }
+    case 'template-members':
+      await updateReview(draft, { ...draft.options, members: id });
+      break;
     case 'template-apply': await applyTemplate(draft); break;
     case 'template-export-text': {
       const candidate = currentTemplateText();
       if (!candidate) {
-        templateStatus = '当前模板候选为空，未导出文件。';
+        templateStatus = '模板内容为空，未导出文件。';
         break;
       }
       download('proxyflow-template-candidate.yaml', candidate, 'application/yaml');
-      templateStatus = '已发起模板候选下载，请在浏览器确认文件已保存。';
+      templateStatus = '已开始下载编辑中的 YAML，请在浏览器中确认文件已保存。';
       break;
     }
     case 'import-report': panel = { type: 'import-report', parent: draft }; break;
@@ -5819,9 +6285,22 @@ async function runAction(action, id) {
       return commitEdit({ ...next, importDetails: project.importDetails.map(row => row === draft.detail ? detail : row) },
         { title: '绑定原成员节点', target: owner.name });
     }
-    case 'import-resolve':
+    case 'import-keep-empty': {
+      if (item.members.length || item.membership?.rule || !project.policy.workbench.pendingImport?.includes(item.name)) return;
       return commitEdit(changePolicy(project, (_policy, settings) => resolvePending(settings, item.name)),
-        { title: '确认待处置成员设置', target: item.name });
+        { title: '暂留空组（自动兜底）', target: item.name });
+    }
+    case 'import-reject': {
+      if (item.members.length || item.membership?.rule || !project.policy.workbench.pendingImport?.includes(item.name)) return;
+      if (builtinMemberRestriction(item, 'REJECT')) return;
+      const next = adjustMember(project, item, { name: 'REJECT' }, 'add');
+      resolvePending(next.policy.workbench, item.name);
+      return commitEdit(next, { title: '明确使用拒绝', target: item.name });
+    }
+    case 'import-resolve':
+      if ((!item.members.length && !item.membership?.rule) || !project.policy.workbench.pendingImport?.includes(item.name)) return;
+      return commitEdit(changePolicy(project, (_policy, settings) => resolvePending(settings, item.name)),
+        { title: '确认成员设置', target: item.name });
 
     /* --- Rebind & Migration --- */
     case 'rebind': panel = { type: 'rebind', id, target: '', parent: draft }; break;
@@ -5841,7 +6320,7 @@ async function runAction(action, id) {
         throw new Error('E_MIGRATION_BLOCKED');
       }
       panel = draft.parent;
-      return commitEdit(next, { title: '迁移连接身份' }, '已应用迁移，待保存方案');
+      return commitEdit(next, { title: '迁移连接身份' }, '已应用迁移，待保存方案', 'warn');
     }
 
     /* --- Sources --- */
@@ -5954,7 +6433,21 @@ async function runAction(action, id) {
         { title: draft.original ? '编辑策略组属性' : '新建策略组', target: targetName });
     }
     case 'delgroup': {
-      const proposed = renameOrRemoveGroup(id);
+      const usage = groupUsage(project, data, id);
+      const proposed = renameOrRemoveGroup(id, data);
+      const parentNames = usage.parentGroups.filter(g => !g.dynamic).map(g => g.name);
+      const parts = [];
+      if (parentNames.length) {
+        const sample = parentNames.slice(0, 6).join('、') + (parentNames.length > 6 ? ` 等 ${parentNames.length} 个上级组` : '');
+        parts.push(`将自动从 ${sample} 移除对「${id}」的引用（支持撤销）。`);
+      }
+      if (usage.frontLines.length) {
+        parts.push(`有 ${usage.frontLines.length} 条链式线路正使用「${id}」作为前置，删除后需重新指定前置。`);
+      }
+      if (usage.rules.length) {
+        parts.push(`YAML 模板中有 ${usage.rules.length} 条分流规则仍指向「${id}」，保存前需在「YAML 模板」调整对应规则。`);
+      }
+      if (!parts.length) parts.push('删除将应用到当前草稿，可随时通过「撤销」或「编辑历史」恢复。');
       panel = {
         type: 'confirm',
         center: true,
@@ -5962,8 +6455,9 @@ async function runAction(action, id) {
         title: '删除策略组',
         subject: referenceEntity(data, id),
         proposed,
-        text: '删除会应用到当前编辑。规则、前置及其他组的剩余引用需在保存前处理。',
-        run: () => commitEdit(proposed, { title: '删除策略组', target: id }),
+        text: parts.join(' '),
+        run: () => commitEdit(proposed, { title: '删除策略组', target: id },
+          parentNames.length ? `已删除策略组「${id}」，并自动从 ${parentNames.length} 个上级组移除引用（可撤销）。` : `已删除策略组「${id}」（可撤销）。`),
       };
       break;
     }
@@ -6063,6 +6557,9 @@ async function runAction(action, id) {
             ...(!draft.legacy && !draft.name.trim() ? { autoName: true } : {}),
           };
         }
+        if (draft.promoteFront && draft.target?.kind === 'node' && draft.target.id) {
+          (settings.nodeRoles ??= {})[draft.target.id] = 'front';
+        }
         const chains = nextPolicy.chains ??= {};
         (chains.overrides ??= {})[key] = draft.target;
         if (settings.unbound) delete settings.unbound[key];
@@ -6075,7 +6572,7 @@ async function runAction(action, id) {
         parent: draft,
         title: '删除链式线路',
         subject: entity('line', named(item), item.key),
-        text: '将删除链式线路、附属待重绑记录及方案内的人工分组关系。模板中的剩余引用需在保存前处理。',
+        text: '这条线路及其分组和待恢复的关联将一并删除。保存前请处理模板中剩余的引用。',
         run: () => commitEdit({ ...project, policy: pruneLine(project.policy, id) }, { title: '删除链式线路', target: named(item) }),
       };
       break;
@@ -6088,8 +6585,9 @@ async function runAction(action, id) {
       const picked = draft.selected.map(key => data.byKey.get(key));
       if (draft.mode === 'front') {
         const chosen = picked[0];
-        if (!chosen || frontChoice(chosen, draft.parent.nodeId, data)) break;
+        if (!chosen || frontChoice(chosen, draft.parent, data)) break;
         draft.parent.target = chosen.kind === 'group' ? { kind: 'group', name: chosen.name } : { kind: 'node', id: chosen.id };
+        draft.parent.promoteFront = false;
         panel = draft.parent;
         break;
       }
@@ -6123,17 +6621,20 @@ async function runAction(action, id) {
       if (!project.template) break;
       const baked = buildPortableTemplate({ template: project.template, policy: project.policy });
       download('proxyflow-portable-template.yaml', baked.yaml, 'application/yaml');
-      notice = `已导出便携纯净模板（含 ${baked.summary.groupCount} 个策略组，已剥离全部节点与凭据，可直接给其他前端使用或留档）。`;
+      setNotice(describeTemplateExportNotice('portable', { groupCount: baked.summary.groupCount }), 'good');
       break;
     }
     case 'export-provider-template': {
       if (!project.template) break;
       const built = buildProviderTemplate({ template: project.template, policy: project.policy });
+      if (built.downgrades.length) {
+        const affected = [...new Set(built.downgrades.map(item => item.group))];
+        const changes = built.downgrades.slice(0, 2).map(item => `「${item.group}」${item.reason}`).join('\n');
+        if (!confirm(`有 ${affected.length} 处配置无法完整保留，成员可能增减或变为 REJECT。\n${changes}\n\n仍要导出配套 YAML 吗？要保留原规则，请改用完整 YAML。`)) break;
+      }
       download('proxyflow-provider-template.yaml', built.yaml, 'application/yaml');
       providerExportReport = { summary: built.summary, downgrades: built.downgrades };
-      notice = built.downgrades.length
-        ? `已导出 Provider 离线模板（含 ${built.summary.providerGroupCount} 个节点池策略组，其中 ${built.downgrades.length} 项精细条件已标注降级说明）。`
-        : `已导出 Provider 离线模板（含 ${built.summary.providerGroupCount} 个节点池策略组，零降级、零隐私泄露）。`;
+      setNotice(describeTemplateExportNotice('provider'), 'good');
       break;
     }
     case 'create-provider-output': {
@@ -6145,7 +6646,7 @@ async function runAction(action, id) {
       try {
         const created = await online.createProviderOutput(current.active, { name: targetName, sort: providerCreateSort, another });
         companionOutputs = await online.listCompanionOutputs(current.active).catch(() => [...companionOutputs, created]);
-        notice = `已在 Sub-Store 创建纯节点文件「${created.name}」。可在上方文件列表复制链接。`;
+        setNotice(`已在 Sub-Store 创建纯节点文件「${created.name}」。可在上方文件列表复制链接。`, 'good');
       } catch (err) {
         if (err?.message === 'E_PROVIDER_FILE_EXISTS' && !another) {
           occupiedDistributionNames.add(targetName);
@@ -6153,17 +6654,21 @@ async function runAction(action, id) {
         }
         const f = userFailure(err);
         const tech = f.detail ? `${f.code} · ${f.detail}` : f.code;
-        notice = err?.message === 'E_PROVIDER_FILE_EXISTS'
+        setNotice(err?.message === 'E_PROVIDER_FILE_EXISTS'
           ? `Sub-Store 中已存在同名文件「${targetName}」，已取消创建以免覆盖。`
           : err?.message === 'E_PROVIDER_NAME_INVALID'
             ? '文件名格式无效（仅支持字母、数字及 ._ -，且须以字母或数字开头）。'
-            : `创建纯节点订阅失败：${feedbackText(f)}（${tech}）`;
+            : `创建纯节点订阅失败：${feedbackText(f)}（${tech}）`, 'error');
       } finally {
         providerCreateBusy = false;
       }
       break;
     }
+    case 'engine-tab':
+      engineTab = id === 'detection' ? 'detection' : 'naming';
+      break;
     case 'output-tab': {
+      view = 'output';
       outputTab = ['main', 'multi', 'backup'].includes(id) ? id : 'main';
       break;
     }
@@ -6180,13 +6685,13 @@ async function runAction(action, id) {
       if (!preset) break;
       overlayYaml = preset.yaml;
       overlayExtractReport = null;
-      notice = '已填入示例，可在创建文件前调整参数。';
+      setNotice('已填入示例，可在创建文件前调整参数。', 'good');
       break;
     }
     case 'unlock-overlay-edit': {
       if (overlayEditing && !overlayEditing.managed) {
         overlayEditUnlocked = true;
-        notice = `已解锁「${overlayEditing.targetFileName}」，现在可编辑差异参数并保存。`;
+        setNotice(`已解锁「${overlayEditing.targetFileName}」，现在可编辑差异参数并保存。`, 'good');
       }
       break;
     }
@@ -6197,7 +6702,7 @@ async function runAction(action, id) {
       }
       overlayEditing = null;
       overlayEditUnlocked = false;
-      notice = '';
+      notice = null;
 
       break;
     }
@@ -6222,11 +6727,11 @@ async function runAction(action, id) {
         overlayExtractReport = null;
         outputTab = 'multi';
         multiOutputTab = 'overlay';
-        notice = '';
+        notice = null;
       } catch (err) {
         const f = userFailure(err);
         const tech = f.detail ? `${f.code} · ${f.detail}` : f.code;
-        notice = `读取平台差异参数失败：${feedbackText(f)}（${tech}）`;
+        setNotice(`读取平台差异参数失败：${feedbackText(f)}（${tech}）`, 'error');
       } finally {
         overlayCreateBusy = false;
       }
@@ -6235,18 +6740,18 @@ async function runAction(action, id) {
     case 'save-overlay-file': {
       if (!current || !online || !overlayEditing || overlayEditing.managed || !overlayEditUnlocked || overlayCreateBusy) break;
       const check = validatePlatformOverlay(overlayYaml);
-      if (!check.ok) { notice = feedbackText(check.code); break; }
+      if (!check.ok) { setNotice(feedbackText(check.code), 'error'); break; }
       overlayCreateBusy = true;
       render();
       try {
         const savedFile = await online.saveOverlayFile(current.active, overlayEditing.targetFileName, overlayEditing.expectedFile, overlayYaml);
         overlayEditing = { ...overlayEditing, expectedFile: savedFile };
         overlayEditUnlocked = false;
-        notice = `已保存「${overlayEditing.targetFileName}」的配置，下次拉取「${overlayEditing.outputName}」时生效。`;
+        setNotice(`已保存「${overlayEditing.targetFileName}」的配置，下次拉取「${overlayEditing.outputName}」时生效。`, 'good');
       } catch (err) {
         const f = userFailure(err);
         const tech = f.detail ? `${f.code} · ${f.detail}` : f.code;
-        notice = `保存平台差异参数失败：${feedbackText(f)}（${tech}）`;
+        setNotice(`保存平台差异参数失败：${feedbackText(f)}（${tech}）`, 'error');
       } finally {
         overlayCreateBusy = false;
       }
@@ -6258,7 +6763,7 @@ async function runAction(action, id) {
       const another = id.endsWith('-another');
       const content = managed ? stringify(openClashOverlay()) : overlayYaml;
       const check = validatePlatformOverlay(content);
-      if (!check.ok) { notice = feedbackText(check.code); break; }
+      if (!check.ok) { setNotice(feedbackText(check.code), 'error'); break; }
       const targetName = defaultOverlayFileName(managed ? 'managed' : 'custom');
       overlayCreateBusy = true;
       render();
@@ -6269,7 +6774,7 @@ async function runAction(action, id) {
           another,
         });
         companionOutputs = await online.listCompanionOutputs(current.active).catch(() => [...companionOutputs, created]);
-        notice = `已在 Sub-Store 创建订阅文件「${created.name}」。可在上方文件列表复制链接。`;
+        setNotice(`已在 Sub-Store 创建订阅文件「${created.name}」。可在上方文件列表复制链接。`, 'good');
       } catch (err) {
         if (err?.message === 'E_OVERLAY_FILE_EXISTS' && !another) {
           occupiedDistributionNames.add(targetName);
@@ -6277,7 +6782,7 @@ async function runAction(action, id) {
         }
         const f = userFailure(err);
         const tech = f.detail ? `${f.code} · ${f.detail}` : f.code;
-        notice = `创建平台差异订阅失败：${feedbackText(f)}（${tech}）`;
+        setNotice(`创建平台差异订阅失败：${feedbackText(f)}（${tech}）`, 'error');
       } finally {
         overlayCreateBusy = false;
       }
@@ -6286,7 +6791,7 @@ async function runAction(action, id) {
     case 'export-overlaid-yaml': {
       if (!project.template) break;
       const check = validatePlatformOverlay(overlayYaml);
-      if (!check.ok) { notice = feedbackText(check.code); break; }
+      if (!check.ok) { setNotice(feedbackText(check.code), 'error'); break; }
       let baseDoc = null;
       let fileName = 'proxyflow-overlaid.yaml';
       if (data.ok && data.config) {
@@ -6300,25 +6805,28 @@ async function runAction(action, id) {
       const merged = applyPlatformOverlay(baseDoc, check.overlay);
       const yamlText = writeConfig(merged);
       download(fileName, yamlText, 'application/yaml');
-      notice = fileName === 'proxyflow-overlaid.yaml'
+      setNotice(fileName === 'proxyflow-overlaid.yaml'
         ? `已导出应用平台覆写后的完整 Mihomo YAML（已合并 ${check.keys.length} 项平台参数）。`
-        : `已导出应用平台覆写后的纯净模板 YAML（不含私人节点；完整带节点订阅请由 Sub-Store 附属输出文件生成）。`;
+        : describeTemplateExportNotice('overlaid-template', { keyCount: check.keys.length }), 'good');
       break;
     }
     case 'copy-companion-url': {
       const target = companionOutputs.find(c => c.name === id);
-      if (target?.url && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(target.url).catch(() => {});
-        notice = `已复制「${target.name}」的 Sub-Store 文件链接（含管理路径，请勿公开分享；启用了 Access 时请改用 Gist 同步）。`;
-      }
+      if (target?.url) await copyValue(target.url, '附属订阅链接',
+        `已复制「${target.name}」的 Sub-Store 文件链接（含管理路径，请勿公开分享，启用了 Access 时请改用 Gist 同步）。`, true);
       break;
     }
+    case 'export-conflict':
     case 'export-policy': {
+      if (action === 'export-conflict' && needsPair()) {
+        await exportPairRecovery(true);
+        break;
+      }
       const prepared = await prepareProject(project);
       download('proxyflow-policy.json', policyForExport(prepared));
-      notice = data.ok
+      setNotice(data.ok
         ? '已导出编排方案 JSON（不含模板正文与节点凭据）。'
-        : '已导出当前编排方案 JSON（含待修复项，后续可通过导入继续编辑）。';
+        : '已导出当前编排方案 JSON（含待修复项，后续可通过导入继续编辑）。', data.ok ? 'good' : 'warn');
       break;
     }
     case 'policy-import-apply': {
@@ -6326,7 +6834,7 @@ async function runAction(action, id) {
       const { proposed, fileName } = panel;
       panel = null;
       resetStagedInputs();
-      commitEdit(proposed, { title: '导入编排方案 JSON', target: fileName }, '已将编排方案载入当前编辑（尚未保存到 Sub-Store，可随时撤销）');
+      commitEdit(proposed, { title: '导入编排方案 JSON', target: fileName }, '已将编排方案载入当前编辑（尚未保存到 Sub-Store，可随时撤销）', 'warn');
       break;
     }
     case 'export-backup': await exportBackup(await prepareProject(project)); break;
@@ -6342,16 +6850,16 @@ async function runAction(action, id) {
     case 'repair-engine-operator': {
       if (!current || !online?.repairEngineOperator) break;
       busy = true;
-      notice = `正在从服务端安全恢复组合「${current.active.collection}」中的 ProxyFlow 引擎脚本…`;
+      setNotice(`正在从服务端安全恢复组合「${current.active.collection}」中的 ProxyFlow 引擎脚本…`, 'progress');
       render();
       try {
         const res = await online.repairEngineOperator(current.active);
         const refreshed = await online.readEngineBinding(current.active);
         engineStudio.binding = refreshed;
         engineStudio.bindingError = '';
-        notice = res.mode === 're-enabled'
+        setNotice(res.mode === 're-enabled'
           ? `已重新启用组合「${current.active.collection}」中的 ProxyFlow 引擎脚本（保留全部 ${res.subscriptionsCount} 个订阅来源），现在可直接刷新订阅节点或生成正式订阅。`
-          : `已无损恢复组合「${current.active.collection}」中的 ProxyFlow 引擎脚本与密钥绑定（保留全部 ${res.subscriptionsCount} 个订阅来源），现在可直接刷新订阅节点或生成正式订阅。`;
+          : `已恢复组合「${current.active.collection}」中的 ProxyFlow 引擎脚本与密钥绑定（保留全部 ${res.subscriptionsCount} 个订阅来源），现在可直接刷新订阅节点或生成正式订阅。`, 'good');
       } finally {
         busy = false;
         render();
@@ -6362,15 +6870,25 @@ async function runAction(action, id) {
     case 'refresh-single-node': {
       const targetNode = data.byKey.get(id);
       if (!id || !targetNode || targetNode.detection?.status === 'exempt' || targetNode.reason === 'UPSTREAM_REJECTED') break;
-      await refreshNodes({ scope: 'node', targetNodeId: id, targetLabel: named(targetNode) });
+      await refreshNodes({ scope: 'node', targetNodeId: effectiveNodeId(targetNode), targetLabel: named(targetNode) });
+      break;
+    }
+    case 'retry-failed': {
+      const ids = data.nodes.filter(n => n.detection?.status === 'failed' && n.id &&
+        !['UPSTREAM_REJECTED', 'AUTO_EXCLUDED'].includes(n.reason)).map(effectiveNodeId);
+      const start = Number(id) || 0;
+      const targets = ids.slice(start, start + 50);
+      if (!targets.length || !confirm(`只重测这 ${targets.length} 个节点，可能消耗 API 额度。其余节点复用缓存，未保存的编辑会保留。本次不会生成正式订阅。继续吗？`)) break;
+      await refreshNodes({ scope: 'node', targetNodeId: targets.join(','), targetLabel: `${targets.length} 个探测未通节点`, batch: true });
       break;
     }
     case 'refresh-eip-all': await refreshNodes({ scope: 'eip' }); break;
     case 'refresh-full-all': await refreshNodes({ scope: 'full' }); break;
-    case 'draft-save': await saveLocalDraft(); break;
+    case 'engine-save-and-refresh': await saveAndRefreshFromEngine(); break;
     case 'draft-restore': await restoreLocalDraft(); break;
     case 'draft-discard': discardLocalDraft(); break;
     case 'pair-export': await exportPairRecovery(); break;
+    case 'pair-journal-export': exportPairJournalRecovery(); break;
     case 'pair-apply': await updateTemplatePair(); break;
     case 'pair-resume': await resumeTemplatePair(); break;
     case 'generate': await generate(); break;
@@ -6399,10 +6917,11 @@ async function handle(action) {
     await action();
   } catch (error) {
     const failure = userFailure(error);
-    notice = failure.code === 'E_POLICY_SCHEMA' && error?.issues?.length ? error.issues :
-      [failure, ...(error?.issues ?? [])];
+    setNotice(failure.code === 'E_POLICY_SCHEMA' && error?.issues?.length ? error.issues :
+      [failure, ...(error?.issues ?? [])]);
   }
   render();
+  if (panel?.type === 'manual-copy') root.querySelector('.dialog textarea')?.select();
   if (assigning && !panel && returnFocus) {
     root.querySelector(returnFocus)?.focus({ preventScroll: true });
     returnFocus = null;
@@ -6437,7 +6956,6 @@ root.addEventListener('mousedown', event => {
       fd.treeInputs[path] = '';
       fd.lastRemoved = null;
       fd.comboOpen = '';
-      fd.justSelected = true;
       pendingFocusField = `f-tentry:${comboKey}`;
       render();
     }
@@ -6445,20 +6963,22 @@ root.addEventListener('mousedown', event => {
   }
 });
 
-root.addEventListener('focusin', event => {
+function openCombo(event) {
+  if (restoringFocus) return;
   const comboInput = event.target.closest?.('[data-combo-input]');
   if (!comboInput) return;
   const comboKey = comboInput.dataset.comboInput;
   const idx = comboKey.lastIndexOf(':');
   const scope = comboKey.slice(0, idx);
   const fd = ensureFilterDraft(scope);
-  if (fd.comboOpen !== comboKey && !fd.justSelected) {
+  if (fd.comboOpen !== comboKey) {
     fd.comboOpen = comboKey;
     pendingFocusField = `f-tentry:${comboKey}`;
     render();
   }
-  if (fd.justSelected) fd.justSelected = false;
-});
+}
+root.addEventListener('focusin', openCombo);
+root.addEventListener('click', openCombo);
 
 root.addEventListener('click', event => {
   if (panel && event.target?.dataset?.overlayBackdrop === '1') {
@@ -6487,7 +7007,7 @@ root.addEventListener('click', event => {
     comboBox.querySelector('input')?.focus();
     return;
   }
-  if (!event.target.closest?.('.combo-wrap')) {
+  if (!event.target.closest?.('.combo-wrap, .rule-row-head select')) {
     let closedAny = false;
     for (const fd of Object.values(filterDrafts)) {
       if (fd?.comboOpen) { fd.comboOpen = ''; closedAny = true; }
@@ -6508,6 +7028,12 @@ root.addEventListener('click', event => {
 
 root.addEventListener('change', event => {
   const control = event.target;
+  // On iPadOS/iOS Safari, calling focus() on a replaced <select> during a change turn
+  // re-opens the native picker popover; blur immediately before any state-driven re-render.
+  if (control instanceof HTMLSelectElement) {
+    control.blur();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }
   if (!panel) captureScrollAnchor(control);
   const { field: fieldName, cell, choice, batch, file, assignGroup } = control.dataset;
   if (activeOpsDraft() && fieldName === 'ops-upgrade-engine-mode' && control instanceof HTMLSelectElement) {
@@ -6542,9 +7068,8 @@ root.addEventListener('change', event => {
     void handle(() => loadLocal(file, control.files[0]));
     return;
   }
-  if (fieldName === 'f-quality-allow-failed') {
-    const fd = ensureFilterDraft('global');
-    applyQualityPresetToDraft(fd, 'clean-moderate', { allowFailed: control.checked });
+  if (fieldName === 'line-promote-front' && (panel?.type === 'line' || panel?.type === 'binding')) {
+    panel.promoteFront = Boolean(control.checked);
     render();
     return;
   }
@@ -6565,9 +7090,9 @@ root.addEventListener('change', event => {
       overlayExtractReport = extracted.summary;
       outputTab = 'multi';
       multiOutputTab = 'overlay';
-      notice = extracted.summary.empty
+      setNotice(extracted.summary.empty
         ? `已比对「${uploaded.name}」，未发现与主模板不同的平台参数。`
-        : `已从「${uploaded.name}」自动提取 ${Object.keys(extracted.overlay).length} 项平台覆写差异（节点与分流规则已自动跳过，主模板未改动）。`;
+        : `已从「${uploaded.name}」自动提取 ${Object.keys(extracted.overlay).length} 项平台覆写差异（节点与分流规则已自动跳过，主模板未改动）。`, 'good');
     });
     return;
   }
@@ -6610,7 +7135,7 @@ root.addEventListener('change', event => {
     const g = data.byKey.get(groupKey);
     if (g && g.role !== control.value) {
       if (control.value === 'front' && hasDerivedMember(data, g.name)) {
-        notice = '前置专用组不能包含链式线路。请先从该组移除链式线路，再调整用途。';
+        setNotice('前置专用组不能包含链式线路。请先从该组移除链式线路，再调整用途。', 'error');
         return render();
       }
       const affected = control.value === 'front' ? normalGroupsReferencing(data, g.name) : [];
@@ -6642,7 +7167,10 @@ root.addEventListener('change', event => {
       const next = changePolicy(project, (_p, settings) => {
         (settings.nodeRoles ??= {})[n.id] = control.value;
       });
-      commitEdit(next, { title: '修改节点用途', target: named(n), detail: roles[control.value] });
+      commitEdit(next, { title: '修改节点用途', target: named(n), detail: roles[control.value] },
+        control.value === 'landing' && n.reason === 'GLOBAL_FILTER'
+          ? `已将「${named(n)}」设为仅作为落地。可先创建线路，通过全局筛选后自动恢复输出。`
+          : undefined);
     }
     return;
   }
@@ -6652,31 +7180,15 @@ root.addEventListener('change', event => {
     const stem = review.options.label.slice(0, 235) + ' · 节点';
     let sourceId = stem;
     for (let index = 2; Object.hasOwn(project.sources, sourceId); index++) sourceId = `${stem} ${index}`;
-    const options = { ...review.options, extractedSource: extracted ? sourceId : undefined };
-    void handle(async () => {
-      busy = true;
-      render();
-      try {
-        const plan = await planTemplateImport(project, review.raw, options);
-        if (panel === review) Object.assign(review, { plan, options, extracted });
-      } finally { busy = false; }
-    });
+    void handle(() => updateReview(review, { ...review.options, members: undefined, extractedSource: extracted ? sourceId : undefined }));
     return;
   }
   if (fieldName === 'templateMap' && panel?.type === 'template-review') {
     const review = panel;
-    void handle(async () => {
-      busy = true;
-      render();
-      try {
-        const groupMappings = { ...(review.options.groupMappings ?? {}) };
-        if (control.value) groupMappings[control.dataset.name] = control.value;
-        else delete groupMappings[control.dataset.name];
-        const options = { ...review.options, groupMappings };
-        const plan = await planTemplateImport(project, review.raw, options);
-        if (panel === review) Object.assign(review, { options, plan });
-      } finally { busy = false; }
-    });
+    const groupMappings = { ...review.options.groupMappings };
+    if (control.value) groupMappings[control.dataset.name] = control.value;
+    else delete groupMappings[control.dataset.name];
+    void handle(() => updateReview(review, { ...review.options, members: undefined, groupMappings }));
     return;
   }
   if (assignGroup && panel?.type === 'line-assign') {
@@ -6706,11 +7218,17 @@ root.addEventListener('change', event => {
     const target = data.byKey.get(gKey);
     const item = data.byKey.get(rKey);
     if (target?.kind !== 'group' || !item || target.dynamic || memberIdentityLimit(item) ||
-        (item.kind === 'line' && !item.active)) return render();
+        (item.kind === 'line' && !item.active && !isAssignablePausedLine(item))) return render();
     matrix.error = control.checked ? memberRestriction(data, target, item) : '';
-    if (!matrix.error && control.checked !== isGroupMember(target, item)) {
+    if (!matrix.error && control.checked !== isMatrixMember(matrix.next, target, item)) {
       const isAuto = Boolean(item.id && target.automatic.includes(item.id));
       matrix.next = adjustMember(matrix.next, target, item, control.checked ? 'add' : (isAuto ? 'remove' : 'restore'));
+      // A check followed by an uncheck within one matrix edit is not a configuration.
+      const pending = matrix.next.policy.workbench.pendingImport ?? [];
+      if (!control.checked && target.members.length === 1 && !pending.includes(target.name) &&
+          matrix.base.policy.workbench?.pendingImport?.includes(target.name)) {
+        matrix.next.policy.workbench.pendingImport = [...pending, target.name];
+      }
     }
   } else if (control instanceof HTMLSelectElement) {
     if (fieldName === 'mobilegroup') { groupKey = control.value; memberQuery = ''; memberTab = 'all'; }
@@ -6735,7 +7253,8 @@ root.addEventListener('change', event => {
       const fd = ensureFilterDraft(scope);
       const tree = activeConditionTree(fd);
       const mapped = prefix === 'f-logic' ? 'logic' : prefix === 'f-field' ? 'field' : 'operation';
-      updateCondition(tree, `${mapped}:${path}`, control.value);
+      updateCondition(tree, `${mapped}:${path}`, control.value, scope === 'global');
+      if (prefix === 'f-op') fd.comboOpen = '';
       if (prefix === 'f-field') {
         fd.treeInputs[path] = '';
         const isChoiceField = !['name', 'riskScore', 'multiplier'].includes(control.value);
@@ -6846,14 +7365,21 @@ root.addEventListener('input', event => {
     const reveal = control.parentElement.querySelector('.sec-eye-btn');
     if (reveal) {
       reveal.hidden = !value;
+      const preview = control.closest('.field').querySelector('[data-sec-preview]');
+      if (!preview.hidden) {
+        const meta = preview.querySelector('[data-sec-preview-meta]');
+        if (meta) meta.textContent = formatSecPreviewMeta(value);
+        preview.querySelector('code').textContent = value;
+      }
       if (!value) {
         delete panel.revealed[provId + ':' + key];
-        control.type = 'password';
-        reveal.textContent = '显示';
-        reveal.title = '显示本次输入';
+        preview.hidden = true;
+        reveal.textContent = '核对';
+        reveal.setAttribute('aria-expanded', 'false');
       }
     }
     if (value.trim()) delete panel.cleared[provId];
+    control.closest('[data-sec-provider]').querySelector('[data-sec-check]').textContent = apiInputCheck(panel, engineStudio.binding, provId);
     panel.error = '';
     const saveBtn = root.querySelector('button[data-act="sec-save"]');
     if (saveBtn) saveBtn.disabled = Boolean(panel.saving || busy || !hasApiSecretsPendingChanges(panel));
@@ -6974,7 +7500,6 @@ root.addEventListener('keydown', event => {
           fd.treeInputs[path] = '';
           fd.lastRemoved = null;
           fd.comboOpen = '';
-          fd.justSelected = true;
           pendingFocusField = `f-tentry:${comboKey}`;
           render();
         }
@@ -7036,7 +7561,11 @@ document.addEventListener('keydown', event => {
       if (focusedHelp) document.activeElement.blur();
       return;
     }
-    if (panel) { event.preventDefault(); close(); }
+    if (panel) {
+      event.preventDefault();
+      if (panel.type === 'api-secrets' && panel.saving) handleBackdropClick();
+      else close();
+    }
     return;
   }
   if (panel && event.key === 'Tab') {
@@ -7054,7 +7583,8 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('beforeunload', event => {
   if (autoDraftTimer) void persistAutoLocalDraft();
-  if (dirty() || stagedReasons().length || needsPair()) {
+  const opActive = Boolean((panel?.type === 'api-secrets' && panel.saving) || activeOpsDraft()?.saving || activeOpsDraft()?.upgradeApplying);
+  if (dirty() || stagedReasons().length || needsPair() || opActive) {
     event.preventDefault();
     event.returnValue = '';
   }

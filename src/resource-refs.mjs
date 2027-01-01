@@ -1,3 +1,4 @@
+import { effectiveGlobalRule, frontGlobalRule } from './quality-filter.mjs';
 import { connectionMode, effectiveNodeId, resourceInputs } from './resources.mjs';
 import { workbenchRule } from './workbench.mjs';
 
@@ -238,8 +239,9 @@ export function previewConnectionMigration(policy, snapshot) {
   const conflicts = [];
   const conflict = (code, entities, links) => conflicts.push({ code, entities, links });
   const entries = new Map();
-  const globalRule = workbenchRule(workbench.globalRule, () => {}, 'workbench.globalRule');
-  const effective = new Map(resourceInputs(snapshot.nodes, next, undefined, globalRule).filter(node => node?.id).map(node => [node.id, node]));
+  const globalRule = workbenchRule(effectiveGlobalRule(workbench), () => {}, 'workbench.globalRule');
+  const frontRule = workbenchRule(frontGlobalRule(workbench), () => {}, 'workbench.globalRule');
+  const effective = new Map(resourceInputs(snapshot.nodes, next, undefined, globalRule, frontRule).filter(node => node?.id).map(node => [node.id, node]));
   for (const row of snapshot.nodes) {
     const old = scoped ? row.resourceId ?? (row.sourceId ? null : row.id) : row.id;
     if (!old) continue;

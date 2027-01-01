@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 2,
+  "profileId": "proxyflow",
+  "identityVersion": "native-sha256-v1",
+  "revision": 1,
+  "groups": {
+    "国外流量": {
+      "mode": "auto",
+      "match": { "anyOf": [] },
+      "emptyAction": "reject"
+    },
+    "国内流量": {
+      "mode": "auto",
+      "match": { "anyOf": [] },
+      "emptyAction": "reject"
+    },
+    "漏网之鱼": {
+      "mode": "auto",
+      "match": { "anyOf": [] },
+      "emptyAction": "reject"
+    }
+  },
+  "workbench": {
+    "contract": "explicit-members-v1",
+    "resourceIdentity": "connection-v1",
+    "memberships": {
+      "国外流量": {
+        "rule": { "op": "and", "items": [] },
+        "autoOrder": "name"
+      },
+      "国内流量": {
+        "fixed": ["DIRECT"],
+        "order": ["DIRECT"],
+        "rule": { "op": "and", "items": [] },
+        "autoOrder": "name"
+      },
+      "漏网之鱼": {
+        "rule": { "op": "and", "items": [] },
+        "autoOrder": "name"
+      }
+    },
+    "engine": {
+      "enableIPLens": false,
+      "iplens": { "queryStrategy": "eco" },
+      "enableNodeForm": true
+    }
+  }
+}

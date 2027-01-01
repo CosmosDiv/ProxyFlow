@@ -14,13 +14,15 @@ const destination = join(root, 'dist');
 const prefix = `ProxyFlow-${version}${release ? '' : '-candidate'}`;
 const stage = await mkdtemp(join(destination, '.package-'));
 const folder = join(stage, prefix);
-const artifacts = ['dist/install.html', 'dist/policy.js', 'dist/entry.js', 'dist/editor.html', 'dist/THIRD-PARTY-NOTICES.txt',
+const artifacts = ['dist/install.html', 'dist/ProxyFlow-Install.json', 'dist/ProxyFlow-Offline.pfpack', 'dist/policy.js', 'dist/entry.js', 'dist/editor.html', 'dist/THIRD-PARTY-NOTICES.txt',
   'dist/host-editor.js', 'dist/rename.js', 'dist/quality-reference.js',
   'dist/nodeform.js', 'dist/iplens.js', 'dist/proxyflow-pipeline.js', 'dist/release-manifest.json'];
 const sources = [
   '.github/workflows/verify.yml', '.github/workflows/release.yml', '.gitignore',
   'README.md', 'PUBLISH.md', 'RELEASE-NOTES.md', 'NOTICE.md', 'package.json', 'package-lock.json',
-  'src/install/index.html', 'scripts/check-install.mjs',
+  'src/install/index.html', 'src/install/initial.mjs', 'src/install/mini.yaml', 'src/install/mini.policy.json', 'src/install/YYDS-LICENSE.txt',
+  'src/install/quick.html', 'src/install/quick.mjs', 'src/install/host.js',
+  'scripts/check-install.mjs', 'scripts/check-quick-install.mjs',
   'examples/base.yaml', 'examples/native.yaml', 'examples/policy.json', 'examples/workbench-policy.json',
   'examples/standard-base.yaml', 'examples/standard-policy.json',
   'examples/practice-a.yaml', 'examples/practice-b.yaml', 'examples/practice-c.yaml',
@@ -31,20 +33,20 @@ const sources = [
   'scripts/deploy-substore.mjs', 'scripts/generate-validator.mjs', 'scripts/package.mjs',
   'scripts/test-chain.mjs', 'scripts/test-front-empty-reject.mjs', 'scripts/test-integration.mjs', 'scripts/test-standardization.mjs', 'scripts/test-protocol-chain.mjs',
   'scripts/test-iplens-recovery.mjs', 'scripts/test-validation-kernel.mjs', 'scripts/verify-ci.sh', 'scripts/verify-raw-keys-045d.mjs',
-  'src/compile.mjs', 'src/conditions.mjs', 'src/data.mjs', 'src/engine-operator.mjs', 'src/identity.mjs', 'src/mihomo.mjs', 'src/notify.mjs', 'src/outbounds.mjs', 'src/references.mjs', 'src/release.mjs',
-  'src/selectors.mjs', 'src/sort.mjs', 'src/substore.mjs', 'src/upgrade.mjs', 'src/workbench.mjs', 'src/resources.mjs', 'src/resource-refs.mjs', 'src/snapshots.mjs',
+  'src/compile.mjs', 'src/conditions.mjs', 'src/quality-filter.mjs', 'src/data.mjs', 'src/engine-operator.mjs', 'src/identity.mjs', 'src/mihomo.mjs', 'src/notify.mjs', 'src/outbounds.mjs', 'src/references.mjs', 'src/release.mjs',
+  'src/selectors.mjs', 'src/sort.mjs', 'src/substore.mjs', 'src/upgrade.mjs', 'src/rollback.mjs', 'src/workbench.mjs', 'src/resources.mjs', 'src/resource-refs.mjs', 'src/snapshots.mjs',
   'src/standard.mjs', 'src/platform-overlay.mjs', 'src/portable-template.mjs',
   'src/quality.mjs', 'src/quality-path.mjs', 'src/quality-reference.mjs', 'src/rename.mjs',
   'src/nodeform/dictionaries.mjs', 'src/nodeform/schema.mjs', 'src/nodeform/parser.mjs', 'src/nodeform/formatter.mjs', 'src/nodeform/engine.mjs', 'src/nodeform/substore-entry.mjs',
-  'src/iplens/secrets.mjs', 'src/iplens/contract.mjs', 'src/iplens/schema.mjs', 'src/iplens/parser.mjs', 'src/iplens/aggregate.mjs', 'src/iplens/policy.mjs', 'src/iplens/cache.mjs', 'src/iplens/adapters.mjs', 'src/iplens/engine.mjs', 'src/iplens/substore-entry.mjs',
-  'src/pipeline/index.mjs', 'src/pipeline/substore-entry.mjs',
+  'src/iplens/secrets.mjs', 'src/iplens/contract.mjs', 'src/iplens/schema.mjs', 'src/iplens/parser.mjs', 'src/iplens/aggregate.mjs', 'src/iplens/policy.mjs', 'src/iplens/cache.mjs', 'src/iplens/adapters.mjs', 'src/iplens/api-check.mjs', 'src/iplens/engine.mjs', 'src/iplens/substore-entry.mjs',
+  'src/run-progress.mjs', 'src/pipeline/index.mjs', 'src/pipeline/substore-entry.mjs',
   'src/editor/substore.mjs', 'src/editor/host.js', 'src/editor/editor.mjs', 'src/editor/engine-studio.mjs', 'src/editor/ops-center.mjs', 'src/editor/index.html', 'src/editor/migrate.mjs', 'src/editor/rebind.mjs', 'src/editor/style.css',
   'src/editor/actions.mjs', 'src/editor/draw.mjs', 'src/editor/filter.mjs', 'src/editor/persistence.mjs', 'src/editor/project.mjs',
-  'src/editor/changes.mjs', 'src/editor/feedback.mjs', 'src/editor/history.mjs', 'src/editor/local-state.mjs', 'src/editor/output.mjs', 'src/editor/standard-import.mjs', 'src/editor/terms.mjs', 'src/editor/usage.mjs',
+  'src/editor/changes.mjs', 'src/editor/feedback.mjs', 'src/editor/history.mjs', 'src/editor/local-state.mjs', 'src/editor/output.mjs', 'src/editor/standard-import.mjs', 'src/editor/template-review.mjs', 'src/editor/terms.mjs', 'src/editor/usage.mjs',
   'test/audit-021.test.mjs', 'test/core.test.mjs', 'test/empty-group-contract.test.mjs', 'test/experience.test.mjs', 'test/history-and-ui-045c.test.mjs', 'test/maturity.test.mjs', 'test/quality.test.mjs',
   'test/substore.test.mjs', 'test/workbench.test.mjs', 'test/standard.test.mjs', 'test/reliability.test.mjs',
   'test/pinned-and-portable-template.test.mjs', 'test/provider-and-multi-output.test.mjs',
-  'test/validation-ownership.test.mjs', 'test/local-state.test.mjs', 'test/pair-workflow.test.mjs', 'test/lifecycle-identity-046a.test.mjs', 'test/usage-and-assignment-046b.test.mjs', 'test/front-members-046c.test.mjs', 'test/template-migration-046c.test.mjs', 'test/nodeform.test.mjs', 'test/iplens.test.mjs', 'test/pipeline-joint.test.mjs', 'test/ux-and-resilience-051.test.mjs', 'test/release-and-link-mode.test.mjs',
+  'test/validation-ownership.test.mjs', 'test/local-state.test.mjs', 'test/pair-workflow.test.mjs', 'test/lifecycle-identity-046a.test.mjs', 'test/usage-and-assignment-046b.test.mjs', 'test/front-members-046c.test.mjs', 'test/template-migration-046c.test.mjs', 'test/template-intent.test.mjs', 'test/nodeform.test.mjs', 'test/iplens.test.mjs', 'test/pipeline-joint.test.mjs', 'test/ux-and-resilience-051.test.mjs', 'test/release-and-link-mode.test.mjs',
 ];
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const epoch = new Date(0);
@@ -85,9 +87,12 @@ try {
   // Keep local history, development records and all unlisted dist entries out of both ZIPs.
   const common = ['README.md', 'NOTICE.md', 'PUBLISH.md', 'RELEASE-NOTES.md', ...(license ? ['LICENSE'] : [])];
   const install = Object.fromEntries(common.map(name => [name, name]));
-  install['开始安装.html'] = 'dist/install.html';
+  install['YYDS-LICENSE.txt'] = 'src/install/YYDS-LICENSE.txt';
+  install['ProxyFlow-Offline.pfpack'] = 'dist/ProxyFlow-Offline.pfpack';
+  install['手动安装.html'] = 'dist/install.html';
+  install['ProxyFlow-Install.json'] = 'dist/ProxyFlow-Install.json';
   for (const name of artifacts) {
-    if (!['dist/install.html', 'dist/rename.js', 'dist/quality-reference.js'].includes(name)) {
+    if (!['dist/install.html', 'dist/ProxyFlow-Install.json', 'dist/ProxyFlow-Offline.pfpack', 'dist/rename.js', 'dist/quality-reference.js'].includes(name)) {
       install[name.replace('dist/', 'runtime/')] = name;
     }
   }

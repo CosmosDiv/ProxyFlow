@@ -1,3 +1,4 @@
+import { legacyQualityPresetId, qualityClause, qualityOptions } from '../quality-filter.mjs';
 import { extractStructuredTokens } from '../conditions.mjs';
 import { REGION_ALPHA2_TO_CANONICAL } from '../nodeform/dictionaries.mjs';
 import { button as b, esc, select } from './draw.mjs';
@@ -7,7 +8,7 @@ const nameOps = [
   ['not-regex', '正则不匹配'], ['equals', '完全相同'], ['not-equals', '不完全相同'],
 ];
 const sourceOps = [['equals', '是 / 包含任一'], ['not-equals', '不是 / 排除']];
-const scoreOps = [['lte', '小于等于 (≤)'], ['gte', '大于等于 (≥)']];
+const scoreOps = [['lte', '小于等于（≤）'], ['gte', '大于等于（≥）']];
 const modes = [['words', '关键词'], ['regex', '正则']];
 const term = (field, op, values) => ({ field, op, values });
 
@@ -23,12 +24,12 @@ const FIELD_OPTIONS = [
   ['native', '原生 / 广播 IP'],
   ['dualIsp', '双 ISP 属性'],
   ['riskFlag', '风险信号'],
-  ['riskScore', '风险评分 (0-100)'],
+  ['riskScore', '风险评分（0–100）'],
   ['status', '检测状态'],
   ['asn', 'ASN'],
   ['isp', '运营商'],
   ['protocol', '协议'],
-  ['vendor', '托管商/供应商'],
+  ['vendor', '托管商 / 供应商'],
 ];
 
 export const QUICK_CONDITION_PRESETS = Object.freeze([
@@ -107,10 +108,10 @@ const ENUM_VALUE_CHOICES = {
     ['high_risk', '🔴 高风险'],
   ],
   ipType: [
-    ['residential', 'Residential（家宽/住宅）'],
-    ['mobile', 'Mobile（移动网络）'],
-    ['datacenter', 'Datacenter（机房/数据中心）'],
-    ['other', 'Other（其他）'],
+    ['residential', '住宅 / 家宽（Residential）'],
+    ['mobile', '移动网络（Mobile）'],
+    ['datacenter', '机房（Datacenter）'],
+    ['other', '其他（Other）'],
   ],
   native: [
     ['yes', '原生 IP（注册地与实测一致）'],
@@ -122,23 +123,23 @@ const ENUM_VALUE_CHOICES = {
   ],
   riskFlag: [
     ['tor', 'Tor（洋葱网络）'],
-    ['abuse', 'Abuse（滥用记录）'],
-    ['spam', 'Spam（邮件垃圾）'],
-    ['bot', 'Bot（僵尸网络）'],
-    ['attacker', 'Attacker（攻击源）'],
-    ['threat', 'Threat（威胁情报）'],
-    ['proxy', 'Proxy（开放代理）'],
+    ['abuse', '滥用记录（Abuse）'],
+    ['spam', '垃圾邮件源（Spam）'],
+    ['bot', '恶意机器人（Bot）'],
+    ['attacker', '攻击源（Attacker）'],
+    ['threat', '威胁情报（Threat）'],
+    ['proxy', '公开代理（Proxy）'],
     ['vpn', 'VPN'],
-    ['residential_proxy', 'Residential Proxy（住宅代理池）'],
-    ['hosting', 'Hosting（机房托管）'],
-    ['crawler', 'Crawler（爬虫）'],
+    ['residential_proxy', '住宅代理池（Residential Proxy）'],
+    ['hosting', '机房托管（Hosting）'],
+    ['crawler', '爬虫（Crawler）'],
   ],
 };
 
 const FIELD_PLACEHOLDERS = {
   name: '输入关键词，按 Enter 添加…',
   multiplier: '输入倍率数值，如 1 或 0.5，按 Enter 添加',
-  riskScore: '输入 0-100 分值，如 35 或 60，按 Enter 添加',
+  riskScore: '请输入 0–100 的分数，按 Enter 添加',
 };
 
 const COMBO_PLACEHOLDERS = {
@@ -173,102 +174,99 @@ function defaultOpForField(field) {
 export const GLOBAL_QUALITY_PRESETS = Object.freeze([
   {
     id: 'none',
-    label: '不排除',
+    label: '不按质量筛选',
     badge: '',
-    desc: '保留全部节点（仅自动排除订阅公告）',
+    desc: '只看报告，不因 IP 评级排除节点',
     clause: null,
   },
   {
+    id: 'known-risk',
+    label: '仅排除已知高风险',
+    badge: '轻量',
+    desc: '保留未评级、检测失败和免测节点',
+    clause: qualityClause('exclude-high-risk', { allowUnknown: true, allowFailed: true }),
+  },
+  {
     id: 'exclude-high-risk',
-    label: '排除高风险',
+    label: '排除高风险和未评级',
     badge: '推荐',
-    desc: '排除 🔴 高风险 节点，免测与未检测节点保留',
-    clause: {
-      op: 'or',
-      items: [
-        { field: 'grade', op: 'not-equals', values: ['high_risk'] },
-        { field: 'grade', op: 'equals', values: ['unknown'] },
-      ],
-    },
+    desc: '保留纯净、正常、存疑和免测节点。排除检测失败的节点',
+    clause: qualityClause('exclude-high-risk'),
   },
   {
     id: 'clean-moderate',
     label: '只保留纯净和正常',
     badge: '严格',
-    desc: '仅保留 🟢 纯净、🔵 正常 与 🛡 免测 节点',
-    clause: {
-      op: 'or',
-      items: [
-        { field: 'grade', op: 'equals', values: ['clean', 'moderate'] },
-        { field: 'status', op: 'equals', values: ['exempt'] },
-      ],
-    },
+    desc: '保留纯净、正常和免测节点',
+    clause: qualityClause('clean-moderate'),
   },
 ]);
 
-const CLEAN_MODERATE_ALLOW_FAILED_CLAUSE = Object.freeze({
-  op: 'or',
-  items: [
-    { field: 'grade', op: 'equals', values: ['clean', 'moderate'] },
-    { field: 'status', op: 'equals', values: ['exempt', 'failed'] },
-  ],
-});
-const CLEAN_MODERATE_ALLOW_FAILED_JSON = JSON.stringify(CLEAN_MODERATE_ALLOW_FAILED_CLAUSE);
-
-const QUALITY_CLAUSE_JSON = Object.fromEntries(
-  GLOBAL_QUALITY_PRESETS.filter(p => p.clause).map(p => [p.id, JSON.stringify(p.clause)])
-);
+// Keep old trees byte-for-byte until the user changes a quality setting.
+const legacyWithFailures = JSON.stringify({ op: 'or', items: [
+  term('grade', 'equals', ['clean', 'moderate']), term('status', 'equals', ['exempt', 'failed']),
+] });
 
 export function matchQualityPresetClause(node) {
-  if (!node || typeof node !== 'object') return null;
-  const serialized = JSON.stringify(node);
-  if (serialized === CLEAN_MODERATE_ALLOW_FAILED_JSON) return 'clean-moderate';
-  for (const [id, json] of Object.entries(QUALITY_CLAUSE_JSON)) {
-    if (serialized === json) return id;
-  }
-  return null;
+  if (node?.op !== 'or') return null;
+  const current = qualityOptions(node);
+  if (current) return current.id;
+  return legacyQualityPresetId(node);
+}
+
+function presetIn(tree) {
+  if (matchQualityPresetClause(tree)) return tree;
+  if (tree?.op === 'and') return tree.items.find(matchQualityPresetClause);
+}
+
+export function retentionOptions(tree) {
+  const clause = presetIn(tree);
+  const current = qualityOptions(clause);
+  if (current) return current;
+  // Older presets implicitly retained unmeasured nodes except in strict mode.
+  const permissive = matchQualityPresetClause(clause) !== 'clean-moderate';
+  return { id: matchQualityPresetClause(clause) || 'none', allowExempt: true, allowUnknown: permissive,
+    allowFailed: permissive || JSON.stringify(clause) === legacyWithFailures };
 }
 
 export function detectQualityAllowFailed(tree) {
-  if (!tree || typeof tree !== 'object') return false;
-  if (JSON.stringify(tree) === CLEAN_MODERATE_ALLOW_FAILED_JSON) return true;
-  if (tree.op === 'and' && Array.isArray(tree.items)) {
-    return tree.items.some(item => JSON.stringify(item) === CLEAN_MODERATE_ALLOW_FAILED_JSON);
-  }
-  return false;
+  return retentionOptions(tree).allowFailed;
 }
 
 export function detectQualityPreset(tree) {
-  if (!tree) return 'none';
-  const direct = matchQualityPresetClause(tree);
-  if (direct) return direct;
-  if (tree.op === 'and' && Array.isArray(tree.items)) {
-    const matched = tree.items.map(matchQualityPresetClause).filter(Boolean);
-    if (matched.length === 1) return matched[0];
+  if (!presetIn(tree)) return 'none';
+  const opts = retentionOptions(tree);
+  if (opts.allowExempt) {
+    if (opts.id === 'exclude-high-risk' && opts.allowUnknown && opts.allowFailed) return 'known-risk';
+    if (opts.id === 'exclude-high-risk' && !opts.allowUnknown && !opts.allowFailed) return 'exclude-high-risk';
+    if (opts.id === 'clean-moderate' && !opts.allowUnknown && !opts.allowFailed) return 'clean-moderate';
   }
-  return 'none';
+  return 'custom';
 }
 
-export function applyQualityPresetToDraft(draft, presetId, { allowFailed } = {}) {
+export function qualityFilterSummary(tree) {
+  const preset = presetIn(tree);
+  if (preset) return describeRule(preset);
+  return tree && (tree.op !== 'and' || tree.items.length)
+    ? '未启用质量预设，自定义条件仍会生效'
+    : '仅查看检测结果，未按 IP 质量筛选';
+}
+
+export function applyQualityPresetToDraft(draft, presetId, options) {
   const spec = GLOBAL_QUALITY_PRESETS.find(p => p.id === presetId) || GLOBAL_QUALITY_PRESETS[0];
-  const nextAllowFailed = spec.id === 'clean-moderate'
-    ? (typeof allowFailed === 'boolean' ? allowFailed : (draft.qualityPreset === 'clean-moderate' ? Boolean(draft.qualityAllowFailed) : false))
-    : false;
+  const tree = filterTree(draft);
+  // Selecting a card restores its defaults. A checkbox edits just that exception.
+  const targetClause = options
+    ? qualityClause(spec.id === 'known-risk' ? 'exclude-high-risk' : spec.id, { ...retentionOptions(tree), ...options })
+    : structuredClone(spec.clause);
   draft.qualityPreset = spec.id;
-  draft.qualityAllowFailed = nextAllowFailed;
-  const targetClause = spec.id === 'clean-moderate' && nextAllowFailed
-    ? CLEAN_MODERATE_ALLOW_FAILED_CLAUSE
-    : spec.clause;
+  draft.qualityClause = targetClause;
+  draft.qualityAllowFailed = detectQualityAllowFailed(targetClause);
   const updateTree = root => {
-    if (!root) return targetClause ? { op: 'and', items: [structuredClone(targetClause)] } : { op: 'and', items: [] };
-    if (matchQualityPresetClause(root)) {
-      return targetClause ? { op: 'and', items: [structuredClone(targetClause)] } : { op: 'and', items: [] };
-    }
-    const base = root.op === 'and' && Array.isArray(root.items)
-      ? { op: 'and', items: root.items.filter(item => !matchQualityPresetClause(item)) }
-      : { op: 'and', items: [root] };
-    if (targetClause) base.items.push(structuredClone(targetClause));
-    return base;
+    const items = root.op === 'and' ? [...root.items] : [root];
+    const index = items.findIndex(matchQualityPresetClause);
+    items.splice(index < 0 ? items.length : index, index < 0 ? 0 : 1, ...(targetClause ? [targetClause] : []));
+    return { op: 'and', items };
   };
   if (draft.advanced && draft.advTree) {
     draft.advTree = updateTree(draft.advTree);
@@ -280,7 +278,7 @@ export function applyQualityPresetToDraft(draft, presetId, { allowFailed } = {})
 
 function formatFieldValue(field, value, sources = []) {
   if (field === 'source') return sources.find(([id]) => id === value)?.[1] ?? value;
-  if (field === 'grade' && value === 'unknown') return '⚪ 证据不足';
+  if (field === 'grade' && value === 'unknown') return '⚪ 未评级';
   if (field === 'grade' && value === 'exempt') return '🛡 免测';
   if (value === 'unknown' && field !== 'name') return '未知';
   if (field === 'multiplier') return value + 'x';
@@ -296,7 +294,8 @@ export function openFilter(tree, group, legacy, parent) {
     legacy,
     parent,
     qualityPreset: 'none',
-    qualityAllowFailed: false,
+    qualityClause: null,
+    qualityAllowFailed: detectQualityAllowFailed(tree),
     include: [],
     exclude: [],
     includeMode: 'words',
@@ -312,21 +311,21 @@ export function openFilter(tree, group, legacy, parent) {
   if (!tree) return draft;
   const directQuality = matchQualityPresetClause(tree);
   if (directQuality) {
-    return { ...draft, qualityPreset: directQuality, qualityAllowFailed: detectQualityAllowFailed(tree), originalRule: structuredClone(tree) };
+    return { ...draft, qualityPreset: directQuality, qualityClause: tree, originalRule: structuredClone(tree) };
   }
   const source = tree.items?.find(item => item.field === 'source' && item.op === 'equals');
   const inc = tree.items?.find(item => item.field === 'name' && ['contains', 'regex'].includes(item.op));
   const exc = tree.items?.find(item => item.field === 'name' && ['not-contains', 'not-regex'].includes(item.op));
   const qualityItem = tree.items?.find(item => matchQualityPresetClause(item));
   const qualityPreset = qualityItem ? matchQualityPresetClause(qualityItem) : 'none';
-  const qualityAllowFailed = qualityItem ? detectQualityAllowFailed(qualityItem) : false;
+  const qualityClause = qualityItem ?? null;
   if (tree.op !== 'and' || tree.items.length !== [source, inc, exc, qualityItem].filter(Boolean).length) {
-    return { ...draft, qualityPreset, qualityAllowFailed, tree: structuredClone(tree) };
+    return { ...draft, qualityPreset, qualityClause, tree: structuredClone(tree) };
   }
   const basic = {
     ...draft,
     qualityPreset,
-    qualityAllowFailed,
+    qualityClause,
     sourceMode: source ? 'selected' : 'all',
     sources: [...(source?.values ?? [])],
     include: [...(inc?.values ?? [])],
@@ -351,15 +350,12 @@ export function filterTree(draft) {
   }
   if (draft.tree) return draft.tree;
   if (draft.sourceMode === 'selected' && !draft.sources.length) throw new Error('E_FILTER_SOURCE');
-  const original = draft.originalRule?.items ?? (matchQualityPresetClause(draft.originalRule) ? [draft.originalRule] : []);
+  const original = matchQualityPresetClause(draft.originalRule) ? [draft.originalRule] : draft.originalRule?.items ?? [];
   const source = original.find(item => item.field === 'source');
   const sourceLeaf = draft.sourceMode !== 'selected' ? null : JSON.stringify(source?.values) === JSON.stringify(draft.sources)
     ? source : term('source', 'equals', draft.sources);
   const beforeQuality = original.find(item => matchQualityPresetClause(item));
-  const targetPreset = GLOBAL_QUALITY_PRESETS.find(p => p.id === (draft.qualityPreset || 'none'));
-  const targetClause = targetPreset?.id === 'clean-moderate' && draft.qualityAllowFailed
-    ? CLEAN_MODERATE_ALLOW_FAILED_CLAUSE
-    : targetPreset?.clause;
+  const targetClause = draft.qualityClause;
   const qualityLeaf = !targetClause
     ? null
     : (beforeQuality && JSON.stringify(beforeQuality) === JSON.stringify(targetClause) ? beforeQuality : structuredClone(targetClause));
@@ -404,7 +400,7 @@ export function toggleAdvancedFilter(draft) {
       rule = { op: 'and', items: [] };
     }
     draft.advRootLeaf = !rule.items;
-    draft.advTree = rule.items ? rule : { op: 'and', items: [rule] };
+    draft.advTree = rule.items && (draft.group || !matchQualityPresetClause(rule)) ? rule : { op: 'and', items: [rule] };
     draft.advanced = true;
     return;
   }
@@ -420,6 +416,8 @@ export function toggleAdvancedFilter(draft) {
         Object.assign(draft, {
           tree: undefined,
           qualityPreset: roundtrip.qualityPreset,
+          qualityClause: roundtrip.qualityClause,
+          qualityAllowFailed: roundtrip.qualityAllowFailed,
           sourceMode: roundtrip.sourceMode,
           sources: roundtrip.sources,
           include: roundtrip.include,
@@ -488,9 +486,12 @@ export function hasPendingEntryText(draft) {
 export function describeRule(tree, sources = []) {
   if (!tree) return '未启用 · 仅手动添加';
   const qualityId = matchQualityPresetClause(tree);
-  if (qualityId === 'exclude-high-risk') return 'IP 质量：排除高风险';
-  if (qualityId === 'clean-moderate') {
-    return detectQualityAllowFailed(tree) ? 'IP 质量：只保留纯净和正常（含免测与探测未通）' : 'IP 质量：只保留纯净和正常（含免测）';
+  if (qualityId) {
+    const opts = retentionOptions(tree);
+    if (detectQualityPreset(tree) === 'known-risk') return 'IP 质量：仅排除已知高风险' + (opts.allowExempt ? '' : '及免测节点');
+    const extras = [opts.allowExempt && '免测', opts.allowFailed && '探测未通', opts.allowUnknown && '未评级'].filter(Boolean);
+    const label = qualityId === 'none' ? '保留所有已评级节点' : GLOBAL_QUALITY_PRESETS.find(p => p.id === qualityId).label;
+    return 'IP 质量：' + label + (extras.length ? '（含' + extras.join('与') + '）' : '');
   }
   if (tree.items) return tree.items.length
     ? '(' + tree.items.map(item => describeRule(item, sources)).join(tree.op === 'and' ? ' 且 ' : ' 或 ') + ')'
@@ -586,7 +587,7 @@ function choicesForField(field, nodes, sources) {
       counts.set(value, (counts.get(value) ?? 0) + 1);
     }
   }
-  if (field !== 'riskFlag') choices.set('unknown', field === 'grade' ? '⚪ 证据不足' : '未知');
+  if (field !== 'riskFlag') choices.set('unknown', field === 'grade' ? '⚪ 未评级' : '未知');
   return [...choices].sort(([a], [b]) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0))
     .map(([key, label]) => [key, label, counts.get(key) ?? 0]);
 }
@@ -629,8 +630,8 @@ function unifiedTreeHTML(tree, scope, sources, treeInputs, nodes, { path = 'root
         }).join('')}
         ${!visibleEntries.length ? (isRoot
           ? `<div class="rule-empty small">${isGroup
-            ? '暂未添加筛选条件：默认匹配全部符合本组用途的节点。点击下方按钮快速添加地区、名称或属性条件。'
-            : '当前未添加额外条件。点击下方按钮可叠加地区、名称、来源等筛选条件。'}</div>`
+            ? '未设置条件，默认匹配所有符合本组用途的节点。可按地区、名称或属性缩小范围。'
+            : '还没有自定义条件。可按地区、名称或来源继续筛选。'}</div>`
           : '<div class="small pendingtext">空条件组：请添加条件或移除此条件组</div>') : ''}
       </div>
       ${isRoot ? `<div class="quick-add-bar" aria-label="快捷添加条件">
@@ -702,23 +703,22 @@ function unifiedTreeHTML(tree, scope, sources, treeInputs, nodes, { path = 'root
  * Eliminates the split between "basic text filter" and "advanced attribute filter" while
  * sharing the exact same underlying real condition tree and RE2JS / Core evaluation.
  */
-export function inlineFilterHTML({ scope, draft, sources, choicesFor = [], rows, summaryNote = '', error, impacts, diagnostics, isGroup = false }) {
+export function inlineFilterHTML({ scope, draft, sources, choicesFor = [], rows, summaryNote = '', error, impacts, diagnostics, isGroup = false, detectionEnabled = true }) {
   ensureUnifiedDraft(draft);
   const matching = rows.filter(row => !row.reason).length;
   const displayed = rows.filter(row => draft.show === 'all' || (draft.show === 'matched' ? !row.reason : row.reason));
   const treeInputs = draft.treeInputs ?? {};
   const activeTree = activeConditionTree(draft);
   const currentQualityPreset = detectQualityPreset(activeTree);
-  const currentAllowFailed = detectQualityAllowFailed(activeTree);
-  const hidePresetClause = !isGroup && currentQualityPreset !== 'none' && activeTree?.op === 'and';
+  const hidePresetClause = !isGroup && presetIn(activeTree) && activeTree?.op === 'and';
 
   const qualityPresetBlock = !isGroup ? `
     <div class="filter-block" data-testid="global-quality-presets">
       <div class="row between wrap">
-        <strong>按 IP 质量排除节点</strong>
-        <span class="small muted">IP 检测只负责打分，这里统一决定节点去留</span>
+        <strong>按出口 IP 质量排除节点</strong>
+        <span class="small muted">这些选项只筛选出口节点。「仅前置」节点仍需满足自定义条件。</span>
       </div>
-      <div class="choice-cards cols-3" role="radiogroup" aria-label="按 IP 质量排除节点">
+      <div class="choice-cards cols-4" role="radiogroup" aria-label="按出口 IP 质量排除节点">
         ${GLOBAL_QUALITY_PRESETS.map(preset => {
           const active = currentQualityPreset === preset.id;
           return `<div role="radio" tabindex="0" aria-checked="${active ? 'true' : 'false'}"
@@ -731,11 +731,10 @@ export function inlineFilterHTML({ scope, draft, sources, choicesFor = [], rows,
           </div>`;
         }).join('')}
       </div>
-      ${currentQualityPreset === 'clean-moderate' ? `<label class="toggle-wrap small quality-sub-opt" data-testid="strict-allow-failed-wrap">
-        <input type="checkbox" data-field="f-quality-allow-failed" ${currentAllowFailed ? 'checked' : ''}>
-        <span>同时保留「探测未通」节点</span>
-        <span class="muted">（默认关闭以严守纯净；国内中转限制海外探测时可按需开启）</span>
-      </label>` : ''}
+      ${currentQualityPreset === 'custom' && presetIn(activeTree) ? `<p class="small mt1">当前沿用旧版设置（${esc(describeRule(presetIn(activeTree)))}）。选择上方任一选项即可替换。</p>` : ''}
+      ${!detectionEnabled && presetIn(activeTree) ? `<p class="small mt1">${!qualityOptions(presetIn(activeTree))
+        ? 'IP 检测已关闭。旧版筛选仍按原规则执行，重新选择后将使用新设置。'
+        : 'IP 检测已关闭。以上质量条件已暂停，开启检测后生效。'} 自定义条件仍会执行。</p>` : ''}
     </div>` : '';
 
   const previewCard = `<div class="card">
@@ -762,10 +761,10 @@ export function inlineFilterHTML({ scope, draft, sources, choicesFor = [], rows,
 
   return `<div class="filter-layout">
     <div class="stack">
-      ${draft.legacy ? '<div class="path warn-banner">当前组使用旧版属性选择器。应用此处筛选后会替换为工作台条件树。</div>' : ''}
+      ${draft.legacy ? '<div class="path warn-banner">本组仍在使用旧版筛选规则。应用后，新条件会替换旧规则。</div>' : ''}
       ${qualityPresetBlock}
       <div class="filter-block">
-        ${!isGroup ? '<div class="row between wrap"><strong>自定义筛选条件</strong><span class="small muted">可自由组合地区、名称、来源、检测状态等任意维度</span></div>' : ''}
+        ${!isGroup ? '<div class="row between wrap"><strong>自定义筛选条件</strong><span class="small muted">可组合地区、名称、来源、检测状态等条件</span></div>' : ''}
         ${unifiedTreeHTML(activeTree, scope, sources, treeInputs, choicesFor, { isGroup, openCombo: draft.comboOpen || '', hidePresetClause })}
         ${lastUndo}
       </div>
@@ -780,9 +779,15 @@ export function getChoicesForField(field, nodes, sources) {
   return choicesForField(field, nodes, sources);
 }
 
-export function updateCondition(tree, field, value) {
+export function updateCondition(tree, field, value, global = false) {
   const [action, path, index] = field.split(':');
   const node = conditionAt(tree, path);
+  if (global && action === 'logic' && path === 'root' && value === 'or' && presetIn(tree)) {
+    // The visible selector controls only the custom conditions, never the hidden quality gate.
+    const preset = presetIn(tree);
+    tree.items = [preset, { op: 'or', items: tree.items.filter(item => item !== preset) }];
+    return;
+  }
   if (action === 'logic' || action === 'operation') node.op = value;
   if (action === 'field') Object.assign(node, { field: value, op: defaultOpForField(value), values: [] });
   if (action === 'value') node.values[Number(index ?? 0)] = value;

@@ -6,25 +6,25 @@ export const NOTIFY_MODES = Object.freeze([
     id: 'alerts',
     label: '仅异常与关键异动',
     badge: '推荐',
-    desc: '生成失败时重要提醒；链式线路暂停、节点骤降或空组兜底时提醒；日常正常更新零打扰。',
+    desc: '生成失败、链式线路暂停、节点大幅减少或策略组意外变空时提醒。正常生成时不通知。',
   }),
   Object.freeze({
     id: 'always',
     label: '每次更新都通知',
     badge: '',
-    desc: '正常更新以 iOS 静默卡片（passive）送达不响铃不亮屏；失败或异动时正常响铃提醒。',
+    desc: '正常生成时发送静默通知，失败或有异常变化时提醒。提示方式取决于系统设置。',
   }),
   Object.freeze({
     id: 'errors',
     label: '仅失败告警',
     badge: '',
-    desc: '只在订阅彻底阻断无法发布时提醒，忽略其余常规变动。',
+    desc: '只在生成订阅失败时提醒。',
   }),
   Object.freeze({
     id: 'off',
     label: '暂停推送',
     badge: '',
-    desc: '保留已加密的 Bark 地址，暂时不发送自动推送（仍可手动发测试通知）。',
+    desc: '保留已加密的 Bark 地址。暂停自动通知后，仍可手动发送测试通知。',
   }),
 ]);
 
@@ -73,16 +73,16 @@ export function maskBarkHost(raw) {
 
 const ERROR_EXPLANATIONS = Object.freeze({
   E_COLLECTION_READ: {
-    summary: '未能完整拉取全部机场订阅，已自动中止本次发布以防节点丢失。',
-    advice: '稍后在 Sub-Store 检查订阅状态，或给易超时的订阅链接末尾加上 #cacheKey=别名 启用乐观缓存。',
+    summary: '未能获取所有订阅来源，本次生成已停止。',
+    advice: '请在 Sub-Store 逐个预览订阅。若只是偶尔超时，可尝试乐观缓存。',
   },
   E_SOURCE_FILE: {
     summary: '未能读取所需的模板或编排方案文件，已中止本次发布。',
     advice: '请检查 Sub-Store 中的模板与方案文件是否完整存在。',
   },
   E_EMPTY_GROUP: {
-    summary: '有策略组未匹配到任何可用节点，已中止发布以防流量异常。',
-    advice: '打开 ProxyFlow 工作台检查该策略组的筛选条件或全局筛选排除范围。',
+    summary: '有不允许留空的策略组没有可用成员，已停止生成。',
+    advice: '请检查该组的成员、自动筛选条件和全局筛选。',
   },
   E_NO_ACCEPTED_NODES: {
     summary: '当前没有任何通过筛选的可用节点，已中止本次发布。',
@@ -101,12 +101,12 @@ const ERROR_EXPLANATIONS = Object.freeze({
     advice: '打开工作台「YAML 模板」检查语法与策略组定义。',
   },
   E_TEMPLATE_GROUP_BINDING: {
-    summary: '模板与方案的绑定关系不一致，已中止发布以防错配。',
-    advice: '打开工作台「工作区设置」完成模板与方案的成对保存。',
+    summary: '模板和方案不匹配，已停止生成。',
+    advice: '请在工作台核对模板和方案，再点「保存模板和方案」。',
   },
   E_POLICY_CONFLICT: {
     summary: '策略组存在冲突规则（如同时手动加入与排除同一节点），已中止发布。',
-    advice: '打开工作台「配置检查」按提示一键修复。',
+    advice: '请在工作台打开「配置检查」，按提示解决冲突。',
   },
   E_MIHOMO_INVALID: {
     summary: '生成的配置未通过 Mihomo 内核校验，已中止发布。',
@@ -117,10 +117,10 @@ const ERROR_EXPLANATIONS = Object.freeze({
 const PAUSE_REASON_ZH = Object.freeze({
   FRONT_MISSING: '前置节点未出现',
   FRONT_FILTERED: '前置节点已被全局筛选排除',
-  FRONT_REJECTED: '前置节点未通过上游准入',
+  FRONT_REJECTED: '前置节点已被来源排除',
   LANDING_MISSING: '落地节点未出现',
   LANDING_FILTERED: '落地节点已被全局筛选排除',
-  LANDING_REJECTED: '落地节点未通过上游准入',
+  LANDING_REJECTED: '落地节点已被来源排除',
 });
 
 export function parseErrorCode(err) {
@@ -186,9 +186,9 @@ export function buildGenerationNotification({
       severity: 'error',
       shouldSend: safeMode !== 'off',
       payload: {
-        title: 'ProxyFlow · 订阅更新失败',
-        subtitle: `${targetLabel} · 旧配置仍正常运行`,
-        body: `${info.summary}${codeTag}\n${detailLine}现状：Gist 与客户端仍沿用上一版可用配置，日常使用不受影响。\n建议：${info.advice}`,
+        title: 'ProxyFlow · 订阅生成失败',
+        subtitle: `${targetLabel} · 请核对上次发布的配置`,
+        body: `${info.summary}${codeTag}\n${detailLine}${info.advice}\n请核对客户端是否仍在使用旧配置。`,
         group: 'ProxyFlow',
         level: 'timeSensitive',
       },
@@ -199,6 +199,8 @@ export function buildGenerationNotification({
   const groups = Array.isArray(compiled?.groups) ? compiled.groups : [];
   const pausedLines = Array.isArray(compiled?.pausedLines) ? compiled.pausedLines : [];
   const emptyFallbackGroups = groups.filter(g => g?.emptyFallback);
+  const unexpectedEmptyGroups = emptyFallbackGroups.filter(g =>
+    g?.frontEmptyFallback || g?.emptyReason !== 'unconfigured');
   const alerts = [];
 
   if (pausedLines.length > 0) {
@@ -210,10 +212,10 @@ export function buildGenerationNotification({
     alerts.push(`• ${pausedLines.length} 条链式线路已暂停：${sample}${suffix}`);
   }
 
-  if (emptyFallbackGroups.length > 0) {
-    const names = emptyFallbackGroups.slice(0, 3).map(g => g.group).join('、');
-    const suffix = emptyFallbackGroups.length > 3 ? ` 等 ${emptyFallbackGroups.length} 个` : '';
-    alerts.push(`• ${emptyFallbackGroups.length} 个策略组暂无可用成员（已用 REJECT 兜底）：${names}${suffix}`);
+  if (unexpectedEmptyGroups.length > 0) {
+    const names = unexpectedEmptyGroups.slice(0, 3).map(g => g.group).join('、');
+    const suffix = unexpectedEmptyGroups.length > 3 ? ` 等 ${unexpectedEmptyGroups.length} 个` : '';
+    alerts.push(`• ${unexpectedEmptyGroups.length} 个策略组暂无可用成员（已用 REJECT 兜底）：${names}${suffix}`);
   }
 
   const prevCount = previousAcceptedCount(previousSnapshot);
@@ -239,16 +241,16 @@ export function buildGenerationNotification({
   if (alerts.length > 0) {
     const subtitleParts = [targetLabel, revLabel, `${stats.accepted} 可用`].filter(Boolean);
     const bodyLines = [
-      '本次订阅已生成就绪，但发现以下需关注的变动：',
+      '请留意以下变化',
       ...alerts,
       `概览：共 ${stats.total} 个节点（${stats.accepted} 可用${stats.globalExcluded ? ` / ${stats.globalExcluded} 全局排除` : ''}），${groups.length} 个策略组${sec ? `，耗时 ${sec}` : ''}。`,
-      '如需锁定特定前置或微调筛选规则，可打开工作台查看。',
+      '可在工作台查看相关线路和筛选条件。',
     ];
     return {
       severity: 'warn',
       shouldSend: safeMode === 'alerts' || safeMode === 'always',
       payload: {
-        title: 'ProxyFlow · 订阅已更新（需关注）',
+        title: 'ProxyFlow · 订阅已生成（需关注）',
         subtitle: subtitleParts.join(' · '),
         body: bodyLines.join('\n'),
         group: 'ProxyFlow',
@@ -261,13 +263,13 @@ export function buildGenerationNotification({
   const bodyLines = [
     `共 ${stats.total} 个节点（${stats.accepted} 可用${stats.globalExcluded ? ` / ${stats.globalExcluded} 全局排除` : ''}），${groups.length} 个策略组。`,
     ...(gradeParts.length ? [`质量分布：${gradeParts.join(' · ')}。`] : []),
-    `${sec ? `耗时 ${sec}，` : ''}配置已就绪，可安心使用。`,
+    `${sec ? `生成耗时 ${sec}。` : '请在客户端核对订阅。'}`,
   ];
   return {
     severity: 'info',
     shouldSend: safeMode === 'always',
     payload: {
-      title: 'ProxyFlow · 每日订阅已更新',
+      title: 'ProxyFlow · 订阅已生成',
       subtitle: subtitleParts.join(' · '),
       body: bodyLines.join('\n'),
       group: 'ProxyFlow',

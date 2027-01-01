@@ -1,3 +1,5 @@
+import { reputationEvidence } from '../iplens/policy.mjs';
+import { effectiveGlobalRule } from '../quality-filter.mjs';
 // ProxyFlow HTML Workbench — Unified Resource Engine (NodeForm & IPLens) & Visual Node IP Health Report
 // Single-page two-card UX bound directly to `policy.workbench.engine`, with unified 5-tier + exempt ratings,
 // visual SVG score gauge, exit IP privacy controls, and zero per-module export sprawl.
@@ -5,6 +7,7 @@ import {
   IPLENS_CONFIG_SCHEMA,
   IPLENS_QUERY_STRATEGIES,
   IPLENS_VERSION,
+  RISK_MODEL,
   combinedRiskDefaults,
   defaultIPLensConfigObject,
   parseIPLensConfig,
@@ -14,6 +17,7 @@ import {
   API_PROVIDER_BY_ID,
   API_PROVIDER_CATALOG,
   buildSecretsTemplateJson,
+  inspectSecretsStatus,
 } from '../iplens/secrets.mjs';
 import { previewNodeForm } from '../nodeform/engine.mjs';
 import { formatPlaceName, regionToFlag, regionToZh } from '../nodeform/dictionaries.mjs';
@@ -30,14 +34,14 @@ import {
   serializeNodeFormArgs,
 } from '../nodeform/schema.mjs';
 import { button as b, esc, renderDisplayNameHtml } from './draw.mjs';
-import { detectQualityPreset } from './filter.mjs';
+import { qualityFilterSummary } from './filter.mjs';
 
 export const GRADE_META = Object.freeze({
   clean: Object.freeze({ key: 'clean', dot: '🟢', label: '纯净', color: '#10b981', cls: 'clean', badgeCls: 'good' }),
   moderate: Object.freeze({ key: 'moderate', dot: '🔵', label: '正常', color: '#3b82f6', cls: 'moderate', badgeCls: 'info' }),
   elevated: Object.freeze({ key: 'elevated', dot: '🟠', label: '存疑', color: '#f59e0b', cls: 'elevated', badgeCls: 'warn' }),
   high_risk: Object.freeze({ key: 'high_risk', dot: '🔴', label: '高风险', color: '#ef4444', cls: 'high-risk', badgeCls: 'error' }),
-  unknown: Object.freeze({ key: 'unknown', dot: '⚪', label: '证据不足', color: '#94a3b8', cls: 'unknown', badgeCls: '' }),
+  unknown: Object.freeze({ key: 'unknown', dot: '⚪', label: '未评级', color: '#94a3b8', cls: 'unknown', badgeCls: '' }),
   exempt: Object.freeze({ key: 'exempt', dot: '🛡', label: '免测', color: '#6366f1', cls: 'exempt', badgeCls: 'info' }),
 });
 
@@ -83,12 +87,12 @@ const CHANNEL_STATE_ZH = Object.freeze({
   stale_quota: { label: '历史缓存（超期沿用）', cls: 'warn' },
   skipped: { label: '已跳过', cls: '' },
   rejected: { label: '未返回', cls: 'warn' },
-  DAILY_SOFT_CAP: { label: '今日保护上限', cls: '' },
-  DAILY_QUOTA_EXCEEDED: { label: '源站额度耗尽', cls: 'warn' },
+  DAILY_SOFT_CAP: { label: '已达今日预算', cls: '' },
+  DAILY_QUOTA_EXCEEDED: { label: '服务商额度已用完', cls: 'warn' },
   RATE_LIMIT: { label: '触发限流', cls: 'warn' },
-  CIRCUIT_OPEN: { label: '冷却中已跳过', cls: '' },
-  CREDITS_EXHAUSTED: { label: '账户额度耗尽', cls: 'warn' },
-  WATERFALL_EARLY_STOP: { label: '已收敛跳过', cls: '' },
+  CIRCUIT_OPEN: { label: '冷却中，已跳过', cls: '' },
+  CREDITS_EXHAUSTED: { label: '账户额度已用完', cls: 'warn' },
+  WATERFALL_EARLY_STOP: { label: '按检测策略跳过', cls: '' },
   SELF_IPV6_SKIPPED: { label: '仅支持 IPv4', cls: '' },
   QUOTA_READ_FAILED: { label: '额度记录不可读，已跳过', cls: 'warn' },
 });
@@ -97,7 +101,7 @@ const SIGNAL_ZH = Object.freeze({
   tor: 'Tor 出口',
   abuse: '滥用记录',
   spam: '垃圾邮件源',
-  bot: '恶意 Bot',
+  bot: '恶意机器人（Bot）',
   attacker: '攻击源',
   threat: '威胁情报命中',
   proxy: '公开代理',
@@ -112,7 +116,7 @@ const AI_SUITABILITY_LABELS = Object.freeze({
   standard: { label: '一般', cls: '' },
   caution: { label: '谨慎', cls: 'warn' },
   restricted: { label: '受限', cls: 'error' },
-  unknown: { label: '证据不足', cls: '' },
+  unknown: { label: '信息不足', cls: '' },
 });
 
 const IP_TYPE_CHIPS = Object.freeze({
@@ -127,7 +131,7 @@ const DEMO_NODES = Object.freeze([
   {
     id: 'n1-1111111111111111111111111111111111111111111111111111111111111111',
     name: '🇯🇵 JP-日本东京 01 CN2 1x',
-    sourceId: 'DemoSubA',
+    sourceId: '示例机场 A',
     attributes: {
       country: 'JP', declaredCountry: 'JP', regionCode: 'JP', region: 'Tokyo', asn: 64511, isp: 'KDDI Fiber ISP',
       ipType: 'residential', native: 'yes', dualIsp: 'yes', grade: 'clean', riskScore: 6, riskFlags: [],
@@ -160,7 +164,7 @@ const DEMO_NODES = Object.freeze([
   {
     id: 'n1-2222222222222222222222222222222222222222222222222222222222222222',
     name: '🇺🇸 US 洛杉矶 02 CMI 0.5x',
-    sourceId: 'DemoSubA',
+    sourceId: '示例机场 A',
     attributes: {
       country: 'US', declaredCountry: 'US', regionCode: 'US', region: 'California', asn: 64512, isp: 'Cloud Hosting LLC',
       ipType: 'datacenter', native: 'no', dualIsp: 'no', grade: 'moderate', riskScore: 34, riskFlags: ['vpn'],
@@ -184,7 +188,7 @@ const DEMO_NODES = Object.freeze([
   {
     id: 'n1-3333333333333333333333333333333333333333333333333333333333333333',
     name: '🇧🇷 巴西 圣保罗 ☁-01 中转',
-    sourceId: 'DemoSubB',
+    sourceId: '示例机场 B',
     attributes: {
       country: 'BR', declaredCountry: 'BR', regionCode: 'BR', region: 'Sao Paulo', asn: 64514, isp: 'Shared Cloud BR',
       ipType: 'datacenter', native: 'no', dualIsp: 'no', grade: 'elevated', riskScore: 58, riskFlags: ['spam'],
@@ -208,7 +212,7 @@ const DEMO_NODES = Object.freeze([
   {
     id: 'n1-4444444444444444444444444444444444444444444444444444444444444444',
     name: 'US-Risky-Tor-Exit-04',
-    sourceId: 'DemoSubB',
+    sourceId: '示例机场 B',
     attributes: {
       country: 'US', declaredCountry: 'US', regionCode: 'US', region: 'New York', asn: 64513, isp: 'Bulletproof Hosting',
       ipType: 'datacenter', native: 'yes', dualIsp: 'no', grade: 'high_risk', riskScore: 92, riskFlags: ['tor', 'abuse', 'spam'],
@@ -236,7 +240,7 @@ const DEMO_NODES = Object.freeze([
   {
     id: 'n1-5555555555555555555555555555555555555555555555555555555555555555',
     name: 'US Home Residential 01',
-    sourceId: '美国家宽 免测',
+    sourceId: '示例机场 C',
     attributes: { regionCode: 'US', declaredCountry: 'US' },
     detection: { status: 'exempt' },
     eligibility: { accepted: true },
@@ -737,7 +741,7 @@ function buildScoreRationale(breakdown, maliciousSignals, isExempt, scoreBasis =
   } else if (cautionItems.length > 0) {
     parts.push(`无高危评分，${cautionItems.length} 家提示注意（${friendlyNames(cautionItems)}）`);
   } else if (cleanCount >= 2 && !maliciousSignals.length) {
-    parts.push(`全部 ${cleanCount} 家评分来源均显示干净`);
+    parts.push(`${cleanCount} 家评分来源均未发现异常`);
   }
 
   if (maliciousSignals.length) {
@@ -746,12 +750,12 @@ function buildScoreRationale(breakdown, maliciousSignals, isExempt, scoreBasis =
     parts.push(`${uniqueSrc.size <= 1 ? '含单源恶意信号' : '含多源恶意信号'}（${labels}）`);
   }
   const basisNote = {
-    severe_floor: '规则归因：命中高危硬信号（Tor / 攻击源），触发最低 88 分下限',
-    multi_hard_floor: '规则归因：≥2 家独立恶意源共振，触发最低 88 分下限',
+    severe_floor: '发现 Tor 或攻击来源等高风险信号，风险分至少为 88 分',
+    multi_hard_floor: '至少两家独立来源报告恶意活动，风险分至少为 88 分',
     single_hard_floor: cleanCount >= 3
-      ? `规则归因：仅单源报风险信号、其余 ${cleanCount} 家清白，触发单源信号下限 62（存疑），如知情留用可在节点页点「豁免全局排除」`
-      : '规则归因：单源硬恶意信号，触发最低 62 分下限（存疑）',
-    outlier_damped: '规则归因：多源加权（已对单源异常高分阻尼）',
+      ? `仅一家来源报告风险，另有 ${cleanCount} 家未发现异常。风险分至少为 62 分（存疑）。如决定保留，可在节点页点「跳过全局筛选」`
+      : '一家来源报告恶意活动，风险分至少为 62 分（存疑）',
+    outlier_damped: '综合多家来源评分，已降低单个异常高分的影响',
   }[scoreBasis];
   if (basisNote) parts.push(basisNote);
   return parts.join('；');
@@ -766,10 +770,10 @@ function renderQuotaFallbackNoticeHTML(quotaFallback) {
     .filter(ts => typeof ts === 'string' && Number.isFinite(Date.parse(ts)))
     .sort();
   const earliest = times.length ? times[0].slice(5, 16).replace('T', ' ') : '';
-  const timeNote = earliest ? `（历史采样于 ${earliest}）` : '';
+  const timeNote = earliest ? `（最早记录 ${earliest} UTC）` : '';
   const text = hasStale
-    ? `<strong>历史缓存沿用提示：</strong>${esc(names)} 当前触及额度上限，本次评分已沿用其超期缓冲内的历史缓存数据${esc(timeNote)}以保持分数稳定，并非实时新测结果；待额度重置后重新检测即可自动更新。`
-    : `<strong>额度保护 · 已沿用有效缓存：</strong>${esc(names)} 当前触及额度上限，本次刷新未丢弃已有记录，继续沿用其仍在有效期内的历史缓存数据${esc(timeNote)}参与评分，待额度重置后再按需刷新。`;
+    ? `<strong>本次评分包含过期数据。</strong>${esc(names)} 已达到额度上限，暂时沿用历史记录${esc(timeNote)}。额度恢复后，请重新检测。`
+    : `<strong>本次评分使用了有效缓存。</strong>${esc(names)} 已达到额度上限，暂时沿用有效期内的记录${esc(timeNote)}。额度恢复后可重新检测。`;
   return `<div class="path ${hasStale ? 'warn-banner' : 'info-banner'} small" data-testid="node-ip-quota-fallback">${text}</div>`;
 }
 
@@ -821,6 +825,19 @@ function buildRedactedNodeJson(det, attrs) {
   return JSON.stringify({ detection: det, attributes: cleanAttrs }, null, 2);
 }
 
+export function probeFailureText(detection) {
+  const labels = {
+    timeout: '连接超时', connect: '连接失败', tls: 'TLS 握手失败', dns: '域名解析失败',
+    http: '检测服务响应异常', invalid_response: '出口 IP 响应无效',
+    probe_failed: '检测失败', deferred: '同一来源多次失败，暂缓检测',
+  };
+  const label = key => Object.hasOwn(labels, key) ? labels[key] : '';
+  const v4 = label(detection.ipv4Error);
+  const v6 = label(detection.ipv6Error);
+  return [v4 && 'IPv4 出口检测 ' + v4, v6 && 'IPv6 出口检测 ' + v6].filter(Boolean).join(' · ') ||
+    label(detection.errorReason);
+}
+
 export function renderNodeQualityReportHTML(node, { closable = false, hideIp = false } = {}) {
   if (!node) return '';
   const attrs = node.attributes || {};
@@ -835,19 +852,11 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
     Number.isFinite(attrs.riskScore) || Boolean(qp);
 
   if (det.status === 'failed') {
-    const PROBE_ERROR_ZH = {
-      timeout: '连接超时（服务器未在限定时间内收到响应）',
-      connect: '连接被拒绝或中断（节点故障，或国内中转入口限制海外服务器连入）',
-      tls: 'TLS / 协议握手失败',
-      dns: '节点域名解析失败',
-      http: '出口探测目标返回异常状态码',
-      invalid_response: '探测返回内容无法解析为有效出口 IP',
-      probe_failed: '出口探测未能建立有效链路',
-    };
-    const causeText = det.errorReason ? PROBE_ERROR_ZH[det.errorReason] : '';
-    const detailText = node.reason === 'GLOBAL_FILTER'
-      ? '从当前 Sub-Store 服务器未能通过此节点获取出口 IP，可能是节点维护/故障，也可能是国内中转或优化入口限制了海外服务器连入。此状态不会归为订阅公告强制删除，也不代表你的客户端无法直连；当前被排除是因为全局筛选开启了严格模式且该节点缺少有效评级。若确认本地可用，可点击上方「豁免全局排除」，或在「全局筛选」中勾选同时保留探测未通节点。'
-      : '从当前 Sub-Store 服务器未能通过此节点获取出口 IP，可能是节点维护/故障，也可能是国内中转或优化入口限制了海外服务器连入。此状态不会归为订阅公告强制删除，也不代表你的客户端无法直连；如需主动排除，可在「全局筛选」中切换严格模式，或在筛选规则中排除「检测状态 = 失败」。';
+    const causeText = probeFailureText(det);
+    const cause = '服务器未获取到出口 IP。请在本地客户端确认连通性。';
+    const detailText = cause + (node.reason === 'GLOBAL_FILTER'
+      ? '此节点已被全局筛选排除。如需保留探测未通节点，可在「全局筛选」选择「仅排除已知高风险」或调整自定义条件。'
+      : node.reason ? '此节点已被排除。' : '当前筛选保留了此节点。如需排除，可在「全局筛选」选择「排除高风险和未评级」。');
     return `<div class="ip-report-v2" data-testid="node-ip-report">
       <div class="row between wrap">
         <strong>IP 体检报告</strong>
@@ -864,7 +873,7 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
         <strong>IP 体检报告</strong>
         <span class="badge">尚无检测证据</span>
       </div>
-      <div class="small muted">当前节点尚未经过 IP 质量检测；开启「命名与检测 → IP 质量检测」并生成订阅后将自动展示完整体检报告。</div>
+      <div class="small muted">暂无有效的 IP 质量数据。可在「命名与检测」开启免费检测，保存方案后刷新订阅节点。无需先生成订阅。</div>
     </div>`;
   }
 
@@ -945,7 +954,7 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
     <div class="ip-section" data-testid="node-ip-bars">
       <div class="row between wrap">
         <div class="ip-section-title">各来源风险评分</div>
-        <span class="small muted">仅列出参与评分的来源，分数统一换算为 0–100</span>
+        <span class="small muted">${attrs.riskModel === RISK_MODEL ? '分数仅供参考。IPOK 和 ipx.al 的分数仅作旁证（Tor 或攻击源标记除外）。' : '仅列出参与评分的来源，分数统一换算为 0–100'}</span>
       </div>
       <div class="ip-bars">
         ${breakdown.map(item => {
@@ -969,7 +978,7 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
   const indicatorChips = [];
   if (indicators) {
     if (Number.isInteger(indicators.vtMalicious)) {
-      indicatorChips.push({ label: `VirusTotal 报毒 ${indicators.vtMalicious}`, cls: indicators.vtMalicious >= 2 ? 'error' : indicators.vtMalicious === 1 ? 'warn' : 'good' });
+      indicatorChips.push({ label: `VirusTotal 报毒 ${indicators.vtMalicious}`, cls: indicators.vtMalicious >= 3 ? 'error' : indicators.vtMalicious > 0 ? 'warn' : 'good' });
     }
     if (Number.isInteger(indicators.vtSuspicious) && indicators.vtSuspicious > 0) {
       indicatorChips.push({ label: `VT 可疑 ${indicators.vtSuspicious}`, cls: 'warn' });
@@ -989,7 +998,20 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
   const quotaFallbackHtml = isExempt ? '' : renderQuotaFallbackNoticeHTML(qp?.quotaFallback);
   const compactJson = buildRedactedNodeJson(det, attrs);
   const sourceSummaryText = buildSourceBreakdownSummary(byChannel, breakdown, indicators, sourceCount, confText);
-  const scoreRationale = buildScoreRationale(breakdown, maliciousSignals, isExempt, qp?.scoreBasis);
+  let scoreRationale = buildScoreRationale(breakdown, maliciousSignals, isExempt, qp?.scoreBasis);
+  if (!isExempt && attrs.riskModel === RISK_MODEL) {
+    const { coreCount, riskGroups, riskGroupNames, severe, severeSources, supportingRisk, caution } = reputationEvidence(breakdown, maliciousSignals, indicators);
+    const labels = { fraud: '欺诈评分', reports: '社区举报', threat: '威胁情报', malicious: '恶意标记', proxycheck: 'ProxyCheck' };
+    const names = riskGroupNames.map(group => labels[group]).join('、');
+    const severeFrom = severeSources?.length ? `（来源：${severeSources.join('、')}）` : '';
+    scoreRationale = severe ? `汇总站的分数只作参考；检测到 Tor 或攻击源标记${severeFrom}，直接判为高风险。`
+      : !coreCount ? '已有地区和网络信息，缺少核心信誉数据，暂时无法评级。汇总站分数只作参考，不能单独确定等级。'
+      : riskGroups ? `${coreCount} 组核心证据中有 ${riskGroups} 组提示风险（${names}）。同组只计一次。`
+      : supportingRisk ? '汇总站提示风险，核心证据未确认，暂列为存疑。'
+      : caution ? '部分来源提示注意，尚未达到风险门槛。'
+      : coreCount === 1 ? '只查到一组核心证据，暂评为正常。判为纯净至少需要两组。'
+      : `${coreCount} 组核心证据未提示风险。机房、代理和网段信息不影响评级。`;
+  }
 
   return `<div class="ip-report-v2" data-testid="node-ip-report">
     <div class="ip-hero">
@@ -1005,7 +1027,7 @@ export function renderNodeQualityReportHTML(node, { closable = false, hideIp = f
           : (scoreRationale
             ? `<div class="small mt1" data-testid="node-ip-rationale">${esc(scoreRationale)}</div>`
             : (!isExempt && (qp?.confidence === 'low' || sourceCount < 2)
-              ? '<div class="small muted mt1">当前仅由少量免密钥源评估，配置官方 API 后可获得更完整的多源交叉评分。</div>'
+              ? '<div class="small muted mt1">本次评分依据较少。可选用增强检测并配置官方 API，补充数据来源。</div>'
               : ''))}
         ${cacheHint ? `<div class="small muted mt1">${esc(cacheHint)}</div>` : ''}
       </div>
@@ -1092,13 +1114,13 @@ function getPreviewNodes(data) {
   return { nodes: DEMO_NODES, isDemo: true };
 }
 
-function summarizeSnapshotQuality(nodes) {
-  const counts = { total: nodes.length, clean: 0, moderate: 0, elevated: 0, high_risk: 0, unknown: 0, exempt: 0 };
+export function summarizeSnapshotQuality(nodes) {
+  const counts = { total: nodes.length, clean: 0, moderate: 0, elevated: 0, high_risk: 0, unknown: 0, exempt: 0, failed: 0 };
   let maxIntelExpires = 0;
   let maxAnyExpires = 0;
   const exemptNodes = [];
   for (const n of nodes) {
-    const g = nodeGradeKey(n);
+    const g = n.detection?.status === 'failed' ? 'failed' : nodeGradeKey(n);
     if (g && Object.hasOwn(counts, g)) counts[g]++;
     else counts.unknown++;
     if (g === 'exempt') exemptNodes.push(n);
@@ -1122,21 +1144,21 @@ const PRIMARY_NAMING_STYLES = ['modern', 'numbered', 'rich', 'keep'];
 const DEPTH_CARDS = Object.freeze([
   {
     id: 'eco',
-    label: '基础（免密钥 · 5 源）',
-    badge: '零配置',
-    desc: '调用 5 个免费公开源（IPinfo / IPWHOIS / DB-IP / IPOK / ipx.al），无需 API 密钥即可获取地区、运营商与多源评分。',
+    label: '免费检测',
+    badge: '推荐入门',
+    desc: '只查 5 个公开来源，无需 API 密钥。信息不足时标记为未评级。',
   },
   {
     id: 'smart',
-    label: '标准',
-    badge: '推荐',
-    desc: '12 家快速官方源 + 5 家免费源全量交叉验证，3 家慢速源（IPQS / Abstract / VT）按需复核，7/14 天缓存省额度。',
+    label: '增强检测',
+    badge: '',
+    desc: '结合免费来源和已配置的官方 API，部分来源按需查询。只填一家也可以。',
   },
   {
     id: 'full',
-    label: '完整（最多 20 源）',
-    badge: '全量',
-    desc: '全部已启用数据源（最多 15 家官方 API + 5 家免费源）完整交叉检测并归并，缓存填满后一周内零请求秒出。',
+    label: '全量检测',
+    badge: '高级',
+    desc: '查询所有已启用来源，最多 20 家。耗时较长，可能消耗更多 API 额度。',
   },
 ]);
 
@@ -1144,6 +1166,10 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
   const cfg = readPolicyEngineConfig(policy);
   const nf = cfg.nodeform;
   const ip = cfg.iplens;
+  const stratSpec = IPLENS_QUERY_STRATEGIES[ip.queryStrategy] || IPLENS_QUERY_STRATEGIES.smart;
+  const eipDefaultHours = stratSpec.eipSuccessMinutes / 60;
+  const riskDefaultDays = stratSpec.riskTtlHours / 24;
+  const staticDefaultDays = stratSpec.staticTtlHours / 24;
   const { nodes, isDemo } = getPreviewNodes(data);
   const usesName = rule => rule?.field === 'name' || rule?.items?.some(usesName);
   const nameGroups = Object.entries(policy?.workbench?.memberships ?? {})
@@ -1184,12 +1210,8 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
 
   // Quality overview & global filter link summary
   const overview = summarizeSnapshotQuality(nodes);
-  const globalQualityPreset = detectQualityPreset(policy?.workbench?.globalRule);
-  const globalFilterSummary = globalQualityPreset === 'exclude-high-risk'
-    ? '当前全局筛选：排除 🔴 高风险'
-    : globalQualityPreset === 'clean-moderate'
-      ? '当前全局筛选：只保留 🟢 纯净和 🔵 正常'
-      : '当前全局筛选：不按 IP 质量排除';
+  const globalFilterSummary = qualityFilterSummary(effectiveGlobalRule(policy?.workbench));
+  const customChannels = ip.channelProfile !== stratSpec.defaultProfile;
 
   // API key hint based on safe server-side binding status (never shows keys or filenames)
   const apiCount = uiState.binding?.configuredApiCount ?? 0;
@@ -1198,7 +1220,12 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
   const incompleteCount = Object.keys(uiState.binding?.incompleteApis || {}).length;
   let apiHintHtml = '';
   if (onlineMeta.online) {
-    if (apiCount > 0) {
+    if (ip.channelProfile === 'web3') {
+      apiHintHtml = `<div class="engine-key-hint row between wrap" data-testid="engine-api-hint">
+        <span class="grow">当前只查询免费来源，不调用官方 API。${apiCount ? '已配置的密钥会保留。' : ''}</span>
+        ${b(apiCount ? '管理 API 密钥' : '配置 API 密钥（可选）', 'engine-secrets-open', '', 'ghost sm', onlineMeta.busy)}
+      </div>`;
+    } else if (apiCount > 0) {
       apiHintHtml = `<div class="engine-key-hint good row between wrap" data-testid="engine-api-hint">
         <span class="grow">✓ 已配置 <strong>${apiCount}/15</strong> 个官方数据源密钥${incompleteCount ? `（另有 ${incompleteCount} 家字段不完整）` : ''}，按检测模式和缓存决定是否查询。</span>
         ${b('管理 API 密钥', 'engine-secrets-open', '', 'ghost sm', onlineMeta.busy)}
@@ -1295,11 +1322,11 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
               </label>
               <label class="toggle-wrap">
                 <input type="checkbox" data-field="eng-nf-showSource" ${nf.showSource ? 'checked' : ''}>
-                <span class="small">显示来源机场标识 <span class="muted">（默认读 Sub-Store 订阅名，支持改简称）</span></span>
+                <span class="small">显示机场来源 <span class="muted">（默认用 Sub-Store 订阅名，可改为简称）</span></span>
               </label>` : ''}
             </div>
             ${nf.showSource && nf.preset !== 'v21' ? (() => {
-              const sourceNames = [...new Set([
+              const sourceNames = isDemo ? [] : [...new Set([
                 ...nodes.map(n => String(n?.sourceId || '').trim()).filter(Boolean),
                 ...Object.keys(nf.sourceAliases || {}),
               ])].sort((a, b) => a.localeCompare(b, 'zh-CN'));
@@ -1328,10 +1355,10 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
                   <div class="engine-source-alias-list">
                     ${sourceNames.map(src => `<div class="engine-source-alias-row">
                       <span class="small engine-source-orig" title="${esc(src)}">${esc(src)}</span>
-                      <input type="text" data-field="eng-nf-src-alias:${esc(src)}" value="${esc(nf.sourceAliases?.[src] ?? '')}" placeholder="默认用原名（如填 DMIT；填 - 隐藏）" maxlength="48" autocomplete="off">
+                      <input type="text" data-field="eng-nf-src-alias:${esc(src)}" value="${esc(nf.sourceAliases?.[src] ?? '')}" placeholder="留空用原名，填 - 隐藏" maxlength="48" autocomplete="off">
                     </div>`).join('')}
                   </div>
-                </div>` : '<div class="small muted">载入快照后将自动列出所有 Sub-Store 订阅来源供自定义简称。</div>'}
+                </div>` : '<div class="small muted">获取节点后可设置真实订阅的简称。示例机场不会保存，已有简称会保留。</div>'}
               </div>`;
             })() : ''}
           </div>` : ''}
@@ -1341,7 +1368,7 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
           <div class="row between wrap">
             <div class="row wrap">
               <strong>实时预览</strong>
-              <span class="badge ${isDemo ? 'warn' : 'good'}">${isDemo ? '示例节点' : (previewScope === 'retained' ? `当前保留 ${retainedNodes.length} 个` : `快照全部 ${nodes.length} 个`)}</span>
+              <span class="badge ${isDemo ? 'warn' : 'good'}">${isDemo ? '示例节点 · 仅供预览' : (previewScope === 'retained' ? `当前保留 ${retainedNodes.length} 个` : `快照全部 ${nodes.length} 个`)}</span>
             </div>
             ${!isDemo && retainedNodes.length !== nodes.length && retainedNodes.length > 0 ? `<div class="row wrap">
               <div class="seg" role="group" aria-label="实时预览节点范围">
@@ -1435,7 +1462,7 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
                 </div>
               </div>` : `
               <div class="path info-banner small">
-                当前模板包含手写固定字符，已切换为原文编辑模式；若想改用可视化标签排序，可点击右上角「恢复默认积木」。
+                模板含有自定义文字，已切换到原文编辑。要拖动标签排序，请点「恢复默认积木」。
               </div>`}
               <details class="engine-raw-tpl-details" ${customBlocks === null ? 'open' : ''}>
                 <summary class="small">进阶：查看或手写原始模板语法</summary>
@@ -1452,9 +1479,15 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
                     ${b('移除', 'engine-nf-del-map', String(idx), 'ghost sm')}
                   </div>`).join('') || '<div class="small muted">暂无自定义映射</div>'}
               </div>
-              <div class="row engine-add-map">
-                <input type="text" data-field="eng-nf-newKey" value="${esc(uiState.newMappingKey)}" placeholder="标签名（如 FrontOpt）">
-                <input type="text" data-field="eng-nf-newKw" value="${esc(uiState.newMappingKeywords)}" placeholder="关键词（如 三网优|大陆优化）">
+              <div class="engine-add-map">
+                <label class="field engine-map-field">
+                  <span class="small">标签名</span>
+                  <input type="text" aria-label="标签名" data-field="eng-nf-newKey" value="${esc(uiState.newMappingKey)}" placeholder="例如 FrontOpt">
+                </label>
+                <label class="field engine-map-field">
+                  <span class="small">匹配关键词</span>
+                  <input type="text" aria-label="匹配关键词" data-field="eng-nf-newKw" value="${esc(uiState.newMappingKeywords)}" placeholder="例如 三网优|大陆优化">
+                </label>
                 ${b('添加', 'engine-nf-add-map', '', 'sm')}
               </div>
             </div>
@@ -1482,23 +1515,35 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
         <div class="engine-overview-strip" data-testid="engine-ip-overview">
           <div class="row between wrap">
             <div class="row wrap">
-              <strong>${overview.counts.total} 个节点：</strong>
+              <strong>${isDemo ? '示例分布' : `${overview.counts.total} 个节点`}</strong>
               <span class="ov-item">🟢 ${overview.counts.clean} 纯净</span>
               <span class="ov-item">🔵 ${overview.counts.moderate} 正常</span>
               <span class="ov-item">🟠 ${overview.counts.elevated} 存疑</span>
               <span class="ov-item">🔴 ${overview.counts.high_risk} 高风险</span>
-              ${overview.counts.unknown ? `<span class="ov-item">⚪ ${overview.counts.unknown} 证据不足</span>` : ''}
+              ${overview.counts.unknown ? `<span class="ov-item">⚪ ${overview.counts.unknown} 未评级</span>` : ''}
+              ${overview.counts.failed ? `<span class="ov-item">${overview.counts.failed} 探测未通</span>` : ''}
               <span class="ov-item">🛡 ${overview.counts.exempt} 免测</span>
             </div>
-            ${overview.cacheHint ? `<span class="small muted">${esc(overview.cacheHint)}</span>` : ''}
+            <div class="row wrap">
+              ${isDemo
+                ? '<span class="badge warn">示例数据 · 尚无节点</span>'
+                : (overview.cacheHint ? `<span class="small muted">${esc(overview.cacheHint)}</span>` : '')}
+              ${onlineMeta.online && !onlineMeta.needsPair
+                ? (onlineMeta.dirty
+                  ? b('保存并立即检测', 'engine-save-and-refresh', '', 'primary sm', onlineMeta.busy || !onlineMeta.canSave)
+                  : b(isDemo ? '获取节点并检测' : '刷新节点检测', 'refresh-nodes', '', 'sm', onlineMeta.busy))
+                : ''}
+            </div>
           </div>
         </div>
 
         <div class="stack-sm">
-          <strong>检测深度</strong>
+          <strong>检测方式</strong>
+          <p class="small muted">检测需要 Sub-Store 支持 HTTP-META，并会向第三方查询出口 IP。免测节点会跳过检测。</p>
+          ${customChannels ? '<p class="small">当前使用自定义数据源，选择下方模式会替换原有来源设置。</p>' : ''}
           <div class="choice-cards cols-3" role="radiogroup" aria-label="IP 质量检测深度">
             ${DEPTH_CARDS.map(card => {
-              const active = ip.queryStrategy === card.id;
+              const active = !customChannels && ip.queryStrategy === card.id;
               return `<div role="radio" tabindex="0" aria-checked="${active ? 'true' : 'false'}"
                 class="choice-card ${active ? 'active' : ''}" data-act="engine-ip-strategy" data-id="${card.id}">
                 <div class="row between wrap">
@@ -1514,12 +1559,12 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
 
         <div class="engine-shield-box" data-testid="engine-ip-exempt">
           <div class="row between wrap">
-            <strong>🛡 免测保护节点（${overview.exemptNodes.length}）</strong>
+            <strong>🛡 ${isDemo ? '免测保护示例' : `免测保护节点（${overview.exemptNodes.length}）`}</strong>
             <span class="small muted">在 Sub-Store 订阅名中包含「免测」即可自动保护</span>
           </div>
-          ${overview.exemptNodes.length
+          ${isDemo ? '<div class="small muted">尚无节点数据。订阅名可设为「美国家宽 免测」，刷新后这里会显示实际受保护的节点。</div>' : overview.exemptNodes.length
             ? `<div class="row wrap">${overview.exemptNodes.slice(0, 10).map(n => `<span class="badge info">🛡 ${esc(n.name)}</span>`).join('')}${overview.exemptNodes.length > 10 ? `<span class="small muted">等共 ${overview.exemptNodes.length} 个</span>` : ''}</div>`
-            : '<div class="small muted">当前快照暂无免测节点。把家宽或自建订阅名称加上「免测」（如“美国家宽 免测”），即可跳过主动探测。</div>'}
+            : '<div class="small muted">当前没有免测节点。可在家宽或自建订阅的名称中加上「免测」，例如「美国家宽 免测」。</div>'}
           ${(() => {
             const exemptSrcList = String(ip.exemptSources || '').split(/[,，\n|]+/).map(s => s.trim()).filter(Boolean);
             return exemptSrcList.length
@@ -1533,13 +1578,16 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
         <div class="engine-filter-link row between wrap">
           <div class="grow">
             <strong>节点去留规则</strong>
-            <div class="small muted">IP 质量检测只负责评分和评级，不删节点；${esc(globalFilterSummary)}。</div>
+            <div class="small muted">${esc(globalFilterSummary)}。${ip.filterDead ? '仍在沿用旧版失联节点隔离设置。建议关闭后改用全局筛选。' : 'IP 检测不会删除节点。'}修改设置后，请先保存方案，再刷新订阅节点。</div>
           </div>
-          ${b('前往全局筛选设置 →', 'node-sub-open', 'filter', 'sm')}
+          <div class="row wrap">
+            ${ip.filterDead ? b('关闭旧版失联隔离', 'engine-clear-filter-dead', '', 'ghost sm') : ''}
+            ${b('前往全局筛选设置 →', 'node-sub-open', 'filter', 'sm')}
+          </div>
         </div>
 
         <details class="engine-advanced" ${uiState.ipAdvancedOpen ? 'open' : ''} data-eng-details="ip">
-          <summary class="small"><strong>更多设置</strong>（地区纠偏、缓存时长、失效复检）</summary>
+          <summary class="small"><strong>更多设置</strong>（地区纠偏、缓存时长）</summary>
           <div class="engine-advanced-body">
             <div class="engine-form-grid">
               <label class="field">
@@ -1551,26 +1599,22 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
                 </select>
               </label>
               <label class="field">
-                <span class="small">出口 IP 缓存（小时，默认 4 小时）</span>
-                <input type="number" min="0" max="24" step="1" data-field="eng-ip-eipHours" value="${esc(String(Math.round((ip.eipSuccessMinutes ?? 240) / 60)))}">
+                <span class="small">出口 IP 缓存（小时，当前模式默认 ${eipDefaultHours} 小时）</span>
+                <input type="number" min="0" max="24" step="1" data-field="eng-ip-eipHours" value="${esc(String(Math.round((ip.eipSuccessMinutes ?? stratSpec.eipSuccessMinutes) / 60)))}">
               </label>
               <label class="field">
-                <span class="small">风险评分缓存（天，默认 7 天）</span>
-                <input type="number" min="0" max="30" step="1" data-field="eng-ip-riskDays" value="${esc(String(Math.round((ip.riskTtlHours ?? 168) / 24)))}">
+                <span class="small">风险评分缓存（天，默认 ${riskDefaultDays} 天）</span>
+                <input type="number" min="0" max="30" step="1" data-field="eng-ip-riskDays" value="${esc(String(Math.round((ip.riskTtlHours ?? stratSpec.riskTtlHours) / 24)))}">
               </label>
               <label class="field">
-                <span class="small">静态属性缓存（天，默认 14 天）</span>
-                <input type="number" min="0" max="30" step="1" data-field="eng-ip-staticDays" value="${esc(String(Math.round((ip.staticTtlHours ?? 336) / 24)))}">
+                <span class="small">静态属性缓存（天，默认 ${staticDefaultDays} 天）</span>
+                <input type="number" min="0" max="30" step="1" data-field="eng-ip-staticDays" value="${esc(String(Math.round((ip.staticTtlHours ?? stratSpec.staticTtlHours) / 24)))}">
               </label>
             </div>
-            <label class="toggle-wrap">
-              <input type="checkbox" data-field="eng-ip-filterDead" ${ip.filterDead ? 'checked' : ''}>
-              <span class="small">自动隔离二次复检确认无法连通的节点（可在节点管理「自动排除」中恢复）</span>
-            </label>
           </div>
         </details>
       </div>` : `<div class="pad-sm">
-        <p class="small muted" data-testid="iplens-disabled-banner">已关闭 IP 质量检测，生成订阅时不发起出口探测或外部 API 查询（0 检测流量）；你的检测配置已保留，随时可在右上角重新开启。</p>
+        <p class="small muted" data-testid="iplens-disabled-banner">已关闭 IP 质量检测。可以直接编排节点、创建链式线路和生成订阅，无需 API 密钥。开启后可选免费、增强或全量检测。</p>
       </div>`}
     </section>`;
 
@@ -1578,13 +1622,17 @@ export function renderEngineStudioPage(uiState, policy, data, onlineMeta = {}) {
     <div class="page-head">
       <div class="grow">
         <h2>命名与检测</h2>
-        <p>设置节点标准化命名与 IP 质量检测；所有修改随底部「保存方案」统一保存与备份。</p>
+        <p>设置节点名称和 IP 质量检测。改好后请点「保存方案」。API 密钥需单独保存。</p>
       </div>
     </div>
+    ${onlineMeta.progressHtml || ''}
     ${migrationBanner}
     <div class="stack">
-      ${namingCard}
-      ${iplensCard}
+      <div class="seg engine-tabs" role="group" aria-label="命名与检测设置">
+        ${[['naming', '节点命名'], ['detection', 'IP 质量检测']].map(([id, label]) =>
+          `<button type="button" data-act="engine-tab" data-id="${id}" aria-pressed="${(onlineMeta.tab ?? 'naming') === id}">${label}</button>`).join('')}
+      </div>
+      ${onlineMeta.tab === 'detection' ? iplensCard : namingCard}
     </div>
   </div>`;
 }
@@ -1676,6 +1724,7 @@ export function applyEngineFieldToPolicy(policy, uiState, fieldName, value, chec
       title = '修改 IP 检测设置';
       if (key === 'filterDead') {
         cfg.iplens.filterDead = Boolean(checked);
+        cfg.iplens.deadRecheck = Boolean(checked);
       } else if (key === 'eipHours') {
         const h = Number(value);
         if (Number.isFinite(h)) cfg.iplens.eipSuccessMinutes = Math.max(0, Math.min(1440, Math.round(h * 60)));
@@ -1808,6 +1857,13 @@ export function applyEngineActionToPolicy(policy, uiState, action, id) {
       });
       return { handled: true, policyChanged: true, nextEngine, title: '移除关键词映射' };
     }
+    case 'engine-clear-filter-dead': {
+      const nextEngine = mutateEngineDraft(policy, cfg => {
+        cfg.iplens.filterDead = false;
+        cfg.iplens.deadRecheck = false;
+      });
+      return { handled: true, policyChanged: true, nextEngine, title: '关闭旧版失联节点隔离', notice: '已关闭旧版失联节点隔离，节点去留统一由「全局筛选」控制。' };
+    }
     case 'engine-ip-strategy': {
       const spec = IPLENS_QUERY_STRATEGIES[id];
       if (!spec) return { handled: true, policyChanged: false };
@@ -1841,7 +1897,7 @@ export function applyEngineActionToPolicy(policy, uiState, action, id) {
 const SECRET_TIER_SECTIONS = Object.freeze([
   { id: 'core', title: '核心推荐（5 家）', desc: '可按需选填，申请条件和额度以各自账户为准。', defaultOpen: true },
   { id: 'extra', title: '补充来源（7 家）', desc: '补充归属信息与网络特征。', defaultOpen: false },
-  { id: 'scarce', title: '按需复核（3 家 · 慢速或月额较紧）', desc: '标准模式下仅对灰区节点按需调用，避免拖慢订阅生成与浪费额度。', defaultOpen: false },
+  { id: 'scarce', title: '按需复核（3 家 · 响应较慢或月额度较少）', desc: '增强检测只在评级不明确时调用这些服务，减少等待和额度消耗。', defaultOpen: false },
 ]);
 
 export function createApiSecretsDraft(binding = {}, active = null) {
@@ -1860,8 +1916,16 @@ export function createApiSecretsDraft(binding = {}, active = null) {
     extraOpen: API_PROVIDER_CATALOG.some(p => p.tier === 'extra' && incomplete[p.id]),
     scarceOpen: API_PROVIDER_CATALOG.some(p => p.tier === 'scarce' && incomplete[p.id]),
     saving: false,
+    saveStage: '',
     error: '',
   };
+}
+
+export function formatSecPreviewMeta(val) {
+  const raw = String(val ?? '');
+  const trimmed = raw.trim();
+  const hasEdgeSpace = raw !== trimmed;
+  return `本次输入 · ${trimmed.length} 字符${hasEdgeSpace ? '（含首尾空格，保存时自动去除）' : ''}`;
 }
 
 export function hasApiSecretsPendingChanges(draft) {
@@ -1920,7 +1984,18 @@ export function buildApiSecretsTemplate(draft) {
   return buildSecretsTemplateJson(ids);
 }
 
-export function renderApiSecretsModal(draft, binding = {}, { online = false, busy = false } = {}) {
+export function apiInputCheck(draft, binding, id) {
+  const spec = API_PROVIDER_BY_ID[id];
+  const row = draft.values[id];
+  if (!row || draft.cleared[id] || !spec.fields.some(f => !f.hidden && !f.options && row[f.key]?.trim())) return '';
+  const status = inspectSecretsStatus({ [id]: row });
+  const missing = binding.configuredApis?.includes(id) ? [] : binding.incompleteApis?.[id];
+  const invalid = (status.incompleteApis[id] ?? []).filter(key => row[key]?.trim() || !missing || missing.includes(key));
+  if (invalid.length) return '请检查 ' + invalid.map(key => spec.fields.find(f => f.key === key)?.label ?? key).join('、');
+  return '格式检查通过 · 未联网验证';
+}
+
+export function renderApiSecretsModal(draft, binding = {}, { online = false, busy = false, nodes = [] } = {}) {
   const configuredSet = new Set(Array.isArray(binding?.configuredApis) ? binding.configuredApis : []);
   const incompleteMap = (binding?.incompleteApis && typeof binding.incompleteApis === 'object')
     ? binding.incompleteApis : {};
@@ -1936,8 +2011,7 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
 
     let statusBadge = '<span class="badge">未启用</span>';
     if (isCleared) statusBadge = '<span class="badge warn">保存后移除</span>';
-    else if (hasTyped) statusBadge = '<span class="badge info">待保存</span>';
-    else if (isConfigured) statusBadge = '<span class="badge good">✓ 已配置</span>';
+    else if (isConfigured) statusBadge = '<span class="badge">已配置</span>';
     else if (missingFields?.length) statusBadge = `<span class="badge warn">⚠ 缺 ${esc(missingFields.join('/'))}</span>`;
 
     const clearBtn = (isConfigured || missingFields?.length)
@@ -1949,20 +2023,41 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
     const visibleFields = spec.fields.filter(f => !f.hidden);
     const viewing = draft.viewing?.id === spec.id ? draft.viewing : null;
     const editing = draft.editing[spec.id];
+    const usage = binding.apiUsage?.[spec.id];
+    const limited = usage && usage.used >= usage.cap;
+    const checked = draft.results?.[spec.id];
+    const testMessage = {
+      parsed: '测试成功，服务返回了可用的 IP 数据',
+      denied: '服务拒绝访问，请检查密钥或账户权限',
+      invalid: '未返回可用数据，请检查密钥、服务类型或额度',
+      credits: 'IPQS 额度已用完，自动查询暂停 24 小时。续额或换密钥后可再次测试。',
+      rate: '服务限流，请稍后再试',
+      limit: '今日预算已用完，本次未发起查询',
+      unavailable: '未能测试，请检查服务配置和后台版本',
+      failed: '未能确认结果，请检查网络或稍后重试',
+    }[checked];
+    const states = nodes.map(n => n.attributes?.qualityProfile?.channelStates?.[spec.id + '_api']);
+    const record = states.includes('parsed') ? '当前快照有成功记录（可能来自缓存或旧密钥）'
+      : states.includes('rejected') ? '当前快照中查询未成功' : '当前快照无成功记录';
     const controls = online && isConfigured && !isCleared ? `
+      ${!editing && secretsBound ? b(draft.testing === spec.id ? '测试中…' : '测试', 'sec-test', spec.id, 'sm', busy || draft.saving || draft.testing || limited) : ''}
       ${b(viewing ? '隐藏' : '查看密钥', 'sec-view', spec.id, 'ghost sm', draft.saving)}
       ${b(editing ? '取消更换' : '更换密钥', 'sec-edit', spec.id, 'ghost sm', draft.saving)}` : '';
     const saved = !viewing ? '' : !viewing.fields
       ? '<div class="small muted" role="status">正在读取已保存的密钥…</div>'
       : `<div class="sec-saved stack-sm">
-          <div class="small muted">已保存的凭据 · 30 秒后自动隐藏</div>
-          ${visibleFields.filter(f => viewing.fields[f.key]).map(f => `<div>
-            <span class="small">${esc(f.label)}</span>
+          <div class="sec-saved-head row between wrap">
+            <span class="small muted">已保存的凭据 · 30 秒后自动隐藏</span>
+          </div>
+          ${visibleFields.filter(f => viewing.fields[f.key]).map(f => `<div class="sec-saved-item">
+            <div class="row between wrap"><span class="small">${esc(f.label)}</span><span class="small muted">${String(viewing.fields[f.key]).length} 字符</span></div>
             <code dir="ltr">${esc(viewing.fields[f.key])}</code>
           </div>`).join('')}
         </div>`;
-    const fieldsHtml = isCleared || (isConfigured && !editing) ? '' : `<div class="sec-fields-grid ${visibleFields.length > 1 ? 'multi' : ''}">
-      ${visibleFields.map(f => {
+    const nonSecretFields = visibleFields.filter(f => !f.secret);
+    const orderedFields = [...nonSecretFields, ...visibleFields.filter(f => f.secret)];
+    const fieldsHtml = isCleared || (isConfigured && !editing) ? '' : `<div class="sec-fields-grid ${nonSecretFields.length > 1 ? 'multi' : ''}">
+      ${orderedFields.map(f => {
         const val = rowVals[f.key] ?? (f.options && !isConfigured ? (f.defaultValue || f.options[0]) : '');
         const fieldId = `sec-val:${spec.id}:${f.key}`;
         if (f.options) {
@@ -1977,10 +2072,10 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
         const revealKey = `${spec.id}:${f.key}`;
         const isShown = Boolean(draft.revealed?.[revealKey]);
         const placeholder = isConfigured ? '留空保留原值' : f.placeholder;
-        return `<label class="field">
+        return `<label class="field${f.secret ? ' sec-field-wide' : ''}">
           <span class="small">${esc(f.label)}</span>
           <div class="sec-input-row">
-            <input type="${f.secret && !isShown ? 'password' : 'text'}"
+            <input type="${f.secret ? 'password' : 'text'}"
               data-field="${esc(fieldId)}"
               value="${esc(val)}"
               placeholder="${esc(placeholder)}"
@@ -1990,8 +2085,9 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
               data-lpignore="true"
               data-1p-ignore="true"
               ${draft.saving ? 'disabled' : ''}>
-            ${f.secret ? `<button type="button" class="ghost sm sec-eye-btn" ${val ? '' : 'hidden'} data-act="sec-reveal" data-id="${esc(revealKey)}" title="${isShown ? '隐藏本次输入' : '显示本次输入'}">${isShown ? '隐藏' : '显示'}</button>` : ''}
+            ${f.secret ? `<button type="button" class="ghost sm sec-eye-btn" ${val ? '' : 'hidden'} data-act="sec-reveal" data-id="${esc(revealKey)}" aria-expanded="${isShown}" ${draft.saving ? 'disabled' : ''}>${isShown ? '隐藏' : '核对'}</button>` : ''}
           </div>
+          ${f.secret ? `<div class="sec-saved" data-sec-preview ${isShown ? '' : 'hidden'}><span class="small muted" data-sec-preview-meta>${isShown ? esc(formatSecPreviewMeta(val)) : ''}</span><code dir="ltr">${isShown ? esc(val) : ''}</code></div>` : ''}
         </label>`;
       }).join('')}
     </div>`;
@@ -2009,8 +2105,14 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
         </div>
       </div>
       <div class="small muted">${esc(spec.role)}</div>
+      ${(isConfigured || states.includes('parsed')) && !isCleared && !editing ? `<div class="small row between wrap">
+        <span>${spec.id === 'ipqs' && binding.ipqsCreditsExhausted && checked !== 'credits'
+          ? 'IPQS 额度已用完，自动查询暂停 24 小时。续额或换密钥后，可点「测试」提前恢复。' : esc(record)}</span>
+        ${usage ? `<span class="badge ${limited ? 'warn' : ''}">${limited ? '今日预算已用完' : '今日调用'} ${usage.used} / ${usage.cap}</span>` : ''}
+      </div>${testMessage ? `<div role="status" class="small ${checked === 'parsed' ? 'good-text' : 'pendingtext'}">${esc(testMessage)}</div>` : ''}` : ''}
       ${saved}
       ${fieldsHtml}
+      <div class="small" data-sec-check role="status">${esc(apiInputCheck(draft, binding, spec.id))}</div>
     </div>`;
   };
 
@@ -2020,12 +2122,12 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
       ${secretsBound ? '<span class="badge good">✓ 已绑定私有文件</span>' : '<span class="badge info">首次保存将自动创建并绑定</span>'}
     </div>
     ${secretsBound
-      ? '<div class="small muted">保存后将增量合并写入当前组合已绑定的私有 secretsFile，未填写的新框保持原密钥不变。</div>'
+      ? '<div class="small muted">只更新本次修改的密钥。留空会保留原值。</div>'
       : `<label class="field">
-          <span class="small">新建私有密钥文件名（将自动绑定到当前组合的引擎脚本参数）</span>
+          <span class="small">密钥文件名（自动关联到当前组合）</span>
           <input type="text" data-field="sec-filename" value="${esc(draft.targetFileName || '')}" placeholder="例如 ProxyFlow-Secrets" ${draft.saving ? 'disabled' : ''}>
         </label>`}
-    <p class="small muted">保存时用 AES-GCM 加密，解密密钥保存在组合脚本参数中。请勿分享私有文件或组合参数。能读取两者的管理员仍可解密。查看或保存时，浏览器会临时读取并解密整个私有文件。</p>
+    <p class="small muted">密钥文件用 AES-GCM 加密，解密密钥保存在组合脚本参数中。能读取两者的管理员可解密。请勿分享文件或脚本参数。查看或保存时，浏览器会临时解密整个文件。</p>
   </div>` : `<div class="sec-storage-box stack-sm">
     <strong>离线模板生成模式</strong>
     <div class="small muted">当前未连接 Sub-Store。复制的模板只含占位符，输入仅用于选择来源。请在 Sub-Store 私有本地文件中替换占位符，再在组合脚本参数中绑定 <code>secretsFile</code> 即可。</div>
@@ -2046,7 +2148,7 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
     }
     const open = sec.id === 'extra' ? Boolean(draft.extraOpen) : Boolean(draft.scarceOpen);
     return `<details class="engine-advanced" data-sec-details="${sec.id}" ${open ? 'open' : ''}>
-      <summary class="small"><strong>${esc(sec.title)}</strong> <span class="muted">· 已配置 ${activeInTier}/${items.length}</span></summary>
+      <summary class="small"><strong>${esc(sec.title)}</strong> <span class="muted">· 已配置 ${activeInTier}/${items.length}</span>${sec.id === 'scarce' && binding.ipqsCreditsExhausted ? ' <span class="badge warn">IPQS 额度已用完</span>' : ''}</summary>
       <div class="engine-advanced-body">
         <div class="small muted">${esc(sec.desc)}</div>
         <div class="sec-provider-list">${items.map(renderProviderCard).join('')}</div>
@@ -2056,17 +2158,27 @@ export function renderApiSecretsModal(draft, binding = {}, { online = false, bus
 
   const body = `<div class="stack sec-modal-body" data-testid="api-secrets-modal">
     <div class="path info-banner small">
-      ${online ? '<strong>填全的来源可用于标准或完整检测。留空保留旧值，点「移除」停用。</strong>保存会单独生效，不发起验证请求。<strong>绝不写入配置方案、本机草稿或项目备份</strong>。查看密钥时请注意周围环境，切换标签页会自动隐藏。' : '离线时请勿输入真实密钥。'}
+      ${online ? '<strong>增强检测和全量检测可以使用这些密钥。留空保留原值，点「移除」停用。</strong>密钥单独保存，<strong>不写入方案、本机草稿或项目备份</strong>。请避免他人看到密钥，切换标签页时会自动隐藏。' : '离线时请勿输入真实密钥。'}
     </div>
+    <div class="small">填写时只在本机检查格式和必填项。保存不消耗额度。「测试」会查询一次公共 IP，可能消耗额度。测试成功表示服务有响应，部分服务无法单独验证密钥。今日用量为本地估算，UTC 零点重置，以服务商账单为准。</div>
     ${storageBox}
+    ${draft.saving ? `<div class="path info-banner sec-saving-bar" role="status" data-testid="sec-saving-banner">
+      <span class="pf-spinner" aria-hidden="true"></span>
+      <div class="grow">
+        <strong>${esc(draft.saveStage || '正在加密并写入 Sub-Store…')}</strong>
+        <div class="small muted">保存和核对通常需要几秒。请勿关闭页面，完成后窗口会自动关闭。</div>
+      </div>
+    </div>` : ''}
     ${draft.error ? `<div class="path error-banner" role="alert">${esc(draft.error)}</div>` : ''}
     ${sectionsHtml}
   </div>`;
 
   const cancel = b('关闭', 'close', '', 'ghost', draft.saving);
   const foot = online
-    ? `${cancel}
-       ${b(draft.saving ? '正在保存…' : '保存到 Sub-Store', 'sec-save', '', 'primary', draft.saving || busy || !pending)}`
+    ? `${draft.saving
+        ? `<span role="status" class="sec-foot-status small grow"><span class="pf-spinner" aria-hidden="true"></span><span>${esc(draft.saveStage || '正在写入并核对密钥…')}（完成后自动关闭，请保持此页打开）</span></span>`
+        : (pending ? '<span class="small muted grow">保存需加密写入并读回核验，通常需数秒。</span>' : '')}${cancel}
+       ${b(draft.saving ? '正在保存…' : '保存到 Sub-Store', 'sec-save', '', 'primary', draft.saving || draft.testing || busy || !pending)}`
     : `${cancel}
        ${b('复制 JSON 模板', 'sec-copy-template', '', 'primary')}`;
 

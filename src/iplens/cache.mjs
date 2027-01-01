@@ -129,7 +129,7 @@ export function createLayeredCache(backing, {
         }
       }
       store.set(indexKey, entries, 30 * 24 * 3600 * 1000);
-    } catch {}
+    } catch { stats.writeErrors++; }
   }
 
   function checkAndConsumeDailyQuota(channel, { checkOnly = false } = {}) {
@@ -328,7 +328,8 @@ export function createLayeredCache(backing, {
     const r = String(reason || 'CIRCUIT_OPEN');
     // Persist cooldown across Sub-Store refreshes so exhausted quotas (e.g. dbip_web DAILY_QUOTA_EXCEEDED)
     // do not re-launch HTTP-META on every refresh!
-    const cooldownMs = /QUOTA/i.test(r) ? 2 * 3600 * 1000 : 30 * 60 * 1000;
+    // IPQS does not provide a reliable renewal timestamp in this response.
+    const cooldownMs = (r === 'CREDITS_EXHAUSTED' ? 24 : /QUOTA/i.test(r) ? 2 : 0.5) * 3600 * 1000;
     safeSet(circuitKey(channel), { reason: r, until: now() + cooldownMs }, cooldownMs);
   }
 
@@ -360,6 +361,11 @@ export function createLayeredCache(backing, {
     readQuotaFallbackEvidence,
     writeEvidence,
     coalesce,
+    clearCreditPause(channel) {
+      if (isChannelTripped(channel) !== 'CREDITS_EXHAUSTED') return;
+      channelCircuitOpen.delete(channel);
+      safeSet(circuitKey(channel), { until: 0 }, 1000);
+    },
     isChannelTripped,
     tripChannel,
     recordMiss,

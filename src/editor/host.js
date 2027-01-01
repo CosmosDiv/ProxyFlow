@@ -11,10 +11,11 @@ const query = Object.entries(request?.query ?? {}).filter(([key, value]) => key 
 const runStatus = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'status';
 const engineBinding = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'binding';
 const repairActionHeader = String(request?.headers?.['x-proxyflow-action'] ?? request?.headers?.['X-ProxyFlow-Action'] ?? '').toLowerCase();
+const apiTest = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'test-api' && repairActionHeader === 'test-api';
 const engineRepair = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'repair' && repairActionHeader === 'repair';
 if (request?.method !== 'GET' || request.params?.name !== name ||
     !request.path?.endsWith('/api/file/' + name) ||
-    (!engineBinding && !engineRepair && !runStatus && query.length > 0)) {
+    (!engineBinding && !apiTest && !engineRepair && !runStatus && query.length > 0)) {
   throw new Error('E_EDITOR_HOST_ROUTE');
 }
 const createHash = typeof process === 'object' && process.getBuiltinModule?.('node:crypto')?.createHash;
@@ -46,6 +47,7 @@ function summarizeRun(rawRunState) {
       updatedAt: Number.isFinite(rawRunState.updatedAt) ? rawRunState.updatedAt : null,
       finishedAt: Number.isFinite(rawRunState.finishedAt) ? rawRunState.finishedAt : null,
       ok: typeof rawRunState.ok === 'boolean' ? rawRunState.ok : null,
+      ...(Array.isArray(rawRunState.failedSources) ? { failedSources: rawRunState.failedSources } : {}),
       requestId: typeof rawRunState.requestId === 'string' ? rawRunState.requestId.slice(0, 64) : '',
       errorCode: typeof rawRunState.errorCode === 'string' ? rawRunState.errorCode.slice(0, 64) : '',
       logs: Array.isArray(rawRunState.logs)
@@ -76,7 +78,7 @@ if (runStatus) {
     resultReady: Boolean(result && Date.now() - result.finishedAt <= 10 * 60 * 1000),
   });
   $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
-} else if (engineBinding || engineRepair) {
+} else if (engineBinding || apiTest || engineRepair) {
   const allFiles = $substore.read('files') ?? [];
   const output = allFiles.find(file => file.name === outputFile);
   const outArgs = output?.process?.[0]?.args?.arguments ?? {};
@@ -151,23 +153,53 @@ if (runStatus) {
   });
   const boundToPolicy = op => Boolean(activePolicyFile && op?.args?.arguments?.policyFile === activePolicyFile);
   const digestOp = op => createHash('sha256').update(JSON.stringify(op)).digest('hex');
+  const orderedOps = (Array.isArray(group?.process) ? group.process : []).filter(op => op?.type !== 'Quick Setting Operator');
+  const anchor = op => op ? digestOp(op.id ? [op.type, op.id] : op) : null;
   if (engineOps.length === 1 && boundToPolicy(engineOps[0]) && opBackupKey && typeof $substore.write === 'function') {
     try {
       const normalized = normalizeEngineOp(engineOps[0]);
-      const digest = digestOp(normalized);
+      const index = orderedOps.indexOf(engineOps[0]);
+      const position = { left: anchor(orderedOps[index - 1]), right: anchor(orderedOps[index + 1]) };
+      const digest = digestOp([normalized, position]);
       const prevBackup = $substore.read(opBackupKey);
       if (!prevBackup || prevBackup.digest !== digest) {
-        $substore.write({ digest, savedAt: Date.now(), operator: normalized }, opBackupKey);
+        $substore.write({ digest, savedAt: Date.now(), operator: normalized, position }, opBackupKey);
       }
     } catch { /* never break binding read if backup persistence fails */ }
   }
   const storedBackup = opBackupKey ? $substore.read(opBackupKey) : null;
   const backup = storedBackup?.operator;
   const validBackupOp = backup?.type === 'Script Operator' && boundToPolicy(backup) &&
-    classifyEngineOp(backup) && digestOp(backup) === storedBackup.digest ? normalizeEngineOp(backup) : null;
+    classifyEngineOp(backup) && digestOp(storedBackup.position ? [backup, storedBackup.position] : backup) === storedBackup.digest
+    ? normalizeEngineOp(backup) : null;
+  // Restore only when there is a unique slot. A colliding user script must never be removed.
+  function repairSlot() {
+    if (!validBackupOp || engineOps.length || disabledEngineOps.length) return null;
+    const empty = op => op?.type === 'Script Operator' && !op.args?.content?.trim?.();
+    const sameId = orderedOps.filter(op => op?.id === validBackupOp.id);
+    if (sameId.length) {
+      if (sameId.length !== 1 || !empty(sameId[0])) return null;
+      return { index: orderedOps.indexOf(sameId[0]), replace: 1 };
+    }
+    if (!orderedOps.length) return { index: 0, replace: 0 };
+    const pos = storedBackup.position;
+    if (!pos) return null;
+    const slots = [];
+    for (let i = 0; i <= orderedOps.length; i++) {
+      if (anchor(orderedOps[i - 1]) !== pos.left) continue;
+      const wiped = empty(orderedOps[i]) && !orderedOps[i].id;
+      if (wiped && (!pos.right || anchor(orderedOps[i + 1]) === pos.right)) {
+        slots.push({ index: i, replace: 1 });
+      } else if (anchor(orderedOps[i]) === pos.right) {
+        slots.push({ index: i, replace: 0 });
+      }
+    }
+    return slots.length === 1 ? slots[0] : null;
+  }
+  const slot = repairSlot();
   const repairReason = engineOps.length ? '' : disabledEngineOps.length
     ? (disabledEngineOps.length === 1 && boundToPolicy(disabledEngineOps[0]) ? 'disabled' : '')
-    : (validBackupOp ? 'backup' : '');
+    : (slot ? 'backup' : '');
   const canRepairEngine = Boolean(group && repairReason);
 
   if (engineRepair) {
@@ -195,15 +227,9 @@ if (runStatus) {
       modeUsed = 're-enabled';
     } else if (repairReason === 'backup') {
       const quickOp = currentProcess.find(op => op?.type === 'Quick Setting Operator') || defaultQuickSetting;
-      const otherOps = currentProcess.filter(op => {
-        if (!op || op.type === 'Quick Setting Operator') return false;
-        if (op.type === 'Script Operator') {
-          const emptyWiped = !op.args || typeof op.args.content !== 'string' || !op.args.content.trim();
-          if (emptyWiped || op.id === validBackupOp.id) return false;
-        }
-        return true;
-      });
-      nextProcess = [quickOp, validBackupOp, ...otherOps];
+      const otherOps = orderedOps.slice();
+      otherOps.splice(slot.index, slot.replace, validBackupOp);
+      nextProcess = [quickOp, ...otherOps];
       modeUsed = 'restored-backup';
     } else {
       throw new Error('E_ENGINE_REPAIR_UNAVAILABLE');
@@ -292,6 +318,11 @@ if (runStatus) {
 
   const secretsFileBound = secretNames.length === 1;
   let hasSecretsFile = false;
+  const testId = apiTest ? request.headers?.['x-proxyflow-provider'] : '';
+  if (apiTest && (!KNOWN_PROVIDERS.has(testId) || !secretsFileBound || !usesPolicyEngine || engineOps.length !== 1)) {
+    throw new Error('E_ENGINE_CONFIG_BINDING');
+  }
+  let credential;
   const configuredApis = new Set();
   const incompleteApis = {};
   let resolvedBark = null;
@@ -328,6 +359,7 @@ if (runStatus) {
             else if (id === 'abstract' && fk === 'product' && val !== 'ip_intelligence') missing.push('product');
           }
           if (!missing.length) {
+            if (id === testId) credential = entry;
             configuredApis.add(id);
             delete incompleteApis[id];
           } else if (!configuredApis.has(id)) {
@@ -338,6 +370,17 @@ if (runStatus) {
     } catch { /* ignore malformed secrets file in metadata summary */ }
   }
 
+  const engineArgs = engineOps[0]?.args?.arguments ?? {};
+  let ipSettings;
+  try {
+    ipSettings = JSON.parse(allFiles.find(f => f.name === activePolicyFile)?.content)?.workbench?.engine?.iplens;
+  } catch { /* Missing policy has no saved settings. */ }
+  const apiOptions = {
+    configured: [...configuredApis], testId, credential, $: $substore,
+    store: typeof scriptResourceCache === 'undefined' ? null : scriptResourceCache,
+    settings: { ...ipSettings, ...engineArgs },
+  };
+  const diagnostics = /*__API_DIAGNOSTICS__*/ {};
   const requestedRun = request.headers?.['x-proxyflow-request-id'];
   const rawRunState = requestedRun
     ? globalThis.__pwRunsByRequest?.get(JSON.stringify([collection, outputFile, requestedRun]))
@@ -365,6 +408,7 @@ if (runStatus) {
     hasSecretsFile,
     secretsFileBound,
     configuredApiCount: configuredApis.size,
+    ...diagnostics,
     configuredApis: [...configuredApis].sort(),
     incompleteApis,
     notify: resolvedBark

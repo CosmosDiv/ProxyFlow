@@ -93,7 +93,7 @@ try {
   await upload('template', 'base.yaml', JSON.stringify(complexTemplate));
   await page.getByRole('dialog', { name: '确认模板导入' }).waitFor();
   await click('template-apply');
-  await page.getByRole('status').getByText('已应用基础 YAML').waitFor();
+  await page.getByRole('status').getByText('已应用模板，包含').waitFor();
 
   await click('view', 'node');
   await click('node-sub', 'sources');
@@ -193,12 +193,25 @@ try {
   await click('addmember', 'group:Auto-HK');
   await page.locator('.drawerbody').getByRole('checkbox', { name: 'JP-Tokyo-01', exact: true }).check();
   await click('picker-apply');
+  await click('addmember', 'group:Auto-HK');
+  for (const name of ['JP-Tokyo-01', 'HK-IEPL-02']) {
+    const existing = page.locator('.drawerbody').getByRole('checkbox', { name, exact: true });
+    assert.ok(await existing.isChecked() && await existing.isDisabled());
+  }
+  assert.ok(await act('picker-apply').isDisabled());
+  await click('close');
   // Move JP-Tokyo-01 up inline
   await click('member-move', '1:-1');
   await shot(page, 'c03-groups-members.png');
 
-  // Check Empty-Test (normal empty fallback group)
+  for (const group of ['Proxy', 'Auto-HK', 'Front-Pool', 'AI-Service']) {
+    await click('navgroup', 'group:' + group);
+    assert.equal(await act('import-resolve').count(), 0, group);
+  }
+  // A blank imported group automatically falls back to REJECT without requiring a manual click.
   await click('navgroup', 'group:Empty-Test');
+  assert.equal(await act('import-resolve').count(), 0);
+  assert.equal(await act('import-reject').count(), 0);
   assert.match(await page.locator('.detail-pane').innerText(), /暂无成员/);
   assert.match(await page.locator('.detail-pane').innerText(), /REJECT 拒绝连接/);
   await shot(page, 'c04-empty-group.png');
@@ -209,7 +222,7 @@ try {
   const stats = await page.locator('.diag-stat strong').allInnerTexts();
   assert.deepEqual(stats, ['0', '1', '1'], `Expected 0 errors, 1 chain-path warning, 1 empty-group info, got ${JSON.stringify(stats)}`);
   assert.match(await page.locator('.workspace-main').innerText(), /Empty-Test/);
-  assert.match(await page.locator('.workspace-main').innerText(), /2 项保留语义说明/);
+  assert.match(await page.locator('.workspace-main').innerText(), /2 项补充说明/);
   await shot(page, 'c05-diagnostics-quiet.png');
 
   // UX-05: Matrix view
@@ -344,14 +357,14 @@ try {
   // Start with a standard template (1 history entry)
   const revTemplate = {
     mode: 'rule',
-    'proxy-groups': [{ name: 'Main', type: 'select' }, { name: 'Alt', type: 'select' }],
+    'proxy-groups': [{ name: 'Main', type: 'select' }, { name: 'Alt', type: 'select', proxies: ['REJECT'] }],
     rules: ['MATCH,Main'],
   };
   await rClick('view', 'template');
   await rUpload('template', 'rev-base.yaml', JSON.stringify(revTemplate));
   await revPage.getByRole('dialog', { name: '确认模板导入' }).waitFor();
   await rClick('template-apply');
-  await revPage.getByRole('status').getByText('已应用基础 YAML').waitFor();
+  await revPage.getByRole('status').getByText('已应用模板，包含').waitFor();
 
   // Case 1: Offline source first import must NOT enter edit history
   await rClick('view', 'node');
@@ -359,7 +372,7 @@ try {
   await revPage.locator('[data-field="offlineSourceId"]').fill('Source-A');
   await rUpload('nodes', 'src-a-v1.yaml', JSON.stringify({ proxies: [makeProxy('HK-A1', 4001, 'ss')] }));
   await revPage.getByRole('status').getByText('已载入节点来源 · Source-A').waitFor();
-  assert.deepEqual(await rHistoryTitles(), ['应用 YAML 模板候选', '初始编辑基线']);
+  assert.deepEqual(await rHistoryTitles(), ['应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #1 BEFORE resource replacement: add HK-A1 to Main
   await rClick('view', 'group');
@@ -376,9 +389,9 @@ try {
     proxies: [makeProxy('HK-A1', 4001, 'ss'), makeProxy('HK-A2', 4002, 'ss')],
   }));
   await revPage.getByRole('status').getByText('已载入节点来源 · Source-A').waitFor();
-  assert.ok(confirmMessages.some(msg => msg.includes('不进入编辑历史') && !msg.includes('替换后可撤销')),
+  assert.ok(confirmMessages.some(msg => (msg.includes('替换后无法撤销') || msg.includes('不进入编辑历史')) && !msg.includes('替换后可撤销')),
     `Expected updated replace confirm message, got: ${JSON.stringify(confirmMessages)}`);
-  assert.deepEqual(await rHistoryTitles(), ['手动添加成员', '应用 YAML 模板候选', '初始编辑基线']);
+  assert.deepEqual(await rHistoryTitles(), ['手动添加成员', '应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #2 AFTER resource replacement: change HK-A2 role to front
   await rClick('node-sub', 'list');
@@ -395,7 +408,7 @@ try {
   assert.match(await revPage.locator('.drawerbody').innerText(), /不进入编辑历史/);
   await rClick('confirm');
   await revPage.getByRole('status').getByText('已移除来源 · Source-B').waitFor();
-  assert.deepEqual(await rHistoryTitles(), ['修改节点用途', '手动添加成员', '应用 YAML 模板候选', '初始编辑基线']);
+  assert.deepEqual(await rHistoryTitles(), ['修改节点用途', '手动添加成员', '应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #3: add HK-A1 to Alt so we can test both quick undo and jump-to-step rollback
   await rClick('view', 'group');
@@ -423,6 +436,10 @@ try {
   assert.doesNotMatch(nodeListText, /SG-B1/);
   await revPage.locator('.sidelist').getByRole('button', { name: 'HK-A2' }).click();
   assert.equal(await revPage.locator('[data-field="inline-node-role"]').inputValue(), 'normal');
+
+  await rClick('view', 'group');
+  await rClick('navgroup', 'group:Main');
+  assert.equal(await revPage.locator('[data-act="import-resolve"]').count(), 0);
 
   // Case 5: Backup export & restore produces identical nodes & compiled YAML
   await rClick('view', 'output');
@@ -476,11 +493,12 @@ try {
   };
   await rClick('view', 'template');
   await rUpload('template', 'with-static.yaml', JSON.stringify(extractedTpl));
-  await revPage.getByRole('dialog', { name: '应用 YAML 模板候选' }).waitFor();
+  await revPage.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
   await revPage.getByRole('combobox', { name: '顶层节点处理方式' }).selectOption('yes');
-  assert.match(await revPage.locator('.drawerbody').innerText(), /重置本次会话的编辑历史基线/);
+  assert.match(await revPage.locator('.drawerbody').innerText(), /清空本页的编辑历史/);
+  await rClick('template-members', 'file');
   await rClick('template-apply');
-  await revPage.getByRole('status').getByText('编辑历史基线已重置').waitFor();
+  await revPage.getByRole('status').getByText('编辑历史已重置').waitFor();
   // Undo must now be disabled because pre-extraction history was bounded cleanly
   assert.equal(await rAct('undo').isDisabled(), true, 'Undo must be disabled immediately after template+extraction reset');
   // Subsequent authoring edit after the boundary IS undoable without touching extracted source
@@ -514,7 +532,7 @@ try {
   await draftPage.locator('[data-file="backup"]').setInputFiles({
     name: 'unfinished-draft.json', mimeType: 'application/json', buffer: Buffer.from(draftText),
   });
-  await draftPage.getByRole('status').getByText('已恢复未验证草稿（编辑历史基线已重置）').waitFor();
+  await draftPage.getByRole('status').getByText('已恢复未验证草稿（编辑历史已重置）').waitFor();
   assert.equal(await draftPage.locator('button[data-act="undo"]:visible').first().isDisabled(), true,
     'Undo must be disabled immediately after unverified draft restore');
   await draftPage.close();

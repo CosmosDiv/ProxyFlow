@@ -2800,6 +2800,36 @@ export const IPLENS_CONTRACT = Object.freeze({
           "type": "bool",
           "access": "observed_unverified",
           "dataset": "ipinfo"
+        },
+        {
+          "field": "geo.region",
+          "path": [
+            "data",
+            "region"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipinfo"
+        },
+        {
+          "field": "factor.mobile",
+          "path": [
+            "data",
+            "is_mobile"
+          ],
+          "type": "bool",
+          "access": "observed_unverified",
+          "dataset": "ipinfo"
+        },
+        {
+          "field": "factor.satellite",
+          "path": [
+            "data",
+            "is_satellite"
+          ],
+          "type": "bool",
+          "access": "observed_unverified",
+          "dataset": "ipinfo"
         }
       ]
     },
@@ -3001,6 +3031,64 @@ export const IPLENS_CONTRACT = Object.freeze({
           "dataset": "ipwhois"
         },
         {
+          "field": "geo.region",
+          "path": [
+            "region"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
+          "field": "geo.city",
+          "path": [
+            "city"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
+          "field": "network.asn",
+          "path": [
+            "connection",
+            "asn"
+          ],
+          "type": "asn",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
+          "field": "network.org",
+          "path": [
+            "connection",
+            "org"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
+          "field": "network.isp",
+          "path": [
+            "connection",
+            "isp"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
+          "field": "type.company",
+          "path": [
+            "connection",
+            "type"
+          ],
+          "type": "text",
+          "access": "observed_unverified",
+          "dataset": "ipwhois"
+        },
+        {
           "field": "factor.proxy",
           "path": [
             "security",
@@ -3066,7 +3154,10 @@ export const IPLENS_CONTRACT = Object.freeze({
         { "field": "factor.hosting", "path": ["is_hosting"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
         { "field": "factor.residential_proxy", "path": ["is_residential_proxy"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
         { "field": "factor.mobile", "path": ["is_mobile"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
-        { "field": "factor.spam", "path": ["is_spam"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" }
+        { "field": "factor.spam", "path": ["is_spam"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
+        { "field": "factor.abuse", "path": ["is_abuse"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
+        { "field": "factor.bot", "path": ["is_bot"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" },
+        { "field": "factor.attacker", "path": ["is_attacker"], "type": "bool", "access": "observed_unverified", "dataset": "ipok" }
       ]
     },
     "ipxal_web": {
@@ -3085,6 +3176,7 @@ export const IPLENS_CONTRACT = Object.freeze({
         { "field": "network.org", "path": ["org"], "type": "text", "access": "observed_unverified", "dataset": "ipxal" },
         { "field": "type.usage", "path": ["ipType"], "type": "text", "access": "observed_unverified", "dataset": "ipxal" },
         { "field": "scores.risk", "path": ["risk"], "type": "percent", "access": "observed_unverified", "dataset": "ipxal" },
+        { "field": "factor.proxy", "path": ["is_proxy"], "type": "bool", "access": "observed_unverified", "dataset": "ipxal" },
         { "field": "factor.hosting", "path": ["is_hosting"], "type": "bool", "access": "observed_unverified", "dataset": "ipxal" },
         { "field": "factor.vpn", "path": ["is_vpn"], "type": "bool", "access": "observed_unverified", "dataset": "ipxal" },
         { "field": "factor.tor", "path": ["is_tor"], "type": "bool", "access": "observed_unverified", "dataset": "ipxal" },

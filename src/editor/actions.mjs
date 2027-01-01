@@ -14,14 +14,32 @@ export function membership(settings, name) {
 export const groupLayout = project => project.policy.workbench?.layout ??
   project.template['proxy-groups'].map(group => ({ base: group.name, name: group.name }));
 
+export function resolvePending(settings, name) {
+  const remaining = settings.pendingImport?.filter(group => group !== name) ?? [];
+  if (remaining.length) settings.pendingImport = remaining;
+  else delete settings.pendingImport;
+}
+
+export function completeBlankImport(project, settings, name) {
+  if (!settings.pendingImport?.includes(name)) return;
+  const base = settings.layout?.find(row => row.name === name)?.base ?? name;
+  const detail = project.importDetails?.find(row => row.group === base);
+  // Adding members alone cannot acknowledge lost references or unsupported selectors.
+  if (detail?.blank === true && !detail.missing.length) resolvePending(settings, name);
+}
+
 export function adjustMember(project, group, resource, action) {
   if (resource.kind === 'node' && !resource.id) return project;
   return changePolicy(project, (policy, settings) => {
+    if (action === 'add') completeBlankImport(project, settings, group.name);
     const spec = membership(settings, group.name);
     if (resource.kind === 'group' || !resource.id) {
       const fixed = new Set(spec.fixed ?? group.fixed ?? []);
       if (action === 'add') fixed.add(resource.name);
-      else fixed.delete(resource.name);
+      else {
+        fixed.delete(resource.name);
+        if (Array.isArray(spec.order)) spec.order = spec.order.filter(ref => ref !== resource.name);
+      }
       spec.fixed = [...fixed];
       return;
     }

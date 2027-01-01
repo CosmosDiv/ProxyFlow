@@ -40,6 +40,15 @@ npm audit --package-lock-only --include=dev
 npm ci --include=dev --no-audit
 npm run package
 
+# Use the actual 0.5.0 sources when history is available. Never relabel a new build as old.
+previous_commit=d15d0f64caa405522d15e17f14c0edad4c6e7b07
+if [[ -z ${PW_PREVIOUS_DIST:-} ]] && git cat-file -e "$previous_commit^{commit}" 2>/dev/null; then
+  mkdir "$pw_work/previous"
+  git archive "$previous_commit" | tar -xf - -C "$pw_work/previous"
+  (cd "$pw_work/previous" && npm ci --include=dev --no-audit --offline && npm run build)
+  export PW_PREVIOUS_DIST="$pw_work/previous/dist"
+fi
+
 pw_version=$(node -p "require('./package.json').version")
 pw_candidate="ProxyFlow-$pw_version-candidate"
 (cd dist && shasum -a 256 -c "$pw_candidate.tar.gz.sha256")
@@ -49,12 +58,17 @@ tar -xzf "dist/$pw_candidate.tar.gz" -C "$pw_work"
   shasum -a 256 -c SHA256SUMS
   npm ci --include=dev --no-audit --offline
   npm test
+  node scripts/bench-pipeline.mjs
   # Exercise the exact script and HTML in the archive before rebuilding them.
-  node scripts/check-install.mjs
+  node scripts/check-install.mjs --quick
+  PW_PREVIOUS_DIST= node scripts/check-install.mjs
+  if [[ -n ${PW_PREVIOUS_DIST:-} ]]; then node scripts/check-install.mjs; fi
   node scripts/check-workbench.mjs
   node scripts/check-experience.mjs
   node scripts/check-standard.mjs
   node scripts/check-reliability.mjs
+  node scripts/check-ux-051.mjs
+  node scripts/check-capacity.mjs
   node scripts/test-integration.mjs --browser
   node scripts/test-front-empty-reject.mjs
   node scripts/test-chain.mjs

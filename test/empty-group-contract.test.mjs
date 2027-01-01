@@ -78,6 +78,7 @@ test('EMPTY-02 & EMPTY-03: normal explicit empty group derives REJECT without mu
     assert.deepEqual(outGroup.proxies, ['REJECT'], `${name} output should derive REJECT`);
     const groupView = emptyResult.groups.find(g => g.group === name);
     assert.equal(groupView.emptyFallback, 'REJECT');
+    assert.equal(groupView.emptyReason, name === 'Auto-HK' ? 'no_match' : 'unconfigured');
     assert.ok(emptyResult.diagnostics.some(d => d.code === 'I_EMPTY_GROUP_REJECT_FALLBACK' && d.severity === 'info' && d.detail === name));
   }
   // Editor resourceView must treat derived REJECT as 0 actual members while keeping outputMembers
@@ -112,8 +113,8 @@ test('EMPTY-02 & EMPTY-03: normal explicit empty group derives REJECT without mu
   assert.deepEqual(manualView.members, ['REJECT']);
 });
 
-test('EMPTY-05 & EMPTY-06: empty static front-only select derives REJECT while manual REJECT, nested front, critical, non-front chain targets, role-restricted, upstream-rejected, incomplete stay blocked', async () => {
-  // 1a. 0.4.6-A (Mihomo v1.19.34 verified): explicit managed static front-only select group derives system REJECT when empty
+test('EMPTY-05 & EMPTY-06: empty static front/chain paths derive REJECT while manual builtins, critical, emptyAction:fail, role-restricted, upstream-rejected, incomplete stay blocked', async () => {
+  // 1a. Explicit managed static front-only select group derives system REJECT when empty
   const frontEmpty = await makeStandardFixture();
   frontEmpty.policy.groups['Front-Pool'].include = [];
   const frontRes = compile(frontEmpty);
@@ -132,9 +133,11 @@ test('EMPTY-05 & EMPTY-06: empty static front-only select derives REJECT while m
   assert.equal(manualRejRes.ok, false);
   assert.ok(codes(manualRejRes).includes('E_ROLE_FRONT_MEMBER'));
 
-  // 1c. Replacement protection: nested empty front group MUST STILL block via E_UNVERIFIED_ENTRY
+  // 1c. Mihomo v1.19.34 verified: nested empty front group derives fail-closed REJECT cleanly
   const nestedFront = await makeStandardFixture();
   nestedFront.policy.groups['Front-Pool'].include = [];
+  nestedFront.policy.groups['Fallback-Group'].include = [nestedFront.nodes[0].id];
+  nestedFront.policy.groups['LB-Group'].include = [nestedFront.nodes[0].id];
   nestedFront.template['proxy-groups'].push({ name: 'Outer-Front', type: 'select' });
   nestedFront.policy.workbench.templateId = await digestIdentity(nestedFront.template);
   nestedFront.policy.workbench.groupRoles = ['Front-Pool', 'Outer-Front'];
@@ -143,8 +146,9 @@ test('EMPTY-05 & EMPTY-06: empty static front-only select derives REJECT while m
   nestedFront.policy.workbench.derived = { 'i1-line': { name: 'Nested-Line', nodeId: nestedFront.nodes[1].id } };
   nestedFront.policy.chains = { overrides: { 'i1-line': { kind: 'group', name: 'Outer-Front' } } };
   const nestedRes = compile(nestedFront);
-  assert.equal(nestedRes.ok, false);
-  assert.ok(codes(nestedRes).includes('E_UNVERIFIED_ENTRY'));
+  assert.equal(nestedRes.ok, true, JSON.stringify(nestedRes.diagnostics));
+  assert.deepEqual(nestedRes.config['proxy-groups'].find(g => g.name === 'Front-Pool').proxies, ['REJECT']);
+  assert.equal(nestedRes.groups.find(g => g.group === 'Front-Pool').frontEmptyFallback, true);
 
   // 1d. Replacement protection: front-only group with explicit emptyAction: fail or critical STILL blocks
   const frontFail = await makeStandardFixture();
@@ -152,36 +156,59 @@ test('EMPTY-05 & EMPTY-06: empty static front-only select derives REJECT while m
   frontFail.policy.groups['Front-Pool'].emptyAction = 'fail';
   assert.ok(codes(compile(frontFail)).includes('E_EMPTY_GROUP'));
 
-  // 2. Critical group cannot fall back to REJECT
+  // 2. Critical group cannot fall back to REJECT (own empty OR empty child)
   const critEmpty = await makeStandardFixture();
   critEmpty.policy.groups['Fallback-Group'] = { mode: 'hybrid', match: { anyOf: [] }, include: [], exclude: [], critical: true };
   const critRes = compile(critEmpty);
   assert.equal(critRes.ok, false);
   assert.ok(codes(critRes).includes('E_EMPTY_GROUP'));
 
-  // 3. Direct chain target group (even if NOT marked front-only) cannot fall back to REJECT
+  const critChild = await makeStandardFixture();
+  critChild.policy.groups.Proxy = { mode: 'hybrid', match: { anyOf: [] }, include: [], exclude: [], critical: true };
+  critChild.policy.workbench.memberships['Auto-HK'].rule = { field: 'name', op: 'contains', values: ['NONE'] };
+  const critChildRes = compile(critChild);
+  assert.equal(critChildRes.ok, false);
+  assert.ok(codes(critChildRes).includes('E_UNVERIFIED_ENTRY'));
+
+  // 3. Direct chain target group (including url-test / ordinary group) derives fail-closed REJECT when empty, and recovers cleanly
   const directChain = await makeStandardFixture({
     groupRoles: [],
     chains: { overrides: {} },
   });
-  directChain.policy.chains.overrides[directChain.nodes[1].id] = { kind: 'group', name: 'Front-Pool' };
-  directChain.policy.groups['Front-Pool'].include = [];
+  directChain.policy.chains.overrides[directChain.nodes[1].id] = { kind: 'group', name: 'Auto-HK' };
+  directChain.policy.workbench.memberships['Auto-HK'].rule = { field: 'name', op: 'contains', values: ['NONE'] };
   const directRes = compile(directChain);
-  assert.equal(directRes.ok, false);
-  assert.ok(codes(directRes).includes('E_EMPTY_GROUP') || codes(directRes).includes('E_UNVERIFIED_ENTRY'));
+  assert.equal(directRes.ok, true, JSON.stringify(directRes.diagnostics));
+  assert.deepEqual(directRes.config['proxy-groups'].find(g => g.name === 'Auto-HK').proxies, ['REJECT']);
+  assert.equal(directRes.groups.find(g => g.group === 'Auto-HK').frontEmptyFallback, true);
+  assert.ok(codes(directRes).includes('I_EMPTY_FRONT_GROUP_REJECT_FALLBACK'));
+  directChain.policy.workbench.memberships['Auto-HK'].rule = { field: 'name', op: 'contains', values: ['HK'] };
+  const directRecovered = compile(directChain);
+  assert.equal(directRecovered.ok, true);
+  assert.deepEqual(directRecovered.config['proxy-groups'].find(g => g.name === 'Auto-HK').proxies, ['HK-01']);
 
-  // 4. Transitive chain target group (ChainParent -> EmptyChild) MUST block via E_UNVERIFIED_ENTRY
+  // 4. Transitive chain target group (ChainParent -> [EmptyChild, WorkingGroup]) allows derived empty REJECT,
+  //    while manual DIRECT or manual REJECT anywhere in the chain path MUST STILL block via E_UNVERIFIED_ENTRY
   const transChain = await makeStandardFixture({
     groupRoles: [],
     chains: { overrides: {} },
   });
   transChain.policy.chains.overrides[transChain.nodes[1].id] = { kind: 'group', name: 'Front-Pool' };
   transChain.policy.groups['Front-Pool'].include = [];
-  transChain.policy.workbench.memberships['Front-Pool'] = { fixed: ['Auto-HK'] };
+  transChain.policy.groups['Fallback-Group'].include = [transChain.nodes[0].id];
+  transChain.policy.workbench.memberships['Front-Pool'] = { fixed: ['Auto-HK', 'Fallback-Group'] };
   transChain.policy.workbench.memberships['Auto-HK'].rule = { field: 'name', op: 'contains', values: ['NONE'] };
   const transRes = compile(transChain);
-  assert.equal(transRes.ok, false);
-  assert.ok(codes(transRes).includes('E_UNVERIFIED_ENTRY'));
+  assert.equal(transRes.ok, true, JSON.stringify(transRes.diagnostics));
+  assert.deepEqual(transRes.config['proxy-groups'].find(g => g.name === 'Auto-HK').proxies, ['REJECT']);
+
+  const manualDirectTrans = structuredClone(transChain);
+  manualDirectTrans.policy.workbench.memberships['Auto-HK'] = { fixed: ['DIRECT'] };
+  assert.ok(codes(compile(manualDirectTrans)).includes('E_UNVERIFIED_ENTRY'));
+
+  const manualRejectTrans = structuredClone(transChain);
+  manualRejectTrans.policy.workbench.memberships['Auto-HK'] = { fixed: ['REJECT'] };
+  assert.ok(codes(compile(manualRejectTrans)).includes('E_UNVERIFIED_ENTRY'));
 
   // 5. Upstream-rejected manual member cannot disguise empty group as normal fallback
   const rejEmpty = await makeStandardFixture();

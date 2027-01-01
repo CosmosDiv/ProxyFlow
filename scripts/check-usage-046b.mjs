@@ -146,7 +146,9 @@ try {
   await page.locator('[data-act="view"][data-id="group"]').click();
   await page.locator('.sidelist button', { hasText: '晨光' }).first().click();
   const usageCard = page.locator('details[data-group-usage="晨光"]');
-  assert.match(await usageCard.locator('summary').innerText(), /使用位置\s*5/);
+  assert.equal(await usageCard.evaluate(el => el.open), false);
+  await usageCard.locator('summary').click();
+  assert.match(await usageCard.locator('summary').innerText(), /谁在引用本组\s*5/);
   assert.match(await usageCard.locator('summary').innerText(), /4 条规则 · 1 个上级组/);
   const usageText = await usageCard.innerText();
   assert.match(usageText, /DOMAIN,chat\.example\.invalid,晨光/);
@@ -171,11 +173,13 @@ try {
 
   // Zero-reference group 晨光-备用
   await page.locator('.sidelist button', { hasText: '晨光-备用' }).first().click();
+  await page.locator('details[data-group-usage="晨光-备用"] summary').click();
   assert.match(await page.locator('details[data-group-usage="晨光-备用"]').innerText(), /暂未发现直接引用/);
 
   // Entry group usage shows 线路乙 -> jump directly to 线路乙 detail
   await page.locator('.sidelist button', { hasText: 'Entry' }).first().click();
   const entryUsage = page.locator('details[data-group-usage="Entry"]');
+  await entryUsage.locator('summary').click();
   assert.match(await entryUsage.innerText(), /线路乙/);
   await entryUsage.locator('[data-act="open-line"][data-id="i1-yi"]').click();
 
@@ -292,6 +296,41 @@ try {
   await page.locator('[data-act="theme-set"][data-id="light"]').click();
   await page.locator('[data-act="view"][data-id="group"]').click();
   await page.locator('select[data-field="mobilegroup"]').selectOption('group:晨光');
+  const mobileNewGroup = page.locator('.mobilepick [data-act="newgroup"]');
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    // Intrinsic select width must not push the adjacent action off-screen.
+    await page.locator('select[data-field="mobilegroup"] option:checked').evaluate(option => {
+      option.textContent = '很长的策略组名称'.repeat(15);
+    });
+    const box = await mobileNewGroup.boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= width, `Mobile New button fits at ${width}px: ${JSON.stringify(box)}`);
+    await mobileNewGroup.click();
+    await page.keyboard.press('Escape');
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('[data-act="view"][data-id="settings"]').click();
+  await page.locator('input[data-file="backup"]').setInputFiles({
+    name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{broken'),
+  });
+  const mobileError = page.locator('.notice[role="alert"]');
+  await mobileError.waitFor();
+  for (const [width, fontSize] of [[390, ''], [320, '20px']]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.locator('.foot .foot-status').evaluate((el, size) => {
+      el.style.fontSize = size;
+      for (const line of el.children) line.style.fontSize = size;
+    }, fontSize);
+    const gap = await mobileError.evaluate(el => {
+      const foot = document.querySelector('.foot');
+      return foot.getBoundingClientRect().top - el.getBoundingClientRect().bottom;
+    });
+    assert.ok(gap >= 8, 'Notice must sit above the entire wrapping footer');
+  }
+  await mobileError.getByRole('button', { name: '关闭提示' }).click();
+  await mobileError.waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('[data-act="view"][data-id="group"]').click();
   await shot(page, 'b09-mobile-390-group-usage-light.png');
 
   // 5. Paused landing scenario (L absent): paused lines directly inspectable in 链式线路 + 暂未生效 in 策略组 + 0 enabled matrix cells
@@ -309,7 +348,7 @@ try {
   assert.match(await page.locator('.detail-pane').innerText(), /线路甲/);
   assert.match(await page.locator('.detail-pane').innerText(), /已暂停/);
   assert.match(await page.locator('.detail-pane').innerText(), /晨光/);
-  assert.equal(await page.locator('[data-act="line-assign"]').count(), 0, 'Paused line must NOT offer group assignment');
+  assert.equal(await page.locator('[data-act="line-assign"]').count(), 0, 'Missing-node ghost line must NOT offer new group assignment');
   await shot(page, 'b10-paused-line-detail.png');
 
   await page.locator('[data-act="view"][data-id="group"]').click();
@@ -353,11 +392,12 @@ try {
   // Navigate to 晨光 -> locate sub-rules:work:1 -> empty YAML stays empty, NOT overwritten by baseText!
   await page.locator('[data-act="view"][data-id="group"]').click();
   await page.locator('.sidelist button', { hasText: '晨光' }).first().click();
+  if (!await usageCard.evaluate(el => el.open)) await usageCard.locator('summary').click();
   await page.locator('details[data-group-usage="晨光"] [data-act="locate-rule"][data-id="sub-rules:work:1"]').click();
   await page.locator('[data-rule-id="sub-rules:work:1"].rule-highlight').waitFor();
   assert.equal(await page.locator('#template-yaml-editor').inputValue(), '', 'Cleared templateText must survive cross-page rule locate');
   assert.doesNotMatch(await page.locator('.page-head').innerText(), /与当前方案一致/);
-  assert.match(await page.locator('.page-head').innerText(), /候选为空/);
+  assert.match(await page.locator('.page-head').innerText(), /模板内容为空/);
   assert.equal(await page.locator('[data-act="template-check"]').isDisabled(), true);
 
   // B-R3: Click 查看组 on highlighted rule -> ← 返回 YAML 模板 restores EXACT highlight on sub-rules:work:1 -> 2nd ← 返回 策略组「晨光」!
@@ -387,6 +427,7 @@ try {
   //    First locate a rule on control draft, THEN import same-name.json from Settings -> navHistory & highlight must be cleared!
   await page.locator('[data-act="view"][data-id="group"]').click();
   await page.locator('.sidelist button', { hasText: '晨光' }).first().click();
+  if (!await usageCard.evaluate(el => el.open)) await usageCard.locator('summary').click();
   await page.locator('details[data-group-usage="晨光"] [data-act="locate-rule"][data-id="sub-rules:work:1"]').click();
   await page.locator('[data-rule-id="sub-rules:work:1"].rule-highlight').waitFor();
 
@@ -428,11 +469,11 @@ try {
   assert.match(await page.locator('.detail-pane').innerText(), /节点属性/);
   assert.match(await page.locator('.detail-pane').innerText(), /线路甲/);
 
-  // Verify B-R1 same-name Matrix: default available hides paused i1-jia; all & line show disabled unchecked paused i1-jia!
+  // Verify B-R1 same-name Matrix: default available hides missing-node paused i1-jia; all & line show disabled unchecked paused i1-jia!
   await page.locator('[data-act="view"][data-id="matrix"]').click();
   await page.locator('[data-act="mxedit"]').click();
   const pausedCellSel = `input[data-cell='["group:晨光","i1-jia"]']`;
-  assert.equal(await page.locator(pausedCellSel).count(), 0, 'Default available matrix must hide paused i1-jia');
+  assert.equal(await page.locator(pausedCellSel).count(), 0, 'Default available matrix must hide missing-node paused i1-jia');
   await page.locator('select[data-field="matrixScope"]').selectOption('all');
   assert.equal(await page.locator(pausedCellSel).count(), 1);
   assert.equal(await page.locator(pausedCellSel).isChecked(), false);

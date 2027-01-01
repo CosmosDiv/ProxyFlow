@@ -131,8 +131,12 @@ test('Node list sorting strips visual prefixes, groups countries naturally, and 
   // A: AU 01 (6), B: 北京入口 (5), H: HK 2 (3) < HK 10 (2), S: 上海中转 (4), U: US 02 (1)
   assert.deepEqual(byAlpha, ['6', '5', '3', '2', '4', '1']);
 
-  const byGrade = sortNodesForList(nodes, 'grade').map(n => n.key);
-  assert.deepEqual(byGrade, ['4', '2', '6', '1', '3', '5']);
+  const exempt = { key: '7', name: 'A', detection: { status: 'exempt' }, attributes: { grade: 'clean', riskScore: 0 } };
+  const byGrade = sortNodesForList([exempt, ...nodes], 'grade').map(n => n.key);
+  assert.deepEqual(byGrade, ['4', '2', '6', '1', '3', '5', '7']);
+
+  const v3 = nodes.map(n => ({ ...n, attributes: { ...n.attributes, riskModel: 'iplens.v3' } }));
+  assert.deepEqual(sortNodesForList(v3, 'grade').map(n => n.key), ['6', '2', '4', '1', '3', '5']);
 
   const bySource = sortNodesForList(nodes, 'source').map(n => n.key);
   assert.deepEqual(bySource, ['2', '4', '3', '1', '6', '5']);
@@ -352,7 +356,7 @@ test('VT/OTX threat signal sources survive snapshot qualityProfile projection', 
         factors: {},
         scores: {},
         indicators: {
-          'virustotal_api.malicious_engine_hit': [{ value: 2 }],
+          'virustotal_api.malicious_engine_hit': [{ value: 3 }],
           'otx_api.pulse_hit': [{ value: 3 }],
         },
       },
@@ -459,6 +463,11 @@ test('Targeted on-demand refresh re-probes ONLY targeted nodeId, preserves exemp
   const pExempt = { name: 'Home ISP', type: 'vless', server: '198.51.100.33', port: 443, uuid: 'u33', _subName: 'ExemptSub' };
   const id1 = await stableNodeId(p1);
   const idExempt = await stableNodeId(pExempt);
+  const { refreshTargetPattern } = await import('../src/snapshots.mjs');
+  assert.ok(refreshTargetPattern.test([id1, idExempt].join(',')));
+  assert.ok(refreshTargetPattern.test(Array(50).fill(id1).join(',')));
+  assert.ok(!refreshTargetPattern.test(Array(51).fill(id1).join(',')));
+  assert.ok(!refreshTargetPattern.test(id1 + ',invalid'));
 
   const cache = createMemoryCache();
   let eipProbes = [];
@@ -496,7 +505,9 @@ test('Targeted on-demand refresh re-probes ONLY targeted nodeId, preserves exemp
   const baseArgs = { channelProfile: 'web3', exemptSources: 'ExemptSub', eipSuccessMinutes: 240, riskTtlHours: 168 };
 
   // Cold run: probes both p1 & p2, skips pExempt
-  await runIPLens([p1, p2, pExempt], { args: baseArgs, cache, transport, produce, metaController });
+  const progress = [];
+  await runIPLens([p1, p2, pExempt], { args: baseArgs, cache, transport, produce, metaController, onProgress: p => progress.push(p) });
+  assert.deepEqual(progress.filter(p => p.phase === 'self').map(p => [p.done, p.total]), [[0, 2], [1, 2], [2, 2]]);
   assert.ok(eipProbes.includes('198.51.100.11') && eipProbes.includes('198.51.100.22'));
   assert.ok(!eipProbes.includes('198.51.100.33'), 'exempt node must never be probed');
 
@@ -680,7 +691,7 @@ test('ux060: strict global filter allowFailed opt-in, probe errorReason projecti
 
   applyQualityPresetToDraft(draft, 'clean-moderate', { allowFailed: true });
   const strictAllowFailedRule = filterTree(draft);
-  assert.equal(detectQualityPreset(strictAllowFailedRule), 'clean-moderate');
+  assert.equal(detectQualityPreset(strictAllowFailedRule), 'custom');
   assert.equal(detectQualityAllowFailed(strictAllowFailedRule), true);
   assert.match(describeRule(strictAllowFailedRule), /IP 质量：只保留纯净和正常（含免测与探测未通）/);
   const reopened = openFilter(strictAllowFailedRule, null, false, null);
@@ -699,7 +710,10 @@ test('ux060: strict global filter allowFailed opt-in, probe errorReason projecti
       cache: createMemoryCache(),
       produce: arr => arr,
       metaController: { async start(ns) { return { pid: 1, proxies: ns.map(n => `mock://${n.server}:${n.port}`) }; }, async stop() {} },
-      transport: async () => { throw new Error('ETIMEDOUT while connecting to proxy'); },
+      transport: async ({ url }) => {
+        if (/api6\.ipify|ipv6\.icanhazip|6\.ident\.me/.test(url)) throw new Error('TLS handshake failed');
+        throw new Error('ETIMEDOUT while connecting to proxy');
+      },
     },
   );
   const rq = readQuality(failRes.proxies[0], Date.now());
@@ -711,8 +725,8 @@ test('ux060: strict global filter allowFailed opt-in, probe errorReason projecti
     attributes: rq.attributes,
   });
   assert.match(reportExcluded, /失败归类/);
-  assert.match(reportExcluded, /连接超时/);
-  assert.match(reportExcluded, /当前被排除是因为全局筛选开启了严格模式/);
+  assert.match(reportExcluded, /IPv4 出口检测 连接超时.*IPv6 出口检测 TLS 握手失败/);
+  assert.match(reportExcluded, /已被全局筛选排除/);
   assert.doesNotMatch(reportExcluded, /此状态不会自动排除节点/);
 
   // 3. Declarative group autoOrder (alpha / grade / source) keeps fixed groups pinned before nodes and auto-places new nodes
@@ -761,6 +775,14 @@ test('ux060: strict global filter allowFailed opt-in, probe errorReason projecti
     ['HK', 'DIRECT', '🟢 🇺🇸 US 02', '🔵 🇭🇰 HK 01', '🟠 🇦🇺 AU 01'],
     'grade autoOrder must sort clean -> moderate -> elevated after pinned groups',
   );
+  const exemptSnap = structuredClone(snap);
+  exemptSnap.nodes[0].detection.status = 'exempt';
+  exemptSnap.nodes[0].attributes.grade = 'exempt';
+  const gradePolicy = basePolicy('grade');
+  const members = () => compile({ template: tpl, snapshot: exemptSnap, policy: gradePolicy }).groups[0].finalNames;
+  assert.deepEqual(members(), ['HK', 'DIRECT', snap.nodes[2].name, snap.nodes[1].name, snap.nodes[0].name]);
+  gradePolicy.workbench.memberships.Proxy.pinned = [idA];
+  assert.equal(members()[2], snap.nodes[0].name);
   const bySource = compile({ template: tpl, snapshot: snap, policy: basePolicy('source') });
   assert.deepEqual(
     bySource.groups.find(g => g.group === 'Proxy').finalNames,
@@ -827,8 +849,10 @@ test('ux061: encrypted Bark notify storage preserves API keys, builds human-frie
   });
   assert.equal(errNote.shouldSend, true);
   assert.equal(errNote.payload.level, 'timeSensitive');
-  assert.match(errNote.payload.title, /订阅更新失败/);
-  assert.match(errNote.payload.body, /旧配置|上一版可用配置/);
+  assert.match(errNote.payload.title, /订阅生成失败/);
+  assert.match(errNote.payload.body, /请核对客户端是否仍在使用旧配置/);
+  assert.match(errNote.payload.body, /E_COLLECTION_READ[\s\S]*逐个预览订阅/);
+  assert.doesNotMatch(errNote.payload.subtitle + errNote.payload.body, /仍正常运行|日常使用不受影响/);
 
   const warnNote = buildGenerationNotification({
     ok: true,
@@ -846,6 +870,7 @@ test('ux061: encrypted Bark notify storage preserves API keys, builds human-frie
   });
   assert.equal(warnNote.shouldSend, true);
   assert.equal(warnNote.payload.level, 'active');
+  assert.match(warnNote.payload.title, /订阅已生成（需关注）/);
   assert.match(warnNote.payload.body, /JP 家宽专线/);
   assert.match(warnNote.payload.body, /可用节点大幅减少/);
 
@@ -855,10 +880,43 @@ test('ux061: encrypted Bark notify storage preserves API keys, builds human-frie
     revision: 6,
     durationMs: 1200,
     snapshot: { nodes: [{ eligibility: { accepted: true }, attributes: { grade: 'clean' } }] },
-    compiled: { resources: [{ id: '1' }], groups: [{ group: 'Proxy' }], pausedLines: [] },
+    compiled: {
+      resources: [{ id: '1' }],
+      groups: [
+        { group: 'Proxy' },
+        { group: 'KR Auto', emptyFallback: 'REJECT', emptyReason: 'unconfigured' },
+        { group: 'Mine', emptyFallback: 'REJECT', emptyReason: 'unconfigured' },
+      ],
+      pausedLines: [],
+    },
     mode: 'alerts',
   });
-  assert.equal(quietNormal.shouldSend, false, 'alerts mode stays silent on normal clean updates');
+  assert.equal(quietNormal.shouldSend, false, 'alerts mode stays silent on intentionally unconfigured blank groups');
+  assert.equal(quietNormal.severity, 'info');
+
+  const unexpectedEmptyAlert = buildGenerationNotification({
+    ok: true,
+    fileName: 'Demo-Output',
+    revision: 6,
+    durationMs: 1200,
+    snapshot: { nodes: [{ eligibility: { accepted: true }, attributes: { grade: 'clean' } }] },
+    compiled: {
+      resources: [{ id: '1' }],
+      groups: [
+        { group: 'Proxy' },
+        { group: 'KR Auto', emptyFallback: 'REJECT', emptyReason: 'unconfigured' },
+        { group: 'TW Auto', emptyFallback: 'REJECT', emptyReason: 'no_match' },
+        { group: 'US Front Auto', emptyFallback: 'REJECT', emptyReason: 'unconfigured', frontEmptyFallback: true },
+      ],
+      pausedLines: [],
+    },
+    mode: 'alerts',
+  });
+  assert.equal(unexpectedEmptyAlert.shouldSend, true, 'alerts mode fires on configured zero-match or empty front groups');
+  assert.equal(unexpectedEmptyAlert.payload.level, 'active');
+  assert.match(unexpectedEmptyAlert.payload.body, /TW Auto/);
+  assert.match(unexpectedEmptyAlert.payload.body, /US Front Auto/);
+  assert.doesNotMatch(unexpectedEmptyAlert.payload.body, /KR Auto/);
   const alwaysNormal = buildGenerationNotification({
     ok: true,
     fileName: 'Demo-Output',
@@ -1448,6 +1506,18 @@ test('ux083: host.js auto-snapshots healthy engine operator and repairs wiped/di
   assert.equal(rep2.mode, 're-enabled');
   assert.equal(backing.get('collections')[0].process[0].type, 'Quick Setting Operator');
   assert.equal(backing.get('collections')[0].process[1].disabled, false);
+
+  const collection = backing.get('collections')[0];
+  const [quick, engine, filter] = collection.process;
+  collection.process = [quick, filter, engine];
+  runHost({ pwEngine: 'binding' });
+  collection.process = [quick, filter];
+  assert.equal(JSON.parse(repair().content).mode, 'restored-backup');
+  assert.deepEqual(backing.get('collections')[0].process, [quick, filter, engine]);
+  const conflict = { ...filter, id: 'different-user-action' };
+  backing.get('collections')[0].process = [quick, conflict];
+  assert.throws(repair, /E_ENGINE_REPAIR_UNAVAILABLE/);
+  assert.deepEqual(backing.get('collections')[0].process, [quick, conflict]);
 });
 
 test('pipeline concurrent requests never reuse a different credential or upstream verdict', async () => {
@@ -1490,4 +1560,667 @@ test('overlapping inspection directives and progress stay inside the originating
   assert.match(logs[0].join(' '), /refresh=full/);
   assert.match(logs[1].join(' '), /refresh=eip/);
   assert.doesNotMatch(logs[2].join(' '), /refresh=/);
+});
+
+test('New installs only report quality until a preset is chosen, retaining custom filters and legacy policies', async () => {
+  const { initialWorkspace } = await import('../src/install/initial.mjs');
+  const { compile } = await import('../src/compile.mjs');
+  const { parseTemplate } = await import('../src/data.mjs');
+  const { policyContent, templateContent } = await initialWorkspace();
+  const policy = JSON.parse(policyContent);
+  const template = parseTemplate(templateContent);
+  const nodes = ['clean', 'moderate', 'elevated', 'high_risk', 'failed', 'unknown', 'exempt', 'expired'].map((name, i) => ({
+    id: 'n1-' + String(i).repeat(64), protocol: 'ss', name, eligibility: { accepted: true },
+    attributes: i < 4 ? { grade: name } : {}, detection: { status: i < 4 ? 'ok' : name },
+  }));
+  const snapshot = { schemaVersion: 1, kind: 'preview', completeness: 'complete', nodes,
+    identityVersion: policy.identityVersion, profileId: policy.profileId };
+  const retained = () => {
+    const result = compile({ snapshot, policy, template });
+    assert.ok(result.ok, JSON.stringify(result.diagnostics));
+    return result.resources.filter(n => !n.reason).map(n => n.name).sort();
+  };
+  assert.equal(retained().length, 8);
+  assert.equal(policy.workbench.engine.enableIPLens, false);
+  assert.equal(policy.workbench.engine.iplens.queryStrategy, 'eco');
+  assert.equal(policy.workbench.globalRule, undefined);
+  policy.workbench.engine.enableIPLens = true;
+  assert.equal(retained().length, 8);
+  const { applyQualityPresetToDraft, updateCondition, detectQualityPreset } = await import('../src/editor/filter.mjs');
+  const custom = { field: 'name', op: 'not-contains', values: ['clean'] };
+  const draft = ensureUnifiedDraft(openFilter({ op: 'and', items: [custom] }));
+  const select = id => {
+    applyQualityPresetToDraft(draft, id);
+    policy.workbench.globalRule = structuredClone(filterTree(draft));
+    assert.equal(detectQualityPreset(filterTree(openFilter(policy.workbench.globalRule))), id);
+    assert.deepEqual(policy.workbench.globalRule.items[0], custom);
+    return retained();
+  };
+  assert.deepEqual(select('known-risk'), ['elevated', 'exempt', 'expired', 'failed', 'moderate', 'unknown']);
+  assert.deepEqual(select('exclude-high-risk'), ['elevated', 'exempt', 'moderate']);
+  assert.deepEqual(select('clean-moderate'), ['exempt', 'moderate']);
+  assert.equal(select('none').length, 7);
+  assert.deepEqual(policy.workbench.globalRule.items, [custom]);
+  select('exclude-high-risk');
+  policy.workbench.engine.enableIPLens = false;
+  assert.equal(retained().length, 7);
+  const legacy = { op: 'and', items: [{ op: 'or', items: [
+    { field: 'grade', op: 'not-equals', values: ['high_risk'] },
+    { field: 'grade', op: 'equals', values: ['unknown'] },
+  ] }] };
+  policy.workbench.globalRule.items.push({ field: 'name', op: 'contains', values: ['clean'] });
+  updateCondition(policy.workbench.globalRule, 'logic:root', 'or', true);
+  assert.equal(retained().length, 8);
+  policy.workbench.engine.enableIPLens = true;
+  assert.equal(retained().length, 4);
+  assert.deepEqual(filterTree(openFilter(legacy)), legacy);
+  policy.workbench.engine.enableIPLens = true;
+  policy.workbench.globalRule = legacy;
+  assert.equal(retained().length, 7);
+  delete policy.workbench.globalRule;
+  assert.equal(retained().length, 8);
+  const fd = ensureUnifiedDraft(openFilter());
+  for (const mode of ['none', 'exclude-high-risk', 'clean-moderate']) {
+    for (const allowFailed of [true, false]) for (const allowUnknown of [true, false]) for (const allowExempt of [true, false]) {
+      applyQualityPresetToDraft(fd, mode, { allowFailed, allowUnknown, allowExempt });
+      const rule = structuredClone(filterTree(fd));
+      policy.workbench.globalRule = rule;
+      assert.deepEqual(filterTree(openFilter(rule)), rule);
+      const keep = retained();
+      assert.equal(keep.includes('failed'), allowFailed);
+      assert.equal(keep.includes('unknown'), allowUnknown);
+      assert.equal(keep.includes('expired'), allowUnknown);
+      assert.equal(keep.includes('exempt'), allowExempt);
+      assert.equal(keep.includes('high_risk'), mode === 'none');
+      assert.equal(keep.includes('elevated'), mode !== 'clean-moderate');
+    }
+  }
+});
+
+test('The first opt-in skips stored API keys until the user chooses enhanced detection', async () => {
+  const { initialWorkspace } = await import('../src/install/initial.mjs');
+  const { applyEngineFieldToPolicy, applyEngineActionToPolicy, summarizeSnapshotQuality } = await import('../src/editor/engine-studio.mjs');
+  const { selectActiveChannels } = await import('../src/iplens/adapters.mjs');
+  const { IPLENS_CONTRACT } = await import('../src/iplens/contract.mjs');
+  const policy = JSON.parse((await initialWorkspace()).policyContent);
+  const channels = () => selectActiveChannels(IPLENS_CONTRACT,
+    parseIPLensConfig({ ...policy.workbench.engine?.iplens, abuseipdb_key: 'fixture-only' }));
+  policy.workbench.engine = applyEngineFieldToPolicy(policy, {}, 'eng-enable-iplens', '', true).nextEngine;
+  const free = channels();
+  assert.equal(free.length, 5);
+  assert.ok(free.every(k => k.endsWith('_web')));
+  policy.workbench.engine = applyEngineActionToPolicy(policy, {}, 'engine-ip-strategy', 'smart').nextEngine;
+  assert.deepEqual(channels().sort(), [...free, 'abuseipdb_api'].sort());
+  policy.workbench.engine = applyEngineActionToPolicy(policy, {}, 'engine-ip-strategy', 'eco').nextEngine;
+  assert.deepEqual(channels(), free);
+  const { counts } = summarizeSnapshotQuality(['unknown', 'expired', 'failed', 'exempt'].map(status => ({ detection: { status } })));
+  assert.equal(counts.unknown, 2);
+  assert.equal(counts.failed, 1);
+  assert.equal(counts.exempt, 1);
+});
+
+test('A quality-filtered chain keeps its assignment and resumes only with eligible endpoints', async () => {
+  const { initialWorkspace } = await import('../src/install/initial.mjs');
+  const { compile } = await import('../src/compile.mjs');
+  const { parseTemplate } = await import('../src/data.mjs');
+  const { qualityClause } = await import('../src/quality-filter.mjs');
+  const { policyContent, templateContent } = await initialWorkspace();
+  const policy = JSON.parse(policyContent);
+  const template = parseTemplate(templateContent);
+  const snapshot = await createSnapshot({ profileId: policy.profileId, admission: 'upstream', capturedAt: new Date().toISOString(),
+    data: { raw: { S: ['fixture'] }, result: ['Entry', 'Landing', 'Other'].map((name, i) =>
+      ({ name, type: 'socks5', server: '192.0.2.1', port: 1100 + i, _subName: 'S' })) } });
+  const [entry, landing, other] = snapshot.nodes;
+  const wb = policy.workbench;
+  wb.nodeRoles = { [entry.id]: 'front', [landing.id]: 'landing' };
+  wb.derived = { 'i1-test': { nodeId: landing.id, name: 'Line', autoName: false } };
+  policy.chains = { overrides: { 'i1-test': { kind: 'node', id: entry.id } } };
+  policy.groups['国外流量'] = { ...policy.groups['国外流量'], mode: 'hybrid', include: ['i1-test'] };
+  const check = reason => {
+    const result = compile({ template, policy, snapshot });
+    assert.ok(result.ok, JSON.stringify(result.diagnostics));
+    assert.deepEqual(result.pausedLines.map(line => line.reason), reason ? [reason] : []);
+    assert.ok(!result.config.proxies.some(p => p.name === 'Landing'));
+    assert.equal(result.config.proxies.find(p => p.name === 'Line')?.['dialer-proxy'], reason ? undefined : 'Entry');
+    assert.equal(result.config['proxy-groups'].find(g => g.name === '国外流量').proxies.includes('Line'), !reason);
+  };
+  check();
+  wb.engine.enableIPLens = true;
+  entry.detection = { status: 'failed' };
+  check();
+  wb.globalRule = qualityClause('exclude-high-risk');
+  other.attributes.grade = 'clean';
+  other.detection = { status: 'ok' };
+  check('LANDING_FILTERED');
+  // Front-only transit hop (`role === 'front'`) is never an exit IP: exit quality preset does NOT pause it,
+  // while keeping Entry strictly out of ordinary exit groups!
+  landing.detection = { status: 'exempt' };
+  check();
+  assert.equal(compile({ template, policy, snapshot }).config['proxy-groups'].find(g => g.name === '国外流量').proxies.includes('Entry'), false);
+  entry.detection = { status: 'ok' };
+  entry.attributes.grade = 'high_risk';
+  check();
+  // An ordinary node (`role === 'normal'`) used as fixed front IS still filtered by quality preset until clean or promoted to `front`.
+  delete wb.nodeRoles[entry.id];
+  check('FRONT_FILTERED');
+  wb.nodeRoles[entry.id] = 'front';
+  check();
+  // Custom non-quality global rules (e.g. source/name exclusion) still apply to `front` hops.
+  wb.globalRule = { op: 'and', items: [qualityClause('exclude-high-risk'), { field: 'name', op: 'not-equals', values: ['Entry'] }] };
+  check('FRONT_FILTERED');
+  wb.globalRule = qualityClause('exclude-high-risk');
+  check();
+  entry.eligibility.accepted = false;
+  check('FRONT_REJECTED');
+  assert.equal(wb.globalAllow, undefined);
+});
+
+test('Online pre-snapshot save allows valid configuration before first node fetch while blocking structural errors', async () => {
+  const { initialWorkspace } = await import('../src/install/initial.mjs');
+  const { parseTemplate } = await import('../src/data.mjs');
+  const { canSaveOnlineBeforeSnapshot, policyForSave } = await import('../src/editor/persistence.mjs');
+  const { policyContent, templateContent } = await initialWorkspace();
+  const policy = JSON.parse(policyContent);
+  policy.workbench.engine.enableIPLens = true;
+  const template = parseTemplate(templateContent);
+  const project = { policy, template, snapshot: null };
+  assert.equal(canSaveOnlineBeforeSnapshot(project), true);
+  assert.throws(() => policyForSave(project), /E_SAVE_CHECK/, 'offline backup save without allowPreSnapshot stays fail-closed');
+  assert.deepEqual(JSON.parse(policyForSave(project, undefined, { allowPreSnapshot: true })), policy);
+  // Structural errors (such as pending unresolved import or broken rule target) MUST still block pre-snapshot online save
+  const pendingProj = structuredClone(project);
+  pendingProj.policy.workbench.pendingImport = ['国外流量'];
+  assert.equal(canSaveOnlineBeforeSnapshot(pendingProj), false);
+  assert.throws(() => policyForSave(pendingProj, undefined, { allowPreSnapshot: true }), /E_SAVE_CHECK/);
+  const brokenRuleProj = { ...project, template: { ...template, rules: ['MATCH,MissingGroup'] } };
+  assert.equal(canSaveOnlineBeforeSnapshot(brokenRuleProj), false);
+  assert.throws(() => policyForSave(brokenRuleProj, undefined, { allowPreSnapshot: true }), /E_SAVE_CHECK/);
+});
+
+test('Existing strict presets can start detection without weakening generation or unrelated filters', async () => {
+  const { initialWorkspace } = await import('../src/install/initial.mjs');
+  const { parseTemplate } = await import('../src/data.mjs');
+  const { evaluate } = await import('../src/editor/project.mjs');
+  const { policyForSave } = await import('../src/editor/persistence.mjs');
+  const { isUnmeasuredSnapshot } = await import('../src/quality-filter.mjs');
+  const { writePairJournal, readPairJournal } = await import('../src/editor/local-state.mjs');
+  const { policyContent, templateContent } = await initialWorkspace();
+  const previous = JSON.parse(policyContent);
+  const { qualityClause } = await import('../src/quality-filter.mjs');
+  previous.workbench.globalRule = { op: 'and', items: [qualityClause('exclude-high-risk')] };
+  const policy = structuredClone(previous);
+  policy.workbench.engine.enableIPLens = true;
+  const node = { id: 'n1-' + 'a'.repeat(64), protocol: 'ss', name: 'A', eligibility: { accepted: true },
+    attributes: {}, detection: { status: 'unknown' } };
+  const exemptLanding = { id: 'n1-' + 'b'.repeat(64), protocol: 'ss', name: 'Exempt-Landing', eligibility: { accepted: true },
+    attributes: {}, detection: { status: 'exempt' } };
+  const project = { policy, template: parseTemplate(templateContent), snapshot: { schemaVersion: 1, kind: 'preview',
+    completeness: 'complete', identityVersion: policy.identityVersion, profileId: policy.profileId, nodes: [node] } };
+  assert.equal(isUnmeasuredSnapshot(project.snapshot), true);
+  assert.equal(evaluate(project).ok, false);
+  assert.throws(() => policyForSave(project), /E_SAVE_CHECK/);
+  assert.deepEqual(JSON.parse(policyForSave(project, previous)), policy);
+  // Even when an exempt landing-only node coexists with unmeasured measurable nodes, first detection can still be saved.
+  const withExempt = structuredClone(project);
+  withExempt.snapshot.nodes.push(exemptLanding);
+  withExempt.policy.workbench.nodeRoles = { [exemptLanding.id]: 'landing' };
+  assert.equal(isUnmeasuredSnapshot(withExempt.snapshot), true);
+  assert.deepEqual(JSON.parse(policyForSave(withExempt, previous)), withExempt.policy);
+
+  assert.equal(evaluate(project).ok, false);
+  assert.throws(() => policyForSave(project, policy), /E_SAVE_CHECK/);
+  node.detection.status = 'failed';
+  assert.equal(isUnmeasuredSnapshot(project.snapshot), false);
+  assert.throws(() => policyForSave(project, previous), /E_SAVE_CHECK/);
+  node.detection.status = 'unknown';
+  policy.workbench.globalRule.items.push({ field: 'name', op: 'equals', values: ['other'] });
+  assert.throws(() => policyForSave(project, previous), /E_SAVE_CHECK/);
+
+  // Pair journal stores optional inline before/after snapshots when within size budget and degrades gracefully when oversized.
+  const mem = new Map();
+  const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: k => mem.delete(k) };
+  const h = '0'.repeat(64);
+  const baseJournal = {
+    stage: 'template-written', startedAt: '2026-12-29T00:00:00Z', profileId: 'pf',
+    policyFile: 'P', templateFile: 'T',
+    baselinePolicyDigest: h, baselineTemplateDigest: h, targetPolicyDigest: h, targetTemplateDigest: h,
+    targetPolicyContent: policyContent,
+    previousTemplateContent: templateContent, previousPolicyContent: policyContent, targetTemplateContent: templateContent,
+  };
+  writePairJournal(storage, 'k1', baseJournal);
+  const restored = readPairJournal(storage, 'k1');
+  assert.equal(restored.previousTemplateContent, templateContent);
+  assert.equal(restored.targetTemplateContent, templateContent);
+  writePairJournal(storage, 'k2', { ...baseJournal, previousTemplateContent: 'x'.repeat(600 * 1024) });
+  const compact = readPairJournal(storage, 'k2');
+  assert.equal(compact.previousTemplateContent, undefined);
+  assert.equal(compact.stage, 'template-written');
+});
+
+test('UK preview labels use the same country alias as generation while filtering stays ISO', async () => {
+  const { resolveDisplayRegion } = await import('../src/nodeform/formatter.mjs');
+  const { extractStructuredTokens } = await import('../src/conditions.mjs');
+  assert.equal(resolveDisplayRegion('UK', { consensusCountry: 'GB' }, 'measured-consensus').region, 'UK');
+  assert.equal(resolveDisplayRegion('UK', { consensusCountry: 'UK' }, 'measured-consensus').region, 'UK');
+  assert.deepEqual(extractStructuredTokens({ attributes: { regionCode: 'UK' } }, 'regionCode'), ['GB']);
+});
+
+test('API checks require explicit saved provider, return safe summaries and share the existing daily counter', async () => {
+  const { apiDiagnostics } = await import('../src/iplens/api-check.mjs');
+  const { createMemoryCache } = await import('../src/iplens/cache.mjs');
+  const store = createMemoryCache();
+  const sent = [];
+  const opts = { store, configured: ['ipinfo'], credential: { access_token: 'fixture-not-a-real-key' },
+    transport: async req => {
+      sent.push(req);
+      return { status: 200, body: JSON.stringify({ ip: '1.1.1.1', country_code: 'AU', asn: 'AS13335' }) };
+    } };
+  const status = await apiDiagnostics(opts);
+  assert.equal(status.apiUsage.ipinfo.used, 0);
+  await apiDiagnostics({ ...opts, testId: 'unexpected' });
+  assert.equal(sent.length, 0);
+  const ok = await apiDiagnostics({ ...opts, testId: 'ipinfo' });
+  assert.equal(sent.length, 1);
+  assert.equal(ok.testResult, 'parsed');
+  assert.equal(ok.apiUsage.ipinfo.used, 1);
+  assert.equal(JSON.stringify(ok).includes('fixture-not-a-real-key'), false);
+  const rejected = await apiDiagnostics({ ...opts, testId: 'ipinfo', transport: async () => ({ status: 401, body: 'fixture-not-a-real-key' }) });
+  assert.equal(rejected.testResult, 'denied');
+  assert.equal(JSON.stringify(rejected).includes('fixture-not-a-real-key'), false);
+  const day = new Date().toISOString().slice(0, 10);
+  store.set('pw:iplens:v2:default:quota:' + day + ':ipinfo_api', { day, count: ok.apiUsage.ipinfo.cap });
+  assert.equal((await apiDiagnostics({ ...opts, testId: 'ipinfo' })).testResult, 'limit');
+  assert.equal(sent.length, 1);
+  const separate = { ...opts, settings: { scope: ' secondary ' } };
+  assert.equal((await apiDiagnostics({ ...separate, testId: 'ipinfo' })).testResult, 'parsed');
+  assert.equal(store.get('pw:iplens:v2:secondary:quota:' + day + ':ipinfo_api').count, 1);
+  assert.equal((await apiDiagnostics(opts)).apiUsage.ipinfo.used, ok.apiUsage.ipinfo.cap);
+  assert.deepEqual((await apiDiagnostics({ ...opts, settings: { dailyQuotaGuard: 'off' } })).apiUsage, {});
+});
+
+test('review-051: releaseOrder, downgrade prevention, repair detection, and unknown-version safety', async () => {
+  const { createHash } = await import('node:crypto');
+  const { releaseOrder, checkForWorkbenchUpgrade, fetchVerifiedWorkbenchUpgrade } = await import('../src/upgrade.mjs');
+  const { renderOpsTabSection } = await import('../src/editor/ops-center.mjs');
+
+  assert.equal(releaseOrder('0.5.10', '0.5.9'), 1);
+  assert.equal(releaseOrder('0.5.1', '0.5.1'), 0);
+  assert.equal(releaseOrder('v0.5.0', '0.5.1'), -1);
+  assert.equal(releaseOrder('0.5.1', '0.5.1-rc.2'), 1);
+  assert.equal(releaseOrder('0.5.1-rc.2', '0.5.1-rc.1'), 1);
+  assert.equal(releaseOrder('invalid', '0.5.1'), null);
+  assert.equal(releaseOrder('0.5.1-rc.01', '0.5.1-rc.1'), null);
+
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  const makeBundle = ver => {
+    const policy = `// Proxy Workflow ${ver} file bundle\nconst core = 1;\n`;
+    const coreTrimSha = sha(policy.trim());
+    const entry = `// entry ${coreTrimSha}\n`;
+    const html = `<html><body>wb ${ver}</body></html>\n`;
+    const htmlTrimSha = sha(html.trim());
+    const host = `// host ${htmlTrimSha}\n`;
+    const pipe = `// ProxyFlow Unified Pipeline v${ver}\n`;
+    const files = { 'policy.js': policy, 'entry.js': entry, 'editor.html': html, 'host-editor.js': host, 'proxyflow-pipeline.js': pipe };
+    const artifacts = Object.fromEntries(Object.entries(files).map(([k, v]) => [k, {
+      bytes: Buffer.byteLength(v), sha256: sha(v), trimmedSha256: sha(v.trim()),
+    }]));
+    return { files, manifest: { schemaVersion: 1, version: ver, artifacts } };
+  };
+
+  const b050 = makeBundle('0.5.0');
+  const b051 = makeBundle('0.5.1');
+  const makeStore = (ver, coreOverride) => {
+    const b = ver === '0.5.0' ? b050 : b051;
+    const mem = new Map([
+      ['files', [
+        { name: 'PF-Core', content: coreOverride ?? b.files['policy.js'], process: [] },
+        { name: 'PF-Output', content: '', process: [{ type: 'Script Operator', args: { mode: 'script', content: b.files['entry.js'], arguments: { bundleFile: 'PF-Core', policyFile: 'PF-Policy' } } }] },
+        { name: 'PF-Snapshot', content: '', process: [{ type: 'Script Operator', args: { mode: 'script', content: b.files['entry.js'], arguments: { mode: 'snapshot', bundleFile: 'PF-Core', outputFile: 'PF-Output' } } }] },
+        { name: 'PF-Workbench', content: b.files['editor.html'], process: [{ type: 'Script Operator', args: { mode: 'script', content: b.files['host-editor.js'], arguments: { outputFile: 'PF-Output', snapshotFile: 'PF-Snapshot' } } }] },
+      ]],
+      ['collections', [
+        { name: 'PF-Col', process: [{ type: 'Script Operator', args: { mode: 'script', content: b.files['proxyflow-pipeline.js'], arguments: { policyFile: 'PF-Policy' } } }] },
+      ]],
+      ['pw:upgrade:backup:v1:pf:PF-Output', { schemaVersion: 1, fromVersion: '0.4.9', toVersion: '0.5.1', savedAt: '2026-12-30T00:00:00Z' }],
+    ]);
+    return {
+      mem,
+      read: k => mem.get(k),
+      write: (v, k) => { mem.set(k, v); return true; },
+    };
+  };
+
+  const mockFetch = (tag, bundle) => async url => {
+    const s = String(url);
+    if (s.endsWith('/releases/latest')) return new Response(JSON.stringify({ tag_name: tag, name: `ProxyFlow ${tag}` }), { status: 200 });
+    if (s.endsWith('/release-manifest.json')) return new Response(JSON.stringify(bundle.manifest), { status: 200 });
+    const name = s.split('/').pop();
+    if (bundle.files[name]) return new Response(bundle.files[name], { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+
+  const baseArgs = store => ({
+    repo: 'example/ProxyFlow', store, profileId: 'pf',
+    outputFile: 'PF-Output', snapshotFile: 'PF-Snapshot', bundleFile: 'PF-Core', collection: 'PF-Col', policyFile: 'PF-Policy',
+  });
+
+  // 1. Installed 0.5.1 vs remote 0.5.0 -> never flagged as an update, fetch refuses downgrade without touching rollback backup
+  const store051 = makeStore('0.5.1');
+  const incomplete = structuredClone(b051);
+  delete incomplete.manifest.artifacts['entry.js'];
+  const incompleteCheck = await checkForWorkbenchUpgrade({ ...baseArgs(store051), fetchFn: mockFetch('v0.5.1', incomplete) });
+  assert.equal(incompleteCheck.ok, false);
+  const downgradeCheck = await checkForWorkbenchUpgrade({ ...baseArgs(store051), fetchFn: mockFetch('v0.5.0', b050) });
+  assert.equal(downgradeCheck.ok, true);
+  assert.equal(downgradeCheck.hasUpdate, false);
+  assert.equal(downgradeCheck.currentNewer, true);
+  assert.equal(downgradeCheck.repair, false);
+  assert.match(renderOpsTabSection('upgrade', { upgradeRepo: 'example/ProxyFlow', upgradeResult: downgradeCheck }, {}, { online: true }).content, /比发布版 v0\.5\.0 更新/);
+
+  const downgradeFetch = await fetchVerifiedWorkbenchUpgrade({ ...baseArgs(store051), tag: 'v0.5.0', fetchFn: mockFetch('v0.5.0', b050) });
+  assert.equal(downgradeFetch.ok, false);
+  assert.match(downgradeFetch.error, /较旧/);
+  assert.equal(store051.mem.get('pw:upgrade:backup:v1:pf:PF-Output').fromVersion, '0.4.9', 'existing rollback backup must remain untouched');
+
+  // 2. Same version 0.5.1 with modified local bytes -> repair mode
+  const storeModified = makeStore('0.5.1', b051.files['policy.js'] + '\n');
+  const repairCheck = await checkForWorkbenchUpgrade({ ...baseArgs(storeModified), fetchFn: mockFetch('v0.5.1', b051) });
+  assert.equal(repairCheck.ok, true);
+  assert.equal(repairCheck.hasUpdate, false);
+  assert.equal(repairCheck.repair, true);
+  assert.match(renderOpsTabSection('upgrade', { upgradeRepo: 'example/ProxyFlow', upgradeResult: repairCheck }, {}, { online: true }).content, /安装内容与发布版不同，可修复/);
+
+  // 3. Tag / manifest mismatch -> rejected
+  const mismatchCheck = await checkForWorkbenchUpgrade({ ...baseArgs(store051), fetchFn: mockFetch('v0.5.2', b051) });
+  assert.equal(mismatchCheck.ok, false);
+  assert.match(mismatchCheck.error, /不一致/);
+
+  // 4. Unrecognized installed version -> shows diff only, hasUpdate=false, fetch refuses blind apply
+  const storeUnver = makeStore('0.5.1', '// custom unversioned core\n');
+  const unknownCheck = await checkForWorkbenchUpgrade({ ...baseArgs(storeUnver), fetchFn: mockFetch('v0.5.1', b051) });
+  assert.equal(unknownCheck.ok, true);
+  assert.equal(unknownCheck.unknownOrder, true);
+  assert.equal(unknownCheck.hasUpdate, false);
+});
+
+test('review-051: provider companion template lookahead isolation, manual allowlist safety, and unified privacy copy', async () => {
+  const { buildPortableTemplate, buildProviderTemplate } = await import('../src/portable-template.mjs');
+  const { TEMPLATE_EXPORT_PRIVACY_NOTE, describeTemplateExportNotice, describeFooterSaveState } = await import('../src/editor/output.mjs');
+
+  const n1 = 'n1-' + 'a'.repeat(64);
+  const template = {
+    mode: 'rule',
+    secret: 'user-local-secret',
+    authentication: ['user:pass'],
+    'proxy-groups': [
+      { name: 'TwoTags', type: 'select' },
+      { name: 'SameText', type: 'select' },
+      { name: 'ExactWithPart', type: 'select' },
+      { name: 'RegexAltAndTag', type: 'select' },
+      { name: 'ManualOnly', type: 'select' },
+      { name: 'UnsupportedOnly', type: 'select' },
+    ],
+    rules: ['MATCH,TwoTags'],
+  };
+  const policy = {
+    schemaVersion: 2, profileId: 'p', identityVersion: 'native-sha256-v1', revision: 1,
+    groups: { ManualOnly: { include: [n1] } },
+    workbench: {
+      memberships: {
+        TwoTags: { rule: { op: 'and', items: [{ field: 'regionCode', op: 'equals', values: ['JP'] }, { field: 'lineType', op: 'equals', values: ['BGP'] }] } },
+        SameText: { rule: { op: 'and', items: [{ field: 'regionCode', op: 'equals', values: ['JP'] }, { field: 'name', op: 'contains', values: ['JP'] }] } },
+        ExactWithPart: { rule: { op: 'and', items: [{ field: 'name', op: 'equals', values: ['JP BGP'] }, { field: 'name', op: 'contains', values: ['BGP'] }] } },
+        RegexAltAndTag: { rule: { op: 'and', items: [{ field: 'name', op: 'regex', values: ['HK|JP'] }, { field: 'lineType', op: 'equals', values: ['BGP'] }] } },
+        ManualOnly: {},
+        UnsupportedOnly: { rule: { op: 'and', items: [{ field: 'ipType', op: 'equals', values: ['residential'] }] } },
+      },
+    },
+  };
+
+  const built = buildProviderTemplate({ template, policy });
+  const portable = buildPortableTemplate({ template, policy });
+  const byName = Object.fromEntries(built.config['proxy-groups'].map(g => [g.name, g]));
+
+  // Conjunctions with shared separator, overlapping text, exact+part, and regex alternation match '🔵 JP BGP' and reject 'Other Node'
+  for (const gName of ['TwoTags', 'SameText', 'ExactWithPart', 'RegexAltAndTag']) {
+    const rawFilter = byName[gName].filter;
+    assert.ok(rawFilter.startsWith('(?i)'), gName);
+    const jsRe = new RegExp(rawFilter.slice(4), 'i');
+    const sampleHit = gName === 'ExactWithPart' ? 'JP BGP' : '🔵 JP BGP';
+    assert.equal(jsRe.test(sampleHit), true, `${gName} must match ${sampleHit} (${rawFilter})`);
+    assert.equal(jsRe.test('Other Node'), false, `${gName} must not match Other Node`);
+    assert.equal(jsRe.test('🔵 US IPLC'), false, `${gName} must not match US IPLC`);
+  }
+
+  // ManualOnly must NEVER silently widen to `use: [proxy1]` (all provider nodes)
+  assert.equal(byName.ManualOnly.use, undefined);
+  assert.deepEqual(byName.ManualOnly.proxies, ['REJECT']);
+  assert.ok(built.downgrades.some(d => d.group === 'ManualOnly'));
+
+  // UnsupportedOnly must disable dynamic provider instead of pulling unfiltered nodes
+  assert.equal(byName.UnsupportedOnly.use, undefined);
+  assert.deepEqual(byName.UnsupportedOnly.proxies, ['REJECT']);
+  assert.ok(built.downgrades.some(d => d.group === 'UnsupportedOnly'));
+
+  // Privacy notice unified across headers and all 3 export notices; user runtime fields preserved
+  assert.equal(built.config.secret, 'user-local-secret');
+  assert.ok(built.yaml.includes(TEMPLATE_EXPORT_PRIVACY_NOTE));
+  assert.ok(portable.yaml.includes(TEMPLATE_EXPORT_PRIVACY_NOTE));
+  for (const kind of ['portable', 'provider', 'overlaid-template']) {
+    const msg = describeTemplateExportNotice(kind, { groupCount: 6, keyCount: 2 });
+    assert.ok(msg.includes(TEMPLATE_EXPORT_PRIVACY_NOTE), kind);
+    assert.equal(msg.includes('零隐私泄露'), false, kind);
+  }
+
+  // Footer save state never reports green "正式方案已保存" on cold start, connection error, or unconfirmed offline download
+  const cold = describeFooterSaveState({ current: null, online: null, hasTemplate: false });
+  assert.equal(cold.mainText, '尚未载入模板');
+  assert.notEqual(cold.mainClass, 'good-text');
+
+  const connErr = describeFooterSaveState({ current: null, online: {}, connectionStatus: '连接待核对', hasTemplate: false });
+  assert.equal(connErr.mainText, '连接待核对');
+  assert.equal(connErr.mainClass, 'error');
+
+  const pendingDl = describeFooterSaveState({ current: null, online: null, hasTemplate: true, awaitingBackup: true, hasPendingChanges: true, canPersistSave: true });
+  assert.equal(pendingDl.label, '重新下载');
+  assert.equal(pendingDl.mainText, '已发起下载，请检查备份文件');
+  assert.equal(pendingDl.mainClass, 'pendingtext');
+});
+
+test('review-051: large 900-node snapshot parity, forward-compatible detail fields, and concurrent save serialization', async () => {
+  const { readSnapshot } = await import('../src/editor/project.mjs');
+  const { persistentSnapshots } = await import('../src/snapshots.mjs');
+  const { nativeWorkspace } = await import('../src/editor/substore.mjs');
+  const { diagnosticHTML, feedbackText } = await import('../src/editor/feedback.mjs');
+
+  const active = {
+    profileId: 'lab', outputFile: 'Lab-Output', snapshotFile: 'Lab-Snapshot',
+    bundleFile: 'Lab-Core', collection: 'Lab-Collection', policyFile: 'Lab-Policy', templateFile: 'Lab-Template',
+    admission: 'upstream',
+  };
+  const makeNode = (i, extraDetails = false) => ({
+    id: 'n1-' + i.toString(16).padStart(64, '0'),
+    name: `🔵 🇯🇵 JP ${i}`,
+    protocol: 'socks5',
+    sourceId: 'SubA',
+    detection: {
+      status: 'ok', provider: 'iplens', checkedAt: '2026-12-31T00:00:00.000Z',
+    },
+    eligibility: { accepted: true },
+    attributes: {
+      country: 'JP', regionCode: 'JP', grade: 'moderate', ipType: 'datacenter', riskScore: 22, riskModel: 'iplens-v3',
+      qualityProfile: {
+        confidence: 'high', sourceCount: 8,
+        ...(extraDetails ? { futureModelNote: 'v3.1-extra' } : {}),
+        breakdown: [
+          { source: 'SC', score: 12, level: 'Clean', ...(extraDetails ? { rawWeight: 1 } : {}) },
+          { source: 'AB', score: 0, level: 'Clean' },
+          { source: 'IQ', score: 15, level: 'Clean' },
+          { source: 'OK', score: 35, level: 'Clean' },
+        ],
+        signals: [{ category: 'datacenter', kind: 'trait', sources: ['IPInfo', 'IPOK'], ...(extraDetails ? { note: 'dc' } : {}) }],
+        indicators: { abuseReports: 0, vtMalicious: 0, ...(extraDetails ? { futureCount: 0 } : {}) },
+        byChannel: [
+          { source: 'SC', channel: 'scamalytics_api', state: 'ok', country: 'JP', score: '12', flags: ['dc'], ...(extraDetails ? { latencyMs: 80 } : {}) },
+          { source: 'AB', channel: 'abuseipdb_api', state: 'ok', country: 'JP', score: '0', flags: [] },
+          { source: 'IQ', channel: 'ipqs_api', state: 'ok', country: 'JP', score: '15', flags: [] },
+          { source: 'II', channel: 'ipinfo_web', state: 'ok', country: 'JP', flags: ['hosting'] },
+          { source: 'IW', channel: 'ipwhois_web', state: 'ok', country: 'JP', flags: [] },
+          { source: 'OK', channel: 'ipok_web', state: 'ok', country: 'JP', score: '35', flags: [] },
+          { source: 'IX', channel: 'ipxal_web', state: 'ok', country: 'JP', flags: [] },
+          { source: 'DB', channel: 'dbip_web', state: 'ok', country: 'JP', flags: [] },
+        ],
+      },
+    },
+  });
+
+  // 1. 900 nodes with 8-source details (>160k JSON entries, ~1.4-1.8 MB) succeeds in BOTH backend store and workbench readSnapshot
+  const bigSnapshot = {
+    kind: 'preview', schemaVersion: 1, profileId: 'lab', identityVersion: 'native-sha256-v1',
+    admission: 'upstream', completeness: 'complete', capturedAt: '2026-12-31T00:00:00.000Z', revision: 1,
+    generation: {
+      fileName: 'Lab-Output', collection: 'Lab-Collection', policyFile: 'Lab-Policy', templateFile: 'Lab-Template',
+    },
+    nodes: Array.from({ length: 900 }, (_, i) => makeNode(i, true)),
+  };
+  const bigText = JSON.stringify(bigSnapshot);
+  assert.ok(Buffer.byteLength(bigText) > 900_000 && Buffer.byteLength(bigText) < 1_900_000);
+
+  const backing = new Map([
+    ['files', [
+      { name: 'Lab-Output', process: [{ type: 'Script Operator', args: { mode: 'script', arguments: {
+        profileId: 'lab', templateFile: 'Lab-Template', policyFile: 'Lab-Policy',
+        collection: 'Lab-Collection', bundleFile: 'Lab-Core', snapshotFile: 'Lab-Snapshot', admission: 'upstream',
+      } } }] },
+      { name: 'Lab-Template', content: 'proxy-groups: []' },
+      { name: 'Lab-Policy', content: '{"revision":1}' },
+    ]],
+  ]);
+  const ps = persistentSnapshots({ read: k => backing.get(k), write: (v, k) => { backing.set(k, v); return true; } }, 'snap-key');
+  assert.equal(ps.remember(bigSnapshot, 100, backing.get('files')[0].process[0].args.arguments, 'proxy-groups: []', '{"revision":1}'), true);
+
+  const parsedBig = readSnapshot(bigText, active);
+  assert.equal(parsedBig.nodes.length, 900);
+  assert.throws(() => readSnapshot('{', active), /E_ONLINE_SNAPSHOT_FORMAT/);
+
+  // Strict identity fields still reject unknown properties
+  assert.throws(() => readSnapshot(JSON.stringify({ ...bigSnapshot, nodes: [makeNode(1)], unexpectedTopField: 1 }), active), /E_ONLINE_SNAPSHOT_FORMAT/);
+  assert.throws(() => readSnapshot(JSON.stringify({ ...bigSnapshot, generation: { ...bigSnapshot.generation, unexpectedBinding: 'x' }, nodes: [makeNode(1)] }), active), /E_ONLINE_SNAPSHOT_FORMAT/);
+  assert.throws(() => readSnapshot(JSON.stringify({ ...bigSnapshot, nodes: [{ ...makeNode(1), unexpectedNodeRoot: true }] }), active), /E_ONLINE_SNAPSHOT_FORMAT/);
+
+  // Conflict & snapshot-newer feedback offer actionable recovery controls
+  const conflictHtml = diagnosticHTML([{ code: 'E_ONLINE_CONFLICT', severity: 'error' }]);
+  assert.match(conflictHtml, /下载我的修改/);
+  assert.match(conflictHtml, /重新读取/);
+  assert.match(feedbackText({ code: 'E_SNAPSHOT_TOO_LARGE' }), /方案和模板已正常载入/);
+  assert.match(feedbackText({ code: 'E_SNAPSHOT_NEWER' }), /节点数据比当前方案更新/);
+
+  // 2. Concurrent saves from two workspace clients serialize before baseline read so the second rejects with E_ONLINE_CONFLICT
+  const entrySrc = 'const entry = 1;';
+  const serverFiles = new Map([
+    ['Lab-Output', { name: 'Lab-Output', source: 'local', content: '', process: [{ type: 'Script Operator', args: { mode: 'script', content: entrySrc, arguments: {
+      profileId: 'lab', policyFile: 'Lab-Policy', templateFile: 'Lab-Template', collection: 'Lab-Collection', bundleFile: 'Lab-Core', snapshotFile: 'Lab-Snapshot',
+    } } }] }],
+    ['Lab-Snapshot', { name: 'Lab-Snapshot', source: 'local', content: '', process: [{ type: 'Script Operator', args: { mode: 'script', content: entrySrc, arguments: {
+      mode: 'snapshot', profileId: 'lab', bundleFile: 'Lab-Core', outputFile: 'Lab-Output',
+    } } }] }],
+    ['Lab-Policy', { name: 'Lab-Policy', source: 'local', content: '{"revision":1,"tag":"base"}', process: [] }],
+    ['Lab-Template', { name: 'Lab-Template', source: 'local', content: 'proxy-groups: []\n', process: [] }],
+  ]);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    if (u.pathname.startsWith('/api/wholeFile/')) {
+      const name = decodeURIComponent(u.pathname.slice('/api/wholeFile/'.length));
+      return Response.json({ data: structuredClone(serverFiles.get(name)) });
+    }
+    if (u.pathname === '/api/file/Lab-Snapshot') return Response.json({ code: 'E_NO_SNAPSHOT' });
+    if (u.pathname === '/api/file/Lab-Policy' && opts.method === 'PATCH') {
+      await new Promise(r => setTimeout(r, 25));
+      const patch = JSON.parse(opts.body);
+      serverFiles.set('Lab-Policy', { ...serverFiles.get('Lab-Policy'), content: patch.content });
+      return Response.json({ status: 'success' });
+    }
+    throw new Error('unexpected url ' + u.pathname);
+  };
+  try {
+    const loc = new URL('http://127.0.0.1:3000/api/file/Lab-Workbench');
+    const cfg = { outputFile: 'Lab-Output', snapshotFile: 'Lab-Snapshot' };
+    const clientA = nativeWorkspace(loc, cfg, entrySrc);
+    const clientB = nativeWorkspace(loc, cfg, entrySrc);
+    const [loadedA, loadedB] = await Promise.all([clientA.load(), clientB.load()]);
+
+    const [resA, resB] = await Promise.allSettled([
+      clientA.save(loadedA.active, loadedA.policyFile, loadedA.templateFile.content, '{"revision":2,"tag":"A"}'),
+      clientB.save(loadedB.active, loadedB.policyFile, loadedB.templateFile.content, '{"revision":2,"tag":"B"}'),
+    ]);
+    const fulfilled = [resA, resB].filter(r => r.status === 'fulfilled');
+    const rejected = [resA, resB].filter(r => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'exactly one concurrent writer may succeed');
+    assert.equal(rejected.length, 1, 'stale concurrent writer must be rejected');
+    assert.match(String(rejected[0].reason?.detail || rejected[0].reason?.message), /E_ONLINE_CONFLICT/);
+    assert.equal(JSON.parse(serverFiles.get('Lab-Policy').content).tag, 'A');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('review-051: severe aggregator flag source attribution, unrated explanation, and minTrustSources warning', async () => {
+  const { renderNodeQualityReportHTML } = await import('../src/editor/engine-studio.mjs');
+  const { runIPLens } = await import('../src/iplens/engine.mjs');
+  const { createMemoryCache } = await import('../src/iplens/cache.mjs');
+  const { RISK_MODEL } = await import('../src/iplens/schema.mjs');
+  const { readQuality } = await import('../src/quality.mjs');
+
+  const severeHtml = renderNodeQualityReportHTML({
+    detection: { status: 'ok' },
+    attributes: {
+      grade: 'high_risk', riskScore: 80, riskModel: RISK_MODEL,
+      qualityProfile: {
+        sourceCount: 1, confidence: 'low',
+        breakdown: [{ source: 'OK', score: 85, level: 'Risk' }],
+        signals: [{ category: 'tor', kind: 'malicious', sources: ['IPOK'] }],
+      },
+    },
+  });
+  assert.match(severeHtml, /汇总站的分数只作参考；检测到 Tor 或攻击源标记（来源：IPOK），直接判为高风险/);
+
+  const unratedHtml = renderNodeQualityReportHTML({
+    detection: { status: 'ok' },
+    attributes: {
+      grade: 'unknown', riskScore: null, riskModel: RISK_MODEL,
+      qualityProfile: {
+        sourceCount: 1, confidence: 'low',
+        breakdown: [{ source: 'OK', score: 35, level: 'Clean' }],
+        signals: [],
+      },
+    },
+  });
+  assert.match(unratedHtml, /已有地区和网络信息，缺少核心信誉数据/);
+
+  const warnLogs = [];
+  const res = await runIPLens(
+    [{ name: 'JP Clean', type: 'socks5', server: '192.0.2.55', port: 1080, _subName: 'Sub' }],
+    {
+      args: {
+        channelProfile: 'custom',
+        enabledChannels: 'scamalytics_api,abuseipdb_api,dbip_web',
+        scamalytics_key: 'k', scamalytics_username: 'u', scamalytics_node: 'api11', abuseipdb_key: 'k2',
+        minTrustSources: 4,
+      },
+      cache: createMemoryCache(),
+      produce: arr => arr,
+      metaController: { async start() { return { pid: 1, proxies: ['mock://192.0.2.55:1080'] }; }, async stop() {} },
+      transport: async req => {
+        if (/ipify|icanhazip|ident/.test(req.url)) return { status: 200, body: '198.51.100.55' };
+        if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.55', mode: 'live', status: 'ok', scamalytics_score: 2, scamalytics_risk: 'low' } }) };
+        if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.55', abuseConfidenceScore: 0, countryCode: 'JP' } }) };
+        if (req.channel === 'dbip_web') return { status: 200, body: JSON.stringify({ demoInfo: { ipAddress: '198.51.100.55', countryCode: 'JP', threatLevel: 'low' } }) };
+        return { status: 404, body: '{}' };
+      },
+      log: (lvl, msg) => { if (lvl === 'warn') warnLogs.push(msg); },
+    },
+  );
+  assert.equal(readQuality(res.proxies[0], Date.now()).attributes.grade, 'moderate', 'minTrustSources=4 must not silently relax to clean with only 3 core groups');
+  assert.ok(warnLogs.some(m => m.includes('判为纯净所需的核心证据组数当前设为 4') && m.includes('最多 3 组')));
 });

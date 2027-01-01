@@ -1,3 +1,4 @@
+import { runPhaseText } from './run-progress.mjs';
 import { compile, compileProvider, policyDiagnostics } from './compile.mjs';
 import { diagnosticField, isRecord, parsePolicy, parseTemplate, writeConfig } from './data.mjs';
 import { cleanNative, digestIdentity, identityVersion, stableNodeId } from './identity.mjs';
@@ -173,7 +174,20 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     let artifact;
     try {
       artifact = await (context ? context.run({ policyFile, activeRefresh, runState }, produce) : produce());
-    } catch {
+    } catch (error) {
+      // Only relay names confirmed against the current collection. Native errors can contain credentials.
+      const message = String(error?.message ?? '');
+      const start = '组合订阅 ' + collection + ' 的子订阅 ';
+      const end = ' 发生错误, 请查看日志';
+      if (message.startsWith(start) && message.endsWith(end)) {
+        const groups = store?.read?.('collections');
+        const members = Array.isArray(groups) && groups.find(group => group?.name === collection)?.subscriptions;
+        const failed = message.slice(start.length, -end.length).split(', ');
+        if (Array.isArray(members) && failed.every(name => members.includes(name))) {
+          runState.failedSources = failed.slice(0, 6).map(name => diagnosticField(name).slice(0, 64));
+          pushRunLog(runState, '出错的订阅来源：' + runState.failedSources.join('、'));
+        }
+      }
       warn(`[ProxyFlow] ERROR | mode=${mode} code=E_COLLECTION_READ`);
       throw new Error('E_COLLECTION_READ');
     }
@@ -397,7 +411,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     const snapshot = await readSnapshot(runState);
     runState.phase = 'compiling';
     runState.updatedAt = now();
-    pushRunLog(runState, `已获取 ${snapshot.nodes.length} 个节点，正在按策略编译配置`);
+    pushRunLog(runState, `已获取 ${snapshot.nodes.length} 个节点，${runPhaseText('compiling')}`);
     const compiled = mode === 'provider'
       ? compileProvider({ snapshot, template, policy, sort: providerSort })
       : compile({ snapshot, template, policy });
@@ -451,7 +465,8 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     // Keep the just-built YAML in short-lived RAM (10 min TTL, never written to disk) so if a gateway
     // like Cloudflare 524 dropped the browser socket, the workbench can fetch it instantly with zero re-run.
     rememberGenerated(text, receipt);
-    pushRunLog(runState, '生成完成，快照与完整订阅 YAML 均已就绪');
+    pushRunLog(runState, receipt === 'skipped' || receipt === 'failed'
+      ? 'YAML 已生成，最近成功节点数据未更新' : '生成完成，完整订阅 YAML 已就绪');
     genOk = true;
     // Only primary output (or single-output legacy mode without snapshotFile/overlay split) sends routine success Bark notifications.
     if (namedSnapshot || (!args.snapshotFile && !overlayFile && !inlineOverlay)) {

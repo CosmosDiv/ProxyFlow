@@ -226,3 +226,14 @@ test('ux066: buildPortableTemplate bakes layout/renames/fixed groups, rewrites r
   assert.equal(imported.next.template['proxy-groups'].length, 3);
   assert.deepEqual(imported.next.policy.workbench.memberships.MainProxy.fixed, ['HK', 'Chain']);
 });
+
+test('portable template removes nodes and warns about retained user-supplied authentication', () => {
+  const template = { secret: 'fixture-control', authentication: ['fixture-user:test-only'],
+    proxies: [{ name: 'Private', type: 'socks5', server: '192.0.2.42', port: 1080 }],
+    'proxy-groups': [{ name: 'Group', type: 'select', proxies: ['DIRECT'] }], rules: ['MATCH,Group'] };
+  const { yaml } = buildPortableTemplate({ template, policy: { groups: {} } });
+  assert.match(yaml, /分享前请检查/);
+  assert.match(yaml, /fixture-control/);
+  assert.match(yaml, /fixture-user:test-only/);
+  assert.doesNotMatch(yaml, /192\.0\.2\.42|不含任何私人节点、凭据/);
+});

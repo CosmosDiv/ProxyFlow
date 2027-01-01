@@ -8,6 +8,7 @@ import { standardContract, verifyTemplate } from '../src/standard.mjs';
 import { generate, projectSnapshot } from '../src/substore.mjs';
 import { emptySnapshot, freshPolicy, parseNodeObjects } from '../src/editor/project.mjs';
 import { planTemplateImport } from '../src/editor/standard-import.mjs';
+import { initialWorkspace } from '../src/install/initial.mjs';
 
 const proxy = (name, port) => ({ name, type: 'socks5', server: '192.0.2.15', port });
 const code = (result, id) => result.diagnostics.some(item => item.code === id);
@@ -250,6 +251,71 @@ rules: ["DOMAIN,domain.invalid,JP Node","MATCH,REJECT"]
   assert.ok(staged.next.policy.workbench.pendingImport.includes('🧭 Nested'));
   assert.equal(staged.next.sources, changed.sources);
   await assert.rejects(planTemplateImport(project, input, { online: true, extractedSource: 'Forbidden' }), /E_RESTRICTED/);
+});
+
+test('empty source placeholders are removed without changing other YAML fields or accepting malformed sources', async () => {
+  const policy = freshPolicy();
+  const text = `proxies:
+proxy-providers:
+external-controller: 127.0.0.1:9091
+external-ui: custom
+secret: user-supplied
+proxy-groups: [{name: Main, type: select}]
+rules: ["MATCH,REJECT"]
+`;
+  const input = parseTemplate(text);
+  const { next } = await planTemplateImport({ policy }, input, { text, online: true });
+  assert.equal(input.proxies, null);
+  assert.equal(input['proxy-providers'], null);
+  assert.deepEqual(parseTemplate(next.baseText), next.template);
+  const expected = { ...input };
+  delete expected.proxies;
+  delete expected['proxy-providers'];
+  assert.deepEqual(next.template, expected);
+  await verifyTemplate(next.policy, next.template);
+  for (const invalid of [{ proxies: {} }, { 'proxy-providers': [] }, { proxies: false }]) {
+    await assert.rejects(planTemplateImport({ policy }, { ...input, ...invalid }), /E_TEMPLATE_STRUCTURE/);
+  }
+});
+
+test('Mini imports before and after node refresh, keeping DIRECT ahead of automatic members', async () => {
+  const { templateContent, policyContent } = await initialWorkspace();
+  const template = parseTemplate(templateContent);
+  const policy = JSON.parse(policyContent);
+  const text = `proxy-providers:
+proxies:
+proxy-groups:
+  - {name: 国外流量, type: select, include-all: true, empty-fallback: REJECT}
+  - {name: 国内流量, type: select, include-all: true, proxies: [DIRECT]}
+  - {name: 漏网之鱼, type: select, include-all: true, empty-fallback: REJECT}
+rules: ["MATCH,漏网之鱼"]
+`;
+  const snapshot = { ...emptySnapshot(policy), nodes: await parseNodeObjects([proxy('B', 9011), proxy('A', 9012)], 'Lab') };
+  for (const nodes of [[], snapshot.nodes]) {
+    const { next } = await planTemplateImport({ template, policy, snapshot: { ...snapshot, nodes } },
+      parseTemplate(text), { text, online: true });
+    assert.equal(next.policy.workbench.pendingImport, undefined);
+    const result = compile({ ...next, snapshot });
+    assert.ok(result.ok, JSON.stringify(result.diagnostics));
+    assert.deepEqual(names(result, '国内流量'), ['DIRECT', 'A', 'B']);
+    assert.deepEqual(names(result, '国外流量'), ['A', 'B']);
+    assert.deepEqual(names(result, '漏网之鱼'), ['A', 'B']);
+  }
+  const previous = structuredClone(policy);
+  for (const membership of Object.values(previous.workbench.memberships)) {
+    membership.rule = { field: 'name', op: 'regex', values: ['.+'] };
+  }
+  previous.workbench.memberships['国外流量'].rule.values = ['^B'];
+  const updated = await planTemplateImport({ template, policy: previous, snapshot }, parseTemplate(text));
+  assert.deepEqual(updated.next.policy.workbench.pendingImport, ['国外流量']);
+  assert.deepEqual(updated.next.policy.workbench.memberships['国外流量'].rule.values, ['^B']);
+  const group = parseTemplate(text)['proxy-groups'][1];
+  for (const patch of [{ filter: 'A' }, { 'empty-fallback': 'DIRECT' }, { proxies: ['REJECT'] }]) {
+    const { next } = await planTemplateImport({ policy, template, snapshot }, {
+      'proxy-groups': [{ ...group, ...patch }], rules: ['MATCH,国内流量'],
+    });
+    assert.deepEqual(next.policy.workbench.pendingImport, ['国内流量']);
+  }
 });
 
 test('narrow dynamic import matches literal casing, Unicode and sort including a previously absent candidate', async () => {

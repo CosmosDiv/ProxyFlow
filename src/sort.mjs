@@ -8,12 +8,12 @@ const PINYIN_ANCHORS = [
 ];
 
 export const GRADE_SORT_RANK = Object.freeze({
-  exempt: 0,
   clean: 1,
   moderate: 2,
   elevated: 3,
   high_risk: 4,
   unknown: 5,
+  exempt: 6,
 });
 
 export function nodeSortKey(name) {
@@ -60,6 +60,14 @@ export function gradeSortRank(item) {
   return Object.hasOwn(GRADE_SORT_RANK, g) ? GRADE_SORT_RANK[g] : GRADE_SORT_RANK.unknown;
 }
 
+// Preserve historical ordering on old snapshots. Mixing models makes scores incomparable.
+function compareGrade(a, b, useScores) {
+  const rank = gradeSortRank(a) - gradeSortRank(b);
+  if (rank || !useScores) return rank;
+  const score = node => Number.isFinite(node?.attributes?.riskScore) ? node.attributes.riskScore : 999;
+  return score(a) - score(b);
+}
+
 export function sortNodesForList(
   nodes,
   mode = 'alpha',
@@ -70,14 +78,8 @@ export function sortNodesForList(
   if (mode === 'original' || list.length < 2) return list;
   const compareAlpha = (a, b) => compareAlphaNames(nameOf(a), nameOf(b), a?.key ?? a?.id ?? '', b?.key ?? b?.id ?? '');
   if (mode === 'grade') {
-    return list.sort((a, b) => {
-      const dr = gradeSortRank(a) - gradeSortRank(b);
-      if (dr !== 0) return dr;
-      const sa = Number.isFinite(a?.attributes?.riskScore) ? a.attributes.riskScore : 999;
-      const sb = Number.isFinite(b?.attributes?.riskScore) ? b.attributes.riskScore : 999;
-      if (sa !== sb) return sa - sb;
-      return compareAlpha(a, b);
-    });
+    const useScores = !list.some(n => n?.attributes?.riskModel === 'iplens.v3');
+    return list.sort((a, b) => compareGrade(a, b, useScores) || compareAlpha(a, b));
   }
   if (mode === 'source') {
     return list.sort((a, b) => {
@@ -98,15 +100,11 @@ export function sortMemberNames(names, mode, resolveNode = () => null) {
     return list.sort((a, b) => compareAlphaNames(a, b, resolveNode(a)?.id ?? a, resolveNode(b)?.id ?? b));
   }
   if (mode === 'grade') {
+    const useScores = !list.some(name => resolveNode(name)?.attributes?.riskModel === 'iplens.v3');
     return list.sort((a, b) => {
       const na = resolveNode(a);
       const nb = resolveNode(b);
-      const dr = gradeSortRank(na) - gradeSortRank(nb);
-      if (dr !== 0) return dr;
-      const sa = Number.isFinite(na?.attributes?.riskScore) ? na.attributes.riskScore : 999;
-      const sb = Number.isFinite(nb?.attributes?.riskScore) ? nb.attributes.riskScore : 999;
-      if (sa !== sb) return sa - sb;
-      return compareAlphaNames(a, b, na?.id ?? a, nb?.id ?? b);
+      return compareGrade(na, nb, useScores) || compareAlphaNames(a, b, na?.id ?? a, nb?.id ?? b);
     });
   }
   if (mode === 'source') {

@@ -145,11 +145,11 @@ test('Phase1: compileProvider sorts by IP quality, tags [前]/[链], rewrites fi
   assert.equal(res.summary.chainCount, 2);
 
   const names = res.proxies.map(p => p.name);
-  // Tier order: normal (sorted exempt -> clean -> moderate), then front ([前]), then chain ([链])
+  // Tier order: normal (sorted clean -> moderate -> exempt), then front ([前]), then chain ([链])
   assert.deepEqual(names, [
-    '🛡🇺🇸 US · 01',
     '🟢🇭🇰 HK · IEPL · [Lab] · 02',
     '🔵🇭🇰 HK · 1x · [Lab] · 01',
+    '🛡🇺🇸 US · 01',
     `🔵🇭🇰 HK-Entry ${PROVIDER_FRONT_TAG}`,
     `🇺🇸 US-Home-Fixed ${PROVIDER_CHAIN_TAG}`,
     `🇺🇸 US-Home-Group ${PROVIDER_CHAIN_TAG}`,
@@ -276,6 +276,8 @@ test('Phase1: buildProviderTemplate translates rules to RE2 filter/exclude-filte
   assert.match(byName.get('HK').filter, /🟢/);
   assert.match(byName.get('HK')['exclude-filter'], /【\(\?:链\|前\)】\$/);
 
+  assert.ok(built.downgrades.some(d => d.group === 'Chain' && d.reason.includes('全部链式线路')));
+  assert.ok(built.downgrades.some(d => d.group === 'Front Only' && d.reason.includes('全部前置专用节点')));
   // Transparent downgrade list includes US native=yes + HK pinned + HK manual exclude
   assert.ok(built.downgrades.some(d => d.group === 'US' && d.reason.includes('原生')));
   assert.ok(built.downgrades.some(d => d.group === 'HK' && d.reason.includes('置顶')));
@@ -1082,9 +1084,14 @@ test('ux074: unified naming collision defense — [前]/[链] source aliases sta
   assert.match(built.yaml, /来源简称「HK」/);
 });
 
-test('provider shells reject empty matches including front and chain groups', async () => {
+test('provider shells reject empty matches including front and chain groups, and keep unconfigured blank groups REJECT-only', async () => {
   const fx = await buildFixture();
   fx.policy.groups.HK.emptyAction = 'fail';
+  fx.template['proxy-groups'].push(
+    { name: 'Mine', type: 'select' },
+    { name: 'KR Auto', type: 'url-test', url: 'https://www.gstatic.com/generate_204', interval: 300 },
+  );
+  fx.policy.workbench.templateId = await digestIdentity(fx.template);
   const built = buildProviderTemplate(fx);
   const groups = built.config['proxy-groups'];
   for (const name of ['HK', 'US', 'Front Only', 'Chain']) {
@@ -1092,6 +1099,13 @@ test('provider shells reject empty matches including front and chain groups', as
   }
   assert.ok(built.downgrades.some(d => d.group === 'HK' && d.reason.includes('REJECT')));
   assert.equal(groups.find(g => g.name === 'Proxy')['empty-fallback'], undefined);
+  for (const blankName of ['Mine', 'KR Auto']) {
+    const blankGroup = groups.find(g => g.name === blankName);
+    assert.deepEqual(blankGroup.proxies, ['REJECT'], `${blankName} must stay REJECT-only instead of pulling all provider nodes`);
+    assert.equal(blankGroup.use, undefined);
+    assert.equal(blankGroup.filter, undefined);
+    assert.equal(blankGroup['empty-fallback'], undefined);
+  }
 });
 
 test('overlay validates runtime values, keeps routing under main policy and preserves user authentication', () => {
@@ -1139,4 +1153,28 @@ test('reference import reads group metadata through ordinary anchors without exp
   assert.equal(result.summary.smartConverted, true);
   assert.deepEqual(result.summary.removedKeys, []);
   assert.doesNotMatch(result.yaml, /x-members|proxies:|rules:/);
+});
+
+test('Smart import converts only matching url-test groups and retains legacy explicit global conversion', () => {
+  const base = { 'proxy-groups': ['HK', 'JP', 'KR'].map(name => ({ name, type: 'url-test', tolerance: 30 })) };
+  const ref = structuredClone(base);
+  ref['proxy-groups'].unshift({ name: 'Unrelated', type: 'smart', collectdata: true });
+  assert.equal(extractPlatformOverlay(base, ref).summary.smartConverted, false);
+  ref['proxy-groups'][1].type = 'smart';
+  const { yaml, summary } = extractPlatformOverlay(base, ref);
+  assert.equal(summary.smartConvertedCount, 1);
+  const applied = applyPlatformOverlay(base, yaml);
+  assert.deepEqual(applied['proxy-groups'], [{ name: 'HK', type: 'smart' }, ...base['proxy-groups'].slice(1)]);
+  assert.equal(applied['proxyflow-overlay'], undefined);
+  // Even when every original group matches, future groups must keep their own type.
+  const initial = { 'proxy-groups': base['proxy-groups'].slice(0, 1) };
+  const imported = extractPlatformOverlay(initial, ref);
+  assert.deepEqual(applyPlatformOverlay(base, imported.yaml), applied);
+  for (const names of [[], ['HK', 'HK'], [''], [true], 'HK']) {
+    assert.throws(() => parsePlatformOverlay({ 'proxyflow-overlay': {
+      'convert-url-test-to-smart': true, 'smart-groups': names,
+    } }), /E_OVERLAY_FORMAT/);
+  }
+  const all = applyPlatformOverlay(base, { 'proxyflow-overlay': { 'convert-url-test-to-smart': true } });
+  assert.ok(all['proxy-groups'].every(g => g.type === 'smart'));
 });

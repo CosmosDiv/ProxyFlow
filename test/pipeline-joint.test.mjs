@@ -668,7 +668,7 @@ test('Unified Policy v2 workbench.engine: schema rejects secrets, pipeline reads
   const predExclHigh = conditionPredicate(exclHigh);
   assert.deepEqual(
     testNodes.filter(predExclHigh).map(n => n.name),
-    ['n-clean', 'n-mod', 'n-elev', 'n-unk', 'n-unmeasured', 'n-exempt']
+    ['n-clean', 'n-mod', 'n-elev', 'n-exempt']
   );
 
   const cleanMod = GLOBAL_QUALITY_PRESETS.find(p => p.id === 'clean-moderate').clause;

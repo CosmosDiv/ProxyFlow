@@ -60,7 +60,9 @@ try {
   // ==================== 1. Resource Engine: 1 Page, 2 Cards, Zero Overlap, Unified Policy Save ====================
   await page.click('button[data-act="view"][data-id="engine"]');
   await page.waitForSelector('[data-testid="engine-card-naming"]');
-  await page.waitForSelector('[data-testid="engine-card-iplens"]');
+  const engineTab = id => page.locator(`[data-act="engine-tab"][data-id="${id}"]`);
+  assert.equal(await engineTab('naming').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('[data-testid="engine-card-iplens"]').count(), 0);
 
   // Verify old 3-tab sprawl, separate configFile bar, and per-module exports are GONE
   assert.equal(await page.locator('.engine-subtabs').count(), 0, 'Sub-tabs must be removed');
@@ -70,7 +72,6 @@ try {
 
   // Verify zero card text overflow / overlap on desktop!
   await assertChoiceCardsNoOverlap(page, '[data-testid="engine-card-naming"] .choice-card');
-  await assertChoiceCardsNoOverlap(page, '[data-testid="engine-card-iplens"] .choice-card');
 
   // Default single-space naming preview: clean 🇯🇵 JP 东京 01 CN2 1x & 🇧🇷 BR 圣保罗 01 Relay (no ☁-, no Normal·HostIP!)
   const defaultPreview = (await page.locator('[data-testid="engine-naming-preview"] .engine-new-col').allTextContents()).join('\n');
@@ -109,15 +110,30 @@ try {
   assert.match(await page.textContent('[data-testid="engine-naming-preview"]'), /HomeNet/);
 
   // Verify IP Quality Detection card: unified 5-tier + exempt overview, 3 depth cards, exempt box, Global Filter shortcut
+  await engineTab('detection').press('Enter');
+  assert.equal(await engineTab('detection').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('[data-testid="engine-card-naming"]').count(), 0);
+  await engineTab('naming').click();
+  assert.match(await page.textContent('[data-testid="engine-naming-preview"]'), /HomeNet/);
+  await engineTab('detection').click();
+  await assertChoiceCardsNoOverlap(page, '[data-testid="engine-card-iplens"] .choice-card');
   const ipOverview = await page.textContent('[data-testid="engine-ip-overview"]');
   assert.match(ipOverview, /🟢 1 纯净/);
   assert.match(ipOverview, /🔵 1 正常/);
   assert.match(ipOverview, /🟠 1 存疑/);
   assert.match(ipOverview, /🔴 1 高风险/);
   assert.match(ipOverview, /🛡 1 免测/);
-  assert.match(await page.textContent('[data-testid="engine-ip-exempt"]'), /US Home Residential 01/);
+  assert.match(ipOverview, /示例数据 · 尚无节点/);
+  assert.match(await page.textContent('[data-testid="engine-ip-exempt"]'), /免测保护示例/);
+  assert.doesNotMatch(await page.textContent('[data-testid="engine-ip-exempt"]'), /US Home Residential 01/);
 
   await page.click('details[data-eng-details="ip"] summary');
+  const eipHours = page.locator('[data-field="eng-ip-eipHours"]');
+  for (const [mode, hours] of [['full', '2'], ['eco', '6'], ['smart', '4']]) {
+    await page.locator(`[data-act="engine-ip-strategy"][data-id="${mode}"]`).click();
+    assert.equal(await eipHours.inputValue(), hours);
+    assert.match(await eipHours.locator('..').innerText(), new RegExp(`默认 ${hours} 小时`));
+  }
   assert.equal(await page.locator('[data-field="eng-ip-addressFamily"], [data-field="eng-ip-primaryFamily"]').count(), 0);
   const geoMode = page.locator('select[data-field="eng-ip-geoMode"]');
   await geoMode.selectOption('observe');
@@ -155,6 +171,7 @@ try {
           ipType: 'residential', native: 'yes', dualIsp: 'yes', grade: 'clean', riskScore: 6, riskFlags: [],
           qualityProfile: {
             exitIp: '198.51.100.11',
+            channelStates: { abuseipdb_api: 'parsed', ipinfo_web: 'parsed' },
             city: 'Tokyo', registeredCountry: 'JP', confidence: 'high', sourceCount: 3, aiSuitability: 'high',
             breakdown: [
               { source: 'SC', score: 6, level: 'Clean' },
@@ -238,7 +255,7 @@ try {
   assert.match(reportText, /🟢 纯净/);
   assert.match(reportText, /基于 3 家评分来源 · 置信度高/);
   assert.match(reportText, /仅列出参与评分的来源，分数统一换算为 0–100/);
-  assert.match(reportText, /全部 3 家评分来源均显示干净/);
+  assert.match(reportText, /3 家评分来源均未发现异常/);
   assert.match(reportText, /198\.51\.100\.11/);
   assert.match(reportText, /住宅 \/ 家宽/);
   assert.match(reportText, /原生 IP/);
@@ -249,9 +266,11 @@ try {
   // ==================== 2b. Whole-Workbench Live Dynamic Naming + Matrix Grade Dots + API Secrets Modal ====================
   // Switch naming preset to `numbered` + enable gradeDot in Resource Engine -> verify Node Management & Overview Matrix update dynamically!
   await page.click('button[data-act="view"][data-id="engine"]');
+  await engineTab('naming').click();
   await page.click('[data-act="engine-nf-preset"][data-id="numbered"]');
   await page.locator('input[data-field="eng-nf-gradeDot"]').check();
 
+  await engineTab('detection').click();
   // Open API Secrets Modal from Resource Engine hint bar and verify 3 tiers & password masking
   await page.click('button[data-act="engine-secrets-open"]');
   await page.waitForSelector('[data-testid="api-secrets-modal"]');
@@ -261,11 +280,56 @@ try {
   assert.match(secModalText, /MaxMind GeoLite2/);
   assert.equal(await page.getAttribute('input[data-field="sec-val:abuseipdb:api_key"]', 'type'), 'password');
   const keyField = 'input[data-field="sec-val:abuseipdb:api_key"]';
+  assert.match(await page.locator('[data-sec-provider="abuseipdb"]').innerText(), /当前快照有成功记录/);
+  assert.doesNotMatch(await page.locator('[data-sec-provider="ipinfo"]').textContent(), /当前快照有成功记录/);
+  const maxmind = page.locator('[data-sec-provider="maxmind"]');
+  await maxmind.locator('[data-field$=":account_id"]').fill('wrong');
+  assert.match(await maxmind.innerText(), /Account ID.*License Key/);
+  await maxmind.locator('[data-field$=":account_id"]').fill('123');
+  await maxmind.locator('[data-field$=":license_key"]').fill('fixture-private');
+  assert.match(await maxmind.innerText(), /格式检查通过/);
+  assert.doesNotMatch(await maxmind.innerText(), /fixture-private/);
   const reveal = page.locator('[data-act="sec-reveal"][data-id="abuseipdb:api_key"]');
   assert.equal(await reveal.isVisible(), false);
-  await page.fill(keyField, 'fixture-session-only');
+  // Regression check: API key inputs must fill full container width before typing, after typing, and after clicking 核对!
+  const assertFullWidthInputs = async (label) => {
+    const metrics = await page.evaluate(() => {
+      const measure = sel => {
+        const el = document.querySelector(sel);
+        const card = el?.closest('.sec-provider-card');
+        return el && card ? { w: el.getBoundingClientRect().width, cw: card.clientWidth } : null;
+      };
+      return {
+        abKey: measure('input[data-field="sec-val:abuseipdb:api_key"]'),
+        scUser: measure('input[data-field="sec-val:scamalytics:username"]'),
+        scKey: measure('input[data-field="sec-val:scamalytics:api_key"]'),
+      };
+    });
+    assert.ok(metrics.abKey.w >= metrics.abKey.cw * 0.65, `${label}: AbuseIPDB key input too narrow (${metrics.abKey.w}/${metrics.abKey.cw})`);
+    assert.ok(metrics.scKey.w >= metrics.scKey.cw * 0.65, `${label}: Scamalytics key input too narrow (${metrics.scKey.w}/${metrics.scKey.cw})`);
+    assert.ok(metrics.scUser.w >= metrics.scUser.cw * 0.35, `${label}: Scamalytics username input too narrow (${metrics.scUser.w}/${metrics.scUser.cw})`);
+  };
+  await assertFullWidthInputs('before typing');
+  const longKey = '  ' + 'fixture-session-only'.repeat(30) + ' ';
+  await page.fill('input[data-field="sec-val:scamalytics:api_key"]', longKey);
+  await page.fill(keyField, longKey);
+  await assertFullWidthInputs('after typing long keys');
   await reveal.click();
-  assert.equal(await page.getAttribute(keyField, 'type'), 'text');
+  await assertFullWidthInputs('after clicking 核对');
+  assert.equal(await page.getAttribute(keyField, 'type'), 'password');
+  assert.equal(await page.locator('[data-sec-preview]:visible code').textContent(), longKey);
+  assert.match(await page.locator('[data-sec-preview]:visible [data-sec-preview-meta]').textContent(), /600 字符.*含首尾空格/);
+  const noSecOverflow = () => page.evaluate(() => {
+    const body = document.querySelector('.secrets-dialog .drawerbody');
+    const cards = [...document.querySelectorAll('.sec-provider-card, [data-sec-preview]:not([hidden])')];
+    return body.scrollWidth <= body.clientWidth + 1 && cards.every(el => el.scrollWidth <= el.clientWidth + 1);
+  });
+  assert.ok(await noSecOverflow(), 'Secrets modal must not overflow horizontally at desktop width');
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await noSecOverflow(), 'Secrets modal must not overflow horizontally at 390px mobile width');
+  await assertFullWidthInputs('mobile 390px');
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.fill('input[data-field="sec-val:scamalytics:api_key"]', '');
   await page.fill(keyField, '');
   assert.equal(await reveal.isVisible(), false);
   assert.equal(await page.getAttribute(keyField, 'type'), 'password');
@@ -294,6 +358,7 @@ try {
 
   // Restore modern without gradeDot so subsequent assertions check clean baseline
   await page.click('button[data-act="view"][data-id="engine"]');
+  await engineTab('naming').click();
   await page.click('[data-act="engine-nf-preset"][data-id="modern"]');
   await page.locator('input[data-field="eng-nf-gradeDot"]').uncheck();
   await page.click('button[data-act="view"][data-id="node"]');
@@ -315,16 +380,26 @@ try {
   await page.click('button[data-act="toggle-hide-ip"]');
   assert.match(await page.textContent('[data-testid="node-ip-exit"]'), /198\.51\.100\.11/);
 
-  // ==================== 3. Global Filter: 3 One-Click Quality Presets ====================
+  // ==================== 3. Global Filter: opt-in quality presets ====================
   await page.click('button[data-act="node-sub"][data-id="filter"]');
   await page.waitForSelector('[data-testid="global-quality-presets"]');
   await assertChoiceCardsNoOverlap(page, '[data-testid="global-quality-presets"] .choice-card');
 
-  // Click "排除高风险" -> live preview keeps JP (clean) + US Home (exempt), excludes US 纽约 04 (high_risk)!
+  await page.click('[data-act="f-quality-preset"][data-id="known-risk"]');
+  assert.equal(await page.locator('[data-field^="f-quality-allow-"]').count(), 0, 'sub-checkboxes must be removed');
+  assert.match(await page.textContent('.filter-layout .card'), /匹配预览 · 2 \/ 3/);
   await page.click('[data-act="f-quality-preset"][data-id="exclude-high-risk"]');
   const exclPreview = await page.textContent('.filter-layout .card');
   assert.match(exclPreview, /匹配预览 · 2 \/ 3/);
+  await page.click('[data-act="f-quality-preset"][data-id="clean-moderate"]');
+  assert.match(await page.textContent('.filter-layout .card'), /匹配预览 · 2 \/ 3/);
+  await page.click('[data-act="f-quality-preset"][data-id="exclude-high-risk"]');
   await page.click('button[data-act="f-apply"][data-id="global"]');
+
+  // Verify IPLens advanced settings no longer expose duplicate filterDead toggle
+  await page.click('button[data-act="view"][data-id="engine"]');
+  await engineTab('detection').click();
+  assert.equal(await page.locator('input[data-field="eng-ip-filterDead"]').count(), 0);
 
   // Verify Workspace Settings contains collapsed "安装与诊断" + Hide IP preference
   await page.click('button[data-act="view"][data-id="settings"]');
@@ -335,7 +410,9 @@ try {
   await page.click('button[data-act="theme-set"][data-id="dark"]');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click('button[data-act="view"][data-id="engine"]');
+  await engineTab('naming').click();
   await assertChoiceCardsNoOverlap(page, '[data-testid="engine-card-naming"] .choice-card');
+  await engineTab('detection').click();
   await assertChoiceCardsNoOverlap(page, '[data-testid="engine-card-iplens"] .choice-card');
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   assert.ok(overflow <= 2, `Unexpected horizontal overflow on 390px: ${overflow}px`);
@@ -343,7 +420,7 @@ try {
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join('; ')}`);
   assert.equal(networkRequests.length, 0, `Unexpected network requests: ${networkRequests.join(', ')}`);
 
-  console.log('PASS check-engine-studio.mjs: 1-page 2-card Resource Engine, 0 overlap (1280px + 390px dark/light), unified ratings, visual SVG IP report, exit IP copy/hide, Global Filter 3 presets, 0 HTTP, 0 errors.');
+  console.log('PASS check-engine-studio.mjs: 2-tab Resource Engine, 0 overlap (1280px + 390px dark/light), unified ratings, visual SVG IP report, exit IP copy/hide, Global Filter 4 presets, 0 HTTP, 0 errors.');
 } finally {
   await browser.close();
 }

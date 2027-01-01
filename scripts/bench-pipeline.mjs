@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import vm from 'node:vm';
 import { createMemoryCache } from '../src/iplens/cache.mjs';
 import { runPipeline } from '../src/pipeline/index.mjs';
+import { readQuality } from '../src/quality.mjs';
 
 async function verifyBuiltBundlesInSandbox() {
   const [nfSrc, ipSrc, pipeSrc] = await Promise.all([
@@ -131,7 +132,7 @@ async function runPerformanceBenchmark() {
   }
 
   let eipReqs = 0;
-  let provReqs = 0;
+  let provReqs = 0, ipqsRequests = 0;
   const cache = createMemoryCache();
   const clock = { t: Date.parse('2026-12-19T12:00:00.000Z') };
 
@@ -150,6 +151,7 @@ async function runPerformanceBenchmark() {
         return { status: 200, body: eipByKey[req.proxy.replace(/^mock:\/\//, '')] };
       }
       provReqs++;
+      if (req.channel === 'ipqs_api') ipqsRequests++;
       const ip = req.url.match(/(\d+\.\d+\.\d+\.\d+)/)?.[1] || '198.51.100.10';
       const risky = ip === '198.51.100.250';
       if (req.channel === 'scamalytics_api') {
@@ -209,20 +211,105 @@ async function runPerformanceBenchmark() {
   }
   const rInc = await measure('5. Incremental Update (+10 nodes: 5 shared IP + 5 new IP)', [...proxies, ...extra], baseArgs);
 
-  // Under smart waterfall v2.3.4: Stage 1 (scamalytics + abuseipdb + ipinfo_web) runs in full; the 1 risky IP stops early before Stage 2 (ipqs)!
-  assert.equal(rCold.providerRequests, 15 * 4 + 1 * 3); // 63 requests (vs 195*4=780 naive -> 91.9% reduction!)
+  // v3 supplements only a single inconclusive risk group. Clean and severe exits stop early.
+  assert.equal(ipqsRequests, 0);
+  assert.equal(rCold.providerRequests, 16 * 3);
   assert.equal(rWarm.eipRequests, 0);
   assert.equal(rWarm.providerRequests, 0);
   assert.equal(rReformat.eipRequests, 0);
   assert.equal(rReformat.providerRequests, 0);
   assert.equal(rPolicy.eipRequests, 0);
   assert.equal(rPolicy.providerRequests, 0);
-  assert.equal(rInc.providerRequests, 5 * 4);
+  assert.equal(rInc.providerRequests, 5 * 3);
 
   return [rCold, rWarm, rReformat, rPolicy, rInc];
 }
 
+async function verifySmartWaterfallBoundaries() {
+  // Explicitly verify v3 smart waterfall positive (1 inconclusive core risk group -> queries IPQS)
+  // and negative boundaries (clean, 2-group high_risk, severe Tor, and quota-exhausted IPQS -> 0 IPQS).
+  const runCase = async (ip, responder, cache = createMemoryCache()) => {
+    const called = [];
+    const res = await runPipeline(
+      [{ name: 'JP Test', type: 'socks5', server: '192.0.2.99', port: 1080, _subName: 'Sub' }],
+      {
+        cache,
+        now: () => Date.parse('2026-12-19T12:00:00.000Z'),
+        produce: arr => arr,
+        metaController: { async start() { return { pid: 1, proxies: ['mock://192.0.2.99:1080'] }; }, async stop() {} },
+        transport: async req => {
+          if (/ipify|icanhazip|ident/.test(req.url)) {
+            if (/api6|ipv6|6\.ident/.test(req.url)) throw new Error('ENOTFOUND');
+            return { status: 200, body: ip };
+          }
+          called.push(req.channel);
+          return responder(req);
+        },
+        args: {
+          queryStrategy: 'smart',
+          channelProfile: 'custom',
+          enabledChannels: 'scamalytics_api,abuseipdb_api,ipqs_api,ipinfo_web',
+          scamalytics_key: 'k1', scamalytics_username: 'u1', scamalytics_node: 'api11',
+          abuseipdb_key: 'k2', ipqs_key: 'k3',
+          admissionMode: 'mark',
+        },
+      },
+    );
+    return { called, grade: readQuality(res.proxies[0], Date.parse('2026-12-19T12:00:00.000Z')).attributes.grade };
+  };
+
+  // Positive: single inconclusive core risk group (Scamalytics 94 alone, no Tor, AbuseIPDB clean) MUST supplement IPQS
+  const singleRisk = await runCase('198.51.100.201', req => {
+    if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.201', mode: 'live', status: 'ok', scamalytics_score: 94, scamalytics_risk: 'very high' } }) };
+    if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.201', abuseConfidenceScore: 0, countryCode: 'JP' } }) };
+    if (req.channel === 'ipinfo_web') return { status: 200, body: JSON.stringify({ data: { ip: '198.51.100.201', country: 'JP', asn: { asn: 'AS64510', type: 'isp' } } }) };
+    if (req.channel === 'ipqs_api') return { status: 200, body: JSON.stringify({ success: true, fraud_score: 12, country_code: 'JP' }) };
+    return { status: 404, body: '{}' };
+  });
+  assert.ok(singleRisk.called.includes('ipqs_api'), 'single inconclusive core risk group must trigger IPQS supplement');
+  assert.equal(singleRisk.grade, 'elevated');
+
+  // Negative 1: clean exit -> does NOT query IPQS
+  const cleanExit = await runCase('198.51.100.202', req => {
+    if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.202', mode: 'live', status: 'ok', scamalytics_score: 4, scamalytics_risk: 'low' } }) };
+    if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.202', abuseConfidenceScore: 0, countryCode: 'JP' } }) };
+    if (req.channel === 'ipinfo_web') return { status: 200, body: JSON.stringify({ data: { ip: '198.51.100.202', country: 'JP', asn: { asn: 'AS64510', type: 'isp' } } }) };
+    return { status: 500, body: '{}' };
+  });
+  assert.equal(cleanExit.called.includes('ipqs_api'), false, 'clean exit must not query IPQS');
+  assert.equal(cleanExit.grade, 'clean');
+
+  // Negative 2: two core risk groups already high_risk -> does NOT query IPQS
+  const dualRisk = await runCase('198.51.100.203', req => {
+    if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.203', mode: 'live', status: 'ok', scamalytics_score: 94, scamalytics_risk: 'very high' } }) };
+    if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.203', abuseConfidenceScore: 85, countryCode: 'JP' } }) };
+    if (req.channel === 'ipinfo_web') return { status: 200, body: JSON.stringify({ data: { ip: '198.51.100.203', country: 'JP', asn: { asn: 'AS64510', type: 'isp' } } }) };
+    return { status: 500, body: '{}' };
+  });
+  assert.equal(dualRisk.called.includes('ipqs_api'), false, 'already confirmed 2-group high_risk must not query IPQS');
+  assert.equal(dualRisk.grade, 'high_risk');
+
+  // Negative 3: once IPQS reports quota exhaustion, subsequent single-risk exits skip IPQS during cooldown
+  const sharedCache = createMemoryCache();
+  const firstExhausted = await runCase('198.51.100.204', req => {
+    if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.204', mode: 'live', status: 'ok', scamalytics_score: 95, scamalytics_risk: 'very high' } }) };
+    if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.204', abuseConfidenceScore: 0, countryCode: 'JP' } }) };
+    if (req.channel === 'ipinfo_web') return { status: 200, body: JSON.stringify({ data: { ip: '198.51.100.204', country: 'JP', asn: { asn: 'AS64510', type: 'isp' } } }) };
+    if (req.channel === 'ipqs_api') return { status: 200, body: JSON.stringify({ success: false, message: 'You have exceeded your request quota of 1000 per month.' }) };
+    return { status: 404, body: '{}' };
+  }, sharedCache);
+  assert.equal(firstExhausted.called.filter(c => c === 'ipqs_api').length, 1);
+  const secondSkipped = await runCase('198.51.100.205', req => {
+    if (req.channel === 'scamalytics_api') return { status: 200, body: JSON.stringify({ scamalytics: { ip: '198.51.100.205', mode: 'live', status: 'ok', scamalytics_score: 95, scamalytics_risk: 'very high' } }) };
+    if (req.channel === 'abuseipdb_api') return { status: 200, body: JSON.stringify({ data: { ipAddress: '198.51.100.205', abuseConfidenceScore: 0, countryCode: 'JP' } }) };
+    if (req.channel === 'ipinfo_web') return { status: 200, body: JSON.stringify({ data: { ip: '198.51.100.205', country: 'JP', asn: { asn: 'AS64510', type: 'isp' } } }) };
+    return { status: 500, body: '{}' };
+  }, sharedCache);
+  assert.equal(secondSkipped.called.includes('ipqs_api'), false, 'paused IPQS after quota exhaustion must not be called again');
+}
+
 await verifyBuiltBundlesInSandbox();
+await verifySmartWaterfallBoundaries();
 const rows = await runPerformanceBenchmark();
 console.log('PASS Sub-Store VM Sandbox verification (dist/nodeform.js, dist/iplens.js, dist/proxyflow-pipeline.js)');
 console.table(rows);

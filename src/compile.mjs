@@ -1,8 +1,9 @@
+import { effectiveGlobalRule, frontGlobalRule } from './quality-filter.mjs';
 import validateV1 from '../node_modules/.cache/proxy-workflow/validate-policy.cjs';
 import validateV2 from '../node_modules/.cache/proxy-workflow/validate-policy-v2.cjs';
 import { isRecord } from './data.mjs';
 import { matchIndex } from './selectors.mjs';
-import { applyChains, inspectGraph, unverifiedPaths } from './references.mjs';
+import { applyChains, groupTypes, inspectGraph, unverifiedPaths } from './references.mjs';
 import { checkRoles, derivedName, resolveLayout, resourceRole, workbenchRule } from './workbench.mjs';
 import { connectionMode, evaluateObservations, resourceInputs, sourceIdsOf } from './resources.mjs';
 import { builtinNames as builtins, dynamicFields as dynamic } from './outbounds.mjs';
@@ -74,7 +75,8 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
   const workbench = policy.workbench;
   const standard = isStandard(policy);
   if (standard) checkStandardInputs(template, policy, report);
-  const globalRule = workbenchRule(workbench?.globalRule, report, 'workbench.globalRule');
+  const globalRule = workbenchRule(effectiveGlobalRule(workbench), report, 'workbench.globalRule');
+  const frontRule = workbench ? workbenchRule(frontGlobalRule(workbench), () => {}, 'workbench.globalRule') : globalRule;
   const frontGroups = new Set(workbench?.groupRoles);
   for (const id of Object.keys(workbench?.unbound ?? {})) report('E_CHAIN_REBIND_REQUIRED', 'workbench.unbound', id);
   const names = new Set(builtins);
@@ -92,7 +94,7 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
   const restored = new Set(workbench?.restored);
   const globalAllow = new Set(workbench?.globalAllow);
   const autoExcluded = new Set();
-  const inputs = resourceInputs(snapshot.nodes, policy, report, globalRule);
+  const inputs = resourceInputs(snapshot.nodes, policy, report, globalRule, frontRule);
   if (workbench?.resourceIdentity) {
     const present = new Set(snapshot.nodes.map(input => input?.sourceId));
     for (const [source, role] of Object.entries(workbench.sourceRoles ?? {})) {
@@ -123,15 +125,19 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
     if (node.id !== null) ids.set(node.id, node);
     if (workbench && !acceptName(node.name, 'snapshot.nodes')) continue;
     const isGlobalAllowed = node.id !== null && globalAllow.has(node.id);
+    const activeRule = node.role === 'front' ? frontRule : globalRule;
     const reason = !node.eligibility.accepted ? 'UPSTREAM_REJECTED'
       : input.autoReason && !restored.has(node.id) ? 'AUTO_EXCLUDED'
       : isGlobalAllowed ? undefined
       : input.preFilterReason === 'GLOBAL_FILTER' ? 'GLOBAL_FILTER'
-        : globalRule && !globalRule(node) ? 'GLOBAL_FILTER'
+        : activeRule && !activeRule(node) ? 'GLOBAL_FILTER'
           : undefined;
+    const frontTransitKept = Boolean(!reason && !isGlobalAllowed && node.role === 'front' &&
+      globalRule && activeRule !== globalRule && !globalRule(node));
     resources.push({
       id: node.id, name: node.name, originalName: input.name, role: node.role, reason,
       ...(isGlobalAllowed && !reason ? { globalAllowed: true } : {}),
+      ...(frontTransitKept ? { frontTransitKept: true } : {}),
       sourceIds: sourceIdsOf(node),
       ...(node.sourceUnknown ? { sourceUnknown: true } : {}),
       ...(input.observedNames ? { observedNames: input.observedNames } : {}),
@@ -157,7 +163,7 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
       else if (!input.inputName || input.inputName === input.name) inactiveNames.add(originalName);
     }
   }
-  observations = evaluateObservations(snapshot.nodes, resources, policy, globalRule);
+  observations = evaluateObservations(snapshot.nodes, resources, policy, globalRule, frontRule);
   if (workbench) for (const [id, role] of Object.entries(workbench.nodeRoles ?? {})) {
     if ((role === 'front' || role === 'landing') && !ids.has(id)) {
       if (pauseMissing) report('W_ROLE_OWNER_MISSING', 'workbench.nodeRoles', id, 'warning');
@@ -293,6 +299,7 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
     }, ...(node.detection ? { detection: { status: 'unknown' } } : {}) };
   });
   const resolvedGroups = new Map();
+  const derivedRejectGroups = new Set();
   const derivedRejectFrontGroups = new Set();
   for (const [name, group] of originalGroups) {
     const path = `groups.${name}`;
@@ -411,31 +418,41 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
       return ra === rb ? 0 : ra - rb;
     });
     let emptyFallback;
+    let emptyReason;
     if (!proxies.length) {
       const explicitReject = setting?.emptyAction === 'reject';
       const explicitFail = setting?.emptyAction === 'fail';
       const directDialer = [...dialers.values()].includes(name);
       const pendingImport = Boolean(policy.workbench?.pendingImport?.includes(name));
       const isFrontGroup = frontGroups.has(name);
-      const isStaticSelectFront = isFrontGroup && group.type === 'select' &&
-        !dynamic.some(key => Object.hasOwn(group, key)) && !group.url && !group.interval;
+      const isStaticFrontGroup = groupTypes.has(group.type) &&
+        !dynamic.some(key => Object.hasOwn(group, key));
+      const canFrontFallback = standard && snapshot.completeness === 'complete' &&
+        (isFrontGroup || directDialer) && isStaticFrontGroup && !setting?.critical && !explicitFail && !pendingImport &&
+        !rejectedManual && !restrictedManual && !conflictManual && available.length > 0;
       const canNormalFallback = !setting?.critical && !isFrontGroup &&
         (explicitReject || (standard && !explicitFail && !directDialer && !pendingImport &&
           !rejectedManual && !restrictedManual && !conflictManual && available.length > 0));
-      const canFrontFallback = standard && snapshot.completeness === 'complete' &&
-        isStaticSelectFront && !setting?.critical && !explicitFail && !pendingImport &&
-        !rejectedManual && !restrictedManual && !conflictManual && available.length > 0;
-      if (canNormalFallback || canFrontFallback) {
+      if (canFrontFallback || canNormalFallback) {
         if (standard && group['empty-fallback'] !== undefined && group['empty-fallback'] !== 'REJECT') {
           report('E_STANDARD_EMPTY_CONFLICT', path);
         }
+        const hasConfiguredMembers = Boolean(
+          predicate ||
+          (!standard && !Object.hasOwn(membership ?? {}, 'rule') && setting?.match?.anyOf?.length) ||
+          setting?.include?.length ||
+          setting?.members?.length ||
+          fixed.length,
+        );
         proxies.push('REJECT');
         emptyFallback = 'REJECT';
+        emptyReason = hasConfiguredMembers ? 'no_match' : 'unconfigured';
+        if (standard) derivedRejectGroups.add(name);
         if (canFrontFallback) {
           derivedRejectFrontGroups.add(name);
-          report('I_EMPTY_FRONT_GROUP_REJECT_FALLBACK', path, name, 'info');
+          report('I_EMPTY_FRONT_GROUP_REJECT_FALLBACK', path, name, 'info', { emptyReason });
         } else if (standard) {
-          report('I_EMPTY_GROUP_REJECT_FALLBACK', path, name, 'info');
+          report('I_EMPTY_GROUP_REJECT_FALLBACK', path, name, 'info', { emptyReason });
         }
       }
       else report('E_EMPTY_GROUP', path);
@@ -446,7 +463,7 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
       autoIds: [...automatic.keys()].map(key => nodes.get(key).id).filter(Boolean),
       includedIds, excludedIds,
       finalIds: [...selected].map(key => nodes.get(key).id).filter(Boolean),
-      finalNames: proxies, ...(emptyFallback ? { emptyFallback } : {}),
+      finalNames: proxies, ...(emptyFallback ? { emptyFallback, emptyReason } : {}),
       ...(derivedRejectFrontGroups.has(name) ? { frontEmptyFallback: true } : {}),
       unresolvedIds: [...unresolvedIds], reasons,
     });
@@ -476,7 +493,7 @@ export function compile({ snapshot, template, policy, onNativeReference }) {
   }
   const dependencies = new Map();
   const rules = inspectGraph({ graph: dependencies, template, builtins, nodes, staticNodes, groups: resolvedGroups, dialers, policy, report, restricted,
-    derivedRejectFrontGroups, standard, protectedFallback, ambiguousNames, obsolete, knownBeforeCompile, onNativeReference });
+    derivedRejectGroups, derivedRejectFrontGroups, standard, protectedFallback, ambiguousNames, obsolete, knownBeforeCompile, onNativeReference });
 
   // Preview snapshots intentionally contain no native connection objects.
   if (snapshot.kind === 'preview') return { ...result(), dependencies, dialers: [...dialers], candidates };

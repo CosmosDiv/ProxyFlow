@@ -11,7 +11,7 @@ export const API_PROVIDER_CATALOG = Object.freeze([
     id: 'scamalytics',
     name: 'Scamalytics',
     tier: 'core',
-    role: '权威欺诈风险评分（0–100）与代理/机房识别',
+    role: '欺诈风险评分，与 IPQS 合并判断。单独达到 90 分时列为存疑。',
     signupUrl: 'https://scamalytics.com/ip/api/pricing',
     fields: Object.freeze([
       Object.freeze({ key: 'username', label: 'Username', placeholder: '注册账号名（如 yourname）', secret: false }),
@@ -33,7 +33,7 @@ export const API_PROVIDER_CATALOG = Object.freeze([
     id: 'proxycheck',
     name: 'ProxyCheck',
     tier: 'core',
-    role: '独立风险评分（0–100）与代理/VPN/机房判定',
+    role: '识别代理、VPN 和机房。风险分达到 67 才影响评级。',
     signupUrl: 'https://proxycheck.io/api/',
     fields: Object.freeze([
       Object.freeze({ key: 'api_key', label: 'API Key', placeholder: '填入 ProxyCheck API Key', secret: true }),
@@ -43,7 +43,7 @@ export const API_PROVIDER_CATALOG = Object.freeze([
     id: 'ipapi',
     name: 'ipapi.is',
     tier: 'core',
-    role: '网段滥用评级、双 ISP / 住宅 / 机房与匿名标记',
+    role: '识别网络类型与滥用标记。网段评级仅供参考。',
     signupUrl: 'https://ipapi.is/',
     fields: Object.freeze([
       Object.freeze({ key: 'api_key', label: 'API Key', placeholder: '填入 ipapi.is API Key', secret: true }),
@@ -138,7 +138,7 @@ export const API_PROVIDER_CATALOG = Object.freeze([
     id: 'ipqs',
     name: 'IPQualityScore',
     tier: 'scarce',
-    role: '高敏感欺诈分与 Bot/滥用标记（标准模式仅灰区按需复核）',
+    role: '增强检测仅在一组核心证据提示风险时补查。与 Scamalytics 合并判断。',
     signupUrl: 'https://www.ipqualityscore.com/create-account',
     fields: Object.freeze([
       Object.freeze({ key: 'api_key', label: 'API Key', placeholder: '填入 IPQS API Key', secret: true }),
@@ -159,7 +159,7 @@ export const API_PROVIDER_CATALOG = Object.freeze([
     id: 'virustotal',
     name: 'VirusTotal',
     tier: 'scarce',
-    role: '多杀毒引擎报毒计数（硬限 4 次/分钟，标准模式仅灰区按需复核）',
+    role: '至少 3 个引擎报毒才计入风险，与 OTX 同属威胁情报。每分钟最多查询 4 次。',
     signupUrl: 'https://www.virustotal.com/gui/join-us',
     fields: Object.freeze([
       Object.freeze({ key: 'api_key', label: 'API Key', placeholder: '填入 VirusTotal API Key', secret: true }),

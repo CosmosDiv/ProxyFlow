@@ -7,11 +7,15 @@ import { isGroupMember, resourceName } from './changes.mjs';
 export const pauseReasonLabels = {
   LANDING_MISSING: '落地节点未出现',
   LANDING_FILTERED: '落地节点已被全局筛选排除',
-  LANDING_REJECTED: '落地节点未通过上游准入',
+  LANDING_REJECTED: '落地节点已被来源排除',
   FRONT_MISSING: '固定前置节点未出现',
   FRONT_FILTERED: '固定前置已被全局筛选排除',
-  FRONT_REJECTED: '固定前置未通过上游准入',
+  FRONT_REJECTED: '固定前置已被来源排除',
 };
+
+export const isAssignablePausedLine = item =>
+  Boolean(item?.kind === 'line' && item.paused && !item.legacy &&
+    (item.pauseReason === 'LANDING_FILTERED' || item.pauseReason === 'FRONT_FILTERED'));
 
 const healthCheckTypes = new Set(['url-test', 'fallback', 'load-balance', 'smart']);
 const diagKey = item => JSON.stringify([item.code, item.path ?? '', item.detail ?? '', item.severity ?? 'error']);
@@ -149,24 +153,25 @@ export function lineFrontGroup(data, line) {
   return (data?.groups ?? []).find(group => group.name === line.target.name) ?? null;
 }
 
-// Use the exact final edges checked by Core (including physical dialers and native fallbacks).
+// Use the exact final edges checked by Core (including physical dialers, declared paused lines, and native fallbacks).
 // A new edge owner -> member closes a cycle iff member already reaches owner.
-export function findCyclePath(graph, owner, member) {
+export function findCyclePath(graph, owner, member, vertexLabels = null) {
+  const label = v => vertexLabels?.get(v) ?? v;
   if (!graph?.has(member)) return null;
-  if (member === owner) return [owner, owner];
+  if (member === owner) return [label(owner), label(owner)];
   const parent = new Map([[member, null]]);
   const queue = [member];
   for (let i = 0; i < queue.length; i++) {
     const current = queue[i];
     for (const next of graph.get(current) ?? []) {
       if (next === owner) {
-        const chain = [owner];
+        const chain = [label(owner)];
         let step = current;
         while (step !== null) {
-          chain.push(step);
+          chain.push(label(step));
           step = parent.get(step) ?? null;
         }
-        chain.push(owner);
+        chain.push(label(owner));
         chain.reverse();
         return chain;
       }
@@ -184,8 +189,27 @@ function isProtectedPathGroup(data, group) {
   if (group.protectedPath) return true;
   const starts = [
     ...(data?.dialers ?? []).map(([, target]) => target),
+    ...(data?.lines ?? []).filter(l => !l.legacy && l.target?.kind === 'group').map(l => l.target.name),
     ...(data?.groups ?? []).filter(g => g.setting?.critical).map(g => g.name),
   ];
+  if (!starts.length) return false;
+  const graph = data?.declaredDependencies ?? data?.dependencies;
+  const seen = new Set();
+  const pending = [...starts];
+  while (pending.length) {
+    const name = pending.pop();
+    if (name === group.name) return true;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    for (const next of graph?.get(name) ?? []) pending.push(next);
+  }
+  return false;
+}
+
+function isCriticalPathGroup(data, group) {
+  if (!group) return false;
+  if (group.setting?.critical) return true;
+  const starts = (data?.groups ?? []).filter(g => g.setting?.critical).map(g => g.name);
   if (!starts.length) return false;
   const seen = new Set();
   const pending = [...starts];
@@ -199,8 +223,8 @@ function isProtectedPathGroup(data, group) {
   return false;
 }
 
-// Mirror Core inspectGraph chainTarget rules for any member placed under a protected path group (depth >= 1).
-export function findProtectedPathIssue(data, item) {
+// Mirror Core inspectGraph chainTarget rules for any member placed under a protected path group.
+export function findProtectedPathIssue(data, item, { allowDerivedReject = true } = {}) {
   if (!data || !item) return '';
   const startName = resourceName(item);
   if (!startName) return '';
@@ -213,13 +237,15 @@ export function findProtectedPathIssue(data, item) {
     if (line.active && !line.paused) nodesByName.set(resourceName(line), line);
   }
   const seen = new Set();
-  const queue = [{ name: startName, path: [startName] }];
+  const queue = item.kind === 'line' && item.paused
+    ? (item.target?.kind === 'group' ? [{ name: item.target.name, path: [startName, item.target.name] }] : [])
+    : [{ name: startName, path: [startName] }];
   for (let i = 0; i < queue.length; i++) {
     const { name, path } = queue[i];
     if (builtinNames.has(name)) {
       const prevGroup = path.length >= 2 ? groupsByName.get(path[path.length - 2]) : null;
       if (prevGroup?.emptyFallback === name) {
-        return `该组用于前置路径，不能包含空组兜底「${name}」（路径：${path.join(' → ')}）`;
+        return `该组用于受保护路径，不能包含空组兜底「${name}」（路径：${path.join(' → ')}）`;
       }
       return `该组用于前置路径，不能包含内置出站「${name}」（路径：${path.join(' → ')}）`;
     }
@@ -234,6 +260,11 @@ export function findProtectedPathIssue(data, item) {
         return `该组用于前置路径，不能包含未核实组类型「${name}」（路径：${path.join(' → ')}）`;
       }
       const edges = data.dependencies?.get(name) ?? group.outputMembers ?? group.members ?? [];
+      if (allowDerivedReject && group.emptyFallback === 'REJECT' &&
+          (group.members?.length ?? 0) === 0 &&
+          edges.length === 1 && edges[0] === 'REJECT') {
+        continue;
+      }
       if (!edges.length) {
         return `该组用于前置路径，不能包含空策略组「${name}」（路径：${path.join(' → ')}）`;
       }
@@ -262,8 +293,10 @@ export function memberRestriction(data, group, item, manual = true) {
   if (group.dynamic) return '原生动态组（只读），无法手动分配';
   if (item.kind === 'builtin') return builtinMemberRestriction(group, item.name);
   if (item.kind === 'line') {
-    if (item.paused) return `线路已暂停（${pauseReasonLabels[item.pauseReason] ?? '依赖未生效'}），保留原分配`;
-    if (!item.active) return '线路当前未生效';
+    if (item.paused && !isAssignablePausedLine(item)) {
+      return `线路已暂停（${pauseReasonLabels[item.pauseReason] ?? '依赖未生效'}），保留原分配`;
+    }
+    if (!item.active && !item.paused) return '线路当前未生效';
     if (!item.legacy && group.role === 'front') return '前置专用组不能加入落地链式线路';
   }
   if (item.reason === 'AUTO_EXCLUDED') return '已自动排除';
@@ -274,10 +307,12 @@ export function memberRestriction(data, group, item, manual = true) {
   if (item.role === 'landing') return '仅用作落地';
   if (item.role === 'front' && group.role !== 'front') return '仅供前置使用';
   if (group.role === 'front' && item.kind === 'group' && item.role !== 'front') return '需要前置专用组';
-  const cyclePath = manual ? findCyclePath(data.dependencies, group.name, resourceName(item)) : null;
+  const cycleGraph = data.declaredDependencies ?? data.dependencies;
+  const memberVertex = item.kind === 'line' && item.paused ? 'line:' + item.id : resourceName(item);
+  const cyclePath = manual ? findCyclePath(cycleGraph, group.name, memberVertex, data.vertexLabels) : null;
   if (cyclePath) return `加入此组会造成依赖循环（${cyclePath.join(' → ')}）`;
   if (isProtectedPathGroup(data, group)) {
-    const pathIssue = findProtectedPathIssue(data, item);
+    const pathIssue = findProtectedPathIssue(data, item, { allowDerivedReject: !isCriticalPathGroup(data, group) });
     if (pathIssue) return pathIssue;
   }
   return '';
@@ -313,7 +348,7 @@ export function diagnosePickerBatch(project, data, owner, picked) {
   const failed = [];
   let candidates = [];
   for (const resource of items) {
-    const reason = memberRestriction(data, owner, resource);
+    const reason = isGroupMember(owner, resource) ? '已在本组' : memberRestriction(data, owner, resource);
     if (reason) failed.push({ resource, reason });
     else candidates.push(resource);
   }
@@ -365,7 +400,7 @@ export function diagnosePickerBatch(project, data, owner, picked) {
 export function planLineGroupAssignment(project, data, lineId, selectedGroupNames) {
   const line = (data?.lines ?? []).find(item => item.id === lineId);
   if (!line) return { ok: false, error: '该链式线路已不存在，未写入任何变更。' };
-  if (line.paused || !line.active) {
+  if ((line.paused && !isAssignablePausedLine(line)) || (!line.active && !line.paused)) {
     return {
       ok: false,
       error: `该链式线路当前已暂停（${pauseReasonLabels[line.pauseReason] ?? '依赖未生效'}），保留原分配，未写入任何变更。`,

@@ -104,7 +104,7 @@ export function writePairJournal(storage, key, journal) {
   let targetPolicy;
   try { targetPolicy = policyForLocalDraft(JSON.parse(journal.targetPolicyContent)); }
   catch (error) { throw new Error('E_PAIR_JOURNAL_POLICY', { cause: error }); }
-  const value = {
+  const base = {
     kind: 'proxyflow-pair-journal', schemaVersion: 1, stage: journal.stage,
     startedAt: journal.startedAt, profileId: journal.profileId,
     policyFile: journal.policyFile, templateFile: journal.templateFile,
@@ -112,7 +112,12 @@ export function writePairJournal(storage, key, journal) {
     targetPolicyDigest: journal.targetPolicyDigest, targetTemplateDigest: journal.targetTemplateDigest,
     targetPolicyContent: JSON.stringify(targetPolicy),
   };
-  const text = JSON.stringify(value);
+  const optional = {};
+  for (const field of ['previousTemplateContent', 'previousPolicyContent', 'targetTemplateContent']) {
+    if (typeof journal[field] === 'string' && journal[field].length) optional[field] = journal[field];
+  }
+  const fullText = JSON.stringify({ ...base, ...optional });
+  const text = byteSize(fullText) <= maxLocalDraftBytes ? fullText : JSON.stringify(base);
   if (byteSize(text) > maxLocalDraftBytes) throw new Error('E_LOCAL_DRAFT_SIZE');
   try { storage.setItem(key + ':pair', text); }
   catch (error) { throw new Error('E_LOCAL_DRAFT_STORAGE', { cause: error }); }
@@ -133,6 +138,9 @@ export function readPairJournal(storage, key) {
       typeof value.startedAt !== 'string' || typeof value.targetPolicyContent !== 'string' ||
       !['baselinePolicyDigest', 'baselineTemplateDigest', 'targetPolicyDigest', 'targetTemplateDigest']
         .every(field => /^[a-f0-9]{64}$/.test(value[field] ?? ''))) throw new Error('E_PAIR_JOURNAL_FORMAT');
+  for (const field of ['previousTemplateContent', 'previousPolicyContent', 'targetTemplateContent']) {
+    if (value[field] !== undefined && typeof value[field] !== 'string') throw new Error('E_PAIR_JOURNAL_FORMAT');
+  }
   value.targetPolicyContent = JSON.stringify(policyForLocalDraft(JSON.parse(value.targetPolicyContent)));
   return value;
 }

@@ -24,13 +24,19 @@ function checkData(value, depth, remaining) {
   return value;
 }
 
-function parseJSON(text) {
+function parseJSON(text, entries = 100_000, syntaxError = 'E_POLICY_JSON') {
   try {
-    return checkData(JSON.parse(text), 0, { entries: 100_000 });
+    return checkData(JSON.parse(text), 0, { entries });
   } catch (error) {
-    if (error instanceof SyntaxError) throw new Error('E_POLICY_JSON');
+    if (error instanceof SyntaxError) throw new Error(syntaxError);
     throw error;
   }
+}
+
+// A compact snapshot carries many small values per node. Keep the byte and depth limits.
+export function parseSnapshot(text) {
+  if (typeof text !== 'string' || text.length > maxInputBytes || byteSize(text) > maxInputBytes) throw new Error('E_ONLINE_SIZE');
+  return parseJSON(text, maxInputBytes / 2, 'E_ONLINE_SNAPSHOT_FORMAT');
 }
 
 export function parsePolicy(text) {

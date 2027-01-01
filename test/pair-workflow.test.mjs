@@ -96,6 +96,21 @@ test('pair update blocks native generation in the mismatched window, then writes
   } finally { h.restore(); }
 });
 
+test('queued pair save checks for conflicts before writing its recovery journal', async () => {
+  const h = await harness();
+  try {
+    const events = [[], []];
+    const submit = i => h.online.updatePair(h.active, h.expectedPolicy, h.expectedTemplate,
+      JSON.stringify(nextTemplate), JSON.stringify(h.targetPolicy), stage => events[i].push(stage));
+    const [first, second] = await Promise.allSettled([submit(0), submit(1)]);
+    assert.equal(first.status, 'fulfilled');
+    assert.equal(second.reason?.message, 'E_ONLINE_CONFLICT');
+    assert.deepEqual(events[0], ['template-writing', 'template-written', 'policy-writing', 'complete']);
+    assert.deepEqual(events[1], []);
+    assert.deepEqual(h.patches, ['base', 'plan']);
+  } finally { h.restore(); }
+});
+
 test('second-file failure rolls Template back only while the Policy still matches its preflight value', async () => {
   const h = await harness({ policyFailure: 'http' });
   try {

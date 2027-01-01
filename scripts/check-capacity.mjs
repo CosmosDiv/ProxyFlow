@@ -14,10 +14,12 @@ import { digestIdentity } from '../src/identity.mjs';
 import { stringify } from '../src/editor/persistence.mjs';
 
 const { PW_SUBSTORE_BUNDLE, PW_SUBSTORE_24446_BUNDLE, PW_SUBSTORE_FRONTEND, PW_CHROME } = process.env;
-if (!PW_SUBSTORE_BUNDLE || !PW_SUBSTORE_24446_BUNDLE || !PW_SUBSTORE_FRONTEND || !PW_CHROME) {
-  throw new Error('Set PW_SUBSTORE_BUNDLE, PW_SUBSTORE_24446_BUNDLE, PW_SUBSTORE_FRONTEND and PW_CHROME to verified local assets.');
+if (!PW_SUBSTORE_BUNDLE || !PW_SUBSTORE_FRONTEND || !PW_CHROME) {
+  throw new Error('Set PW_SUBSTORE_BUNDLE, PW_SUBSTORE_FRONTEND and PW_CHROME to verified local assets.');
 }
-const versions = [['2.44.41', PW_SUBSTORE_BUNDLE], ['2.44.46', PW_SUBSTORE_24446_BUNDLE]];
+const versions = PW_SUBSTORE_24446_BUNDLE && PW_SUBSTORE_24446_BUNDLE !== PW_SUBSTORE_BUNDLE
+  ? [['2.44.41', PW_SUBSTORE_BUNDLE], ['2.44.46', PW_SUBSTORE_24446_BUNDLE]]
+  : [['2.44.46', PW_SUBSTORE_BUNDLE]];
 const asset = name => readFile(new URL('../' + name, import.meta.url), 'utf8');
 const [core, entry, html, host, templateText, example] = await Promise.all([
   'dist/policy.js', 'dist/entry.js', 'dist/editor.html', 'dist/host-editor.js',
@@ -165,23 +167,32 @@ async function run(version, bundle, limitSetting, browser) {
     const status = value => page.getByRole('status').filter({ hasText: value }).waitFor();
     await page.goto(api + 'file/Editor');
     await status('已读取活动方案');
-    await click('export');
-    assert.match(await page.locator('.drawerbody').innerText(), /预计 Files 安装请求.*1 MiB.*部署限额未知/);
-    await click('close');
+    await click('view', 'output');
+    await click('output-tab', 'backup');
+    assert.match(await page.locator('[data-testid="backup-export-card"]').innerText(), /预计 Files 安装请求.*1 MiB.*部署限额未知/);
+    const sample = JSON.stringify({ files: [{ content: '中文🟢"\n'.repeat(95000) }] });
+    const wrappedBytes = bytes(JSON.stringify({ content: sample }));
+    assert.ok(wrappedBytes > MiB);
+    await page.locator('[data-file="measure-restore"]').setInputFiles({
+      name: 'storage.json', mimeType: 'application/json', buffer: Buffer.from(sample),
+    });
+    const sizeDialog = page.getByRole('dialog', { name: '整库恢复请求大小' });
+    assert.ok((await sizeDialog.innerText()).includes(wrappedBytes.toLocaleString('zh-CN')));
+    assert.match(await sizeDialog.innerText(), /超过默认 1 MiB/);
+    await sizeDialog.locator('.drawerfoot [data-act="close"]').click();
+    await click('view', 'group');
     await click('navgroup', 'group:Proxy Pool');
-    await click('filtergroup', 'group:Proxy Pool');
-    await click('complex');
-    await page.locator('[data-field="value:0"]').fill('^Example Test$');
-    await click('complex-apply');
-    await click('filter-apply');
+    await click('editgroup-icon', 'group:Proxy Pool');
+    await page.locator('.overlay .dialog input[data-field="icon"]').fill('https://example.invalid/icon.svg');
+    await click('group-apply');
     const patches = [];
     page.on('request', req => { if (req.method() === 'PATCH') patches.push(req); });
-    await click('save');
+
     const startSave = performance.now();
     const responsePromise = page.waitForResponse(res => res.url() === api + 'file/BigPlan' && res.request().method() === 'PATCH');
-    await click('save-confirm');
+    await click('save-direct');
     const patchResponse = await responsePromise;
-    await status(limitSetting ? '已保存并读回' : 'HTTP 413');
+    await page.locator('.notice').filter({ hasText: limitSetting ? '方案已保存到 Sub-Store，并已核对' : '413' }).waitFor();
     assert.equal(patches.length, 1);
     assert.equal(patchResponse.status(), policyStatus);
     const content = JSON.parse(patches[0].postData()).content;
@@ -189,9 +200,8 @@ async function run(version, bundle, limitSetting, browser) {
     else {
       assert.equal(await readContent('BigPlan'), compactPlan);
       assert.match(await page.locator('.foot').innerText(), /未保存/);
-      await click('close');
       await click('undo');
-      assert.match(await page.locator('.foot').innerText(), /无未保存变更/);
+      assert.match(await page.locator('.foot').innerText(), /正式方案已保存/);
     }
     result.workbench = { requestBytes: patches[0].postDataBuffer().length, status: patchResponse.status(),
       ms: Math.round(performance.now() - startSave), readback: true, attempts: patches.length, draftPreservedOn413: !limitSetting };
@@ -335,13 +345,16 @@ async function run(version, bundle, limitSetting, browser) {
 
 const browser = await chromium.launch({ executablePath: PW_CHROME, headless: true });
 try {
+  let checked = 0;
   for (const [version, bundle] of versions) {
     for (const config of [undefined, '5mb', '10mb']) {
       if (process.env.PW_CAPACITY_VERSION && process.env.PW_CAPACITY_VERSION !== version) continue;
       if (process.env.PW_CAPACITY_SETTING && process.env.PW_CAPACITY_SETTING !== (config ?? 'default')) continue;
       await run(version, bundle, config, browser);
+      checked++;
     }
   }
+  assert.ok(checked, 'No matching capacity checks selected');
 } finally {
   await browser.close();
 }

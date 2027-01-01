@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright-core';
+import { checkQuickInstall } from './check-quick-install.mjs';
+import { parse } from 'yaml';
+import { chromium, webkit } from 'playwright-core';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { nativeWorkspace } from '../src/editor/substore.mjs';
+import { nativeWorkspace, nativeDefaultBytes } from '../src/editor/substore.mjs';
 import { createServer } from 'node:net';
 import assert from 'node:assert/strict';
 if (!process.env.PW_CHROME || !process.env.PW_SUBSTORE_BUNDLE || !process.env.PW_SUBSTORE_FRONTEND)
@@ -16,10 +18,13 @@ const port = socket.address().port;
 await new Promise((done) => socket.close(done));
 const origin = 'http://127.0.0.1:' + port;
 const api = origin + '/fixture/api/';
+const quick = process.argv.includes('--quick');
+const version = JSON.parse(await readFile('package.json')).version;
+const release = 'https://github.com/' + (quick ? 'CosmosDiv' : 'example') + '/ProxyFlow/releases/download/v' + version + '/';
 const bootstrap = `
   import { readFileSync } from 'node:fs';
   globalThis.fetch = async url => {
-    if (!String(url).startsWith('https://github.com/example/ProxyFlow/releases/download/')) throw new Error('unexpected remote URL');
+    if (!String(url).startsWith(${JSON.stringify(release)})) throw new Error('unexpected remote URL');
     return new Response(readFileSync(${JSON.stringify(process.cwd() + '/dist/')} + new URL(url).pathname.split('/').at(-1)));
   };
   await import(${JSON.stringify(pathToFileURL(process.env.PW_SUBSTORE_BUNDLE).href)});
@@ -39,8 +44,8 @@ const child = spawn(process.execPath, ['--input-type=module', '-e', bootstrap], 
     SUB_STORE_CORS_ALLOWED_ORIGINS: origin,
   },
 });
-const browser = await chromium.launch({ executablePath: process.env.PW_CHROME, headless: true });
-const context = await browser.newContext({ locale: 'zh-CN' });
+const browser = quick && process.env.PW_WEBKIT ? await webkit.launch() : await chromium.launch({ executablePath: process.env.PW_CHROME, headless: true });
+const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block' });
 await context.route('**/*', (r) =>
   r
     .request()
@@ -49,6 +54,27 @@ await context.route('**/*', (r) =>
     ? r.continue()
     : r.abort(),
 );
+// Include nativeWorkspace (Node fetch) as well as browser writes made by the official UI.
+const sizes = new Map();
+function record(path, bytes) {
+  if (bytes > (sizes.get(path) || 0)) sizes.set(path, bytes);
+  if (bytes >= nativeDefaultBytes * 0.8) console.warn('Large Sub-Store request', path, bytes);
+}
+context.on('request', r => {
+  if (r.url().startsWith(api) && r.postDataBuffer()) record(r.url().slice(api.length), r.postDataBuffer().length);
+});
+const originalFetch = globalThis.fetch;
+let dropNextPatch = false;
+globalThis.fetch = async (url, options) => {
+  if (String(url).startsWith(api) && options?.body) record(String(url).slice(api.length), Buffer.byteLength(options.body));
+  const response = await originalFetch(url, options);
+  if (dropNextPatch && options?.method === 'PATCH' && response.ok) {
+    dropNextPatch = false;
+    await response.text();
+    throw new Error('Simulated disconnect after commit');
+  }
+  return response;
+};
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
 const req = async (path, method = 'GET', body) => {
@@ -72,6 +98,18 @@ try {
     await new Promise((done) => setTimeout(done, 90));
   }
   assert.deepEqual(JSON.parse(await req('files')).data, []);
+  if (quick) await checkQuickInstall({ context, page, req, api, origin, version });
+  else await manual();
+  console.log('Largest Sub-Store requests in bytes', Object.fromEntries(sizes));
+  assert.ok(sizes.size && Math.max(...sizes.values()) < nativeDefaultBytes);
+} finally {
+  globalThis.fetch = originalFetch;
+  await browser.close();
+  child.kill();
+  await rm(dir, { recursive: true, force: true });
+}
+
+async function manual() {
   await req('subs', 'POST', {
     name: 'Local',
     source: 'local',
@@ -170,17 +208,34 @@ try {
   await page.close();
   assert.match(await req('file/Lab-Output'), /192\.0\.2\.1/);
   console.log('closed page OK');
-  const version = JSON.parse(await readFile('package.json')).version;
 
   const entry = await readFile(join(previous, 'entry.js'), 'utf8');
   const open = (script) =>
     nativeWorkspace(
       new URL(api + 'file/Lab-Workbench'),
-      { outputFile: 'Lab-Output', snapshotFile: 'Lab-Snapshot' },
+      { outputFile: 'Lab-Output', snapshotFile: 'Lab-Snapshot', engineBinding: true, runStatus: true },
       script,
     );
   const online = open(entry);
-  const { active } = await online.load();
+  const { active, policyFile, templateFile } = await online.load();
+  const policy = JSON.parse(policyFile.content);
+  policy.revision++;
+  const saved = await online.save(active, policyFile, templateFile.content, JSON.stringify(policy, null, 2));
+  assert.equal(JSON.parse(saved.content).revision, policy.revision);
+  const setup = JSON.parse(await readFile('dist/ProxyFlow-Install.json'));
+  await req('files', 'POST', setup);
+  const inventory = await fetch(api + 'file/' + setup.name + '?pfList=1', {
+    headers: { 'X-ProxyFlow-Action': 'install' },
+  });
+  const installed = (await inventory.json()).workspaces;
+  assert.equal(installed[0]?.prefix, 'Lab');
+  assert.ok(entry.includes('Proxy Workflow ' + installed[0].version + ' file bundle'));
+  if (process.env.PW_PREVIOUS_DIST) {
+    assert.notEqual(installed[0].version, version, 'PW_PREVIOUS_DIST must contain a distinct older release');
+    console.log('Testing upgrade and rollback from v' + installed[0].version + ' to v' + version);
+  } else {
+    console.log('Testing same-version repair and rollback only, no previous distribution supplied');
+  }
   // Simulate stale but functional installed code and verify the readback of changed bytes.
   const core = JSON.parse(await req('wholeFile/Lab-Core')).data.content;
   await req('file/Lab-Core', 'PATCH', { content: core + '\n' });
@@ -192,7 +247,12 @@ try {
       }),
     );
   const before = await snapshot();
-  const result = await online.applyUpgrade(active, { repo: 'example/ProxyFlow', tag: 'v' + version });
+  const upgrade = () => online.applyUpgrade(active, { repo: 'example/ProxyFlow', tag: 'v' + version });
+  dropNextPatch = true;
+  await assert.rejects(upgrade(), /已确认本次写入没有保留/);
+  assert.equal(dropNextPatch, false);
+  assert.ok(JSON.stringify(await snapshot()) === JSON.stringify(before), 'automatic recovery changed workspace files');
+  const result = await upgrade();
   assert.equal(result.backupSaved, true);
   assert.ok(
     JSON.parse(await req('wholeFile/Lab-Core')).data.content === (await readFile('dist/policy.js', 'utf8')),
@@ -204,13 +264,36 @@ try {
   await upgraded.goto(api + 'file/Lab-Workbench');
   await upgraded.getByText('已连接', { exact: true }).first().waitFor({ timeout: 12000 });
   await upgraded.close();
+  // Users may keep editing between upgrade and rollback. Check live links and bindings too.
+  const patch = { patchProviders: { abuseipdb: { api_key: 'fixture-only-placeholder' } } };
+  assert.equal((await updated.saveApiSecrets(after.active, patch)).configuredApiCount, 1);
+  const binding = await updated.readEngineBinding(after.active);
+  assert.deepEqual(binding.apiUsage.abuseipdb, { used: 0, cap: 800 }, 'reading API status must not consume a request');
+  const nodes = await updated.createProviderOutput(after.active, { name: 'Lab-Nodes', sort: 'source' });
+  const router = await updated.createInlineOverlayOutput(after.active, {
+    name: 'Lab-OpenClash', overlayContent: 'proxyflow-overlay: {runtime-owner: openclash}',
+  });
+  const main = parse(await req('file/Lab-Output'));
+  const managed = parse(await req('file/' + router.name));
+  for (const key of ['dns', 'tun', 'sniffer', 'mixed-port', 'port', 'tproxy-port', 'profile',
+    'external-controller', 'external-ui', 'external-ui-url', 'external-ui-name', 'secret']) {
+    assert.ok(!Object.hasOwn(managed, key), key);
+  }
+  for (const key of ['proxies', 'proxy-groups', 'rules', 'rule-providers']) assert.deepEqual(managed[key], main[key]);
+  const ops = async () => JSON.parse(await req('collection/Lab-Collection')).data.process;
+  const userOp = { type: 'Regex Filter', id: 'user-after-upgrade', disabled: true, args: { regex: ['HK'] } };
+  await req('collection/Lab-Collection', 'PATCH', { process: [...await ops(), userOp] });
   await updated.rollbackUpgrade(after.active);
+  assert.deepEqual((await ops()).at(-1), userOp);
+  assert.equal((await online.viewApiProvider(active, 'abuseipdb')).api_key, patch.patchProviders.abuseipdb.api_key);
+  assert.equal((await online.saveApiSecrets(active, patch)).configuredApiCount, 1);
+  for (const file of [nodes, router]) assert.match(await req('file/' + file.name), /192\.0\.2\.1/);
+  const companions = await online.listCompanionOutputs(active);
+  assert.equal(companions.length, 2);
+  assert.ok(companions.every(file => file.paired));
+  assert.equal(companions.find(file => file.name === nodes.name).providerSort, 'source');
   assert.ok(JSON.parse(await req('wholeFile/Lab-Core')).data.content === core + '\n');
   assert.match(await req('file/Lab-Output'), /192\.0\.2\.1/);
   assert.ok(JSON.stringify(await snapshot()) === JSON.stringify(before), 'rollback changed workspace files');
   console.log('verified native update + rollback');
-} finally {
-  await browser.close();
-  child.kill();
-  await rm(dir, { recursive: true, force: true });
 }

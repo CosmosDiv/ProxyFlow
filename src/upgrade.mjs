@@ -34,6 +34,25 @@ export function normalizeRepoInput(raw) {
     .replace(/^\/+|\/+$/g, '');
 }
 
+// Compare numeric segments without rounding long version numbers.
+export function releaseOrder(target, current) {
+  const parse = version => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/
+    .exec(String(version ?? '').trim().replace(/^v/i, ''));
+  const a = parse(target), b = parse(current);
+  if (!a || !b || [a, b].some(v => v[4]?.split('.').some(part => /^0\d+$/.test(part)))) return null;
+  const number = (x, y) => x.length !== y.length ? Math.sign(x.length - y.length) : x === y ? 0 : x < y ? -1 : 1;
+  for (let i = 1; i <= 3; i++) if (a[i] !== b[i]) return number(a[i], b[i]);
+  if (!a[4] || !b[4]) return Number(!a[4]) - Number(!b[4]);
+  const x = a[4].split('.'), y = b[4].split('.');
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const nx = /^\d+$/.test(x[i]), ny = /^\d+$/.test(y[i]);
+    if (nx !== ny) return nx ? -1 : 1;
+    return nx ? number(x[i], y[i]) : x[i] < y[i] ? -1 : 1;
+  }
+  return Math.sign(x.length - y.length);
+}
+
 export function isValidTagInput(tag) {
   if (typeof tag !== 'string') return false;
   const t = tag.trim();
@@ -300,6 +319,14 @@ export async function checkForWorkbenchUpgrade({
   }
 
   const installed = resolveInstalledRecords(store, { outputFile, snapshotFile, bundleFile, collection, policyFile });
+  if (tag.replace(/^v/i, '') !== manifest.version) return { ok: false, error: '发行标签与清单版本不一致。' };
+  if (releaseOrder(manifest.version, manifest.version) === null) {
+    return { ok: false, error: '远端发行清单的版本号格式无效。' };
+  }
+  const order = releaseOrder(manifest.version, installed.installedVersion);
+  if (CORE_ARTIFACTS.some(key => !/^[a-f0-9]{64}$/.test(manifest.artifacts[key]?.sha256))) {
+    return { ok: false, error: '发行清单缺少有效的程序文件校验值，无法核对版本。' };
+  }
   const outdated = [];
   const checkHash = async (label, localText, artifactKey) => {
     const expected = manifest.artifacts?.[artifactKey]?.sha256;
@@ -330,7 +357,10 @@ export async function checkForWorkbenchUpgrade({
     releaseName: String(rel?.name || `ProxyFlow ${tag}`).slice(0, 120),
     publishedAt: typeof rel?.published_at === 'string' ? rel.published_at : '',
     notes: summarizeReleaseNotes(rel?.body),
-    hasUpdate: outdated.length > 0,
+    hasUpdate: order !== null && order > 0,
+    currentNewer: order !== null && order < 0,
+    unknownOrder: order === null,
+    repair: order === 0 && outdated.length > 0,
     outdatedLabels: outdated,
     rollback: readUpgradeBackupSummary(store, profileId, outputFile),
   };
@@ -387,9 +417,11 @@ export async function fetchVerifiedWorkbenchUpgrade({
   try { manifest = JSON.parse(manifestRes.text); }
   catch { return { ok: false, error: '远端 release-manifest.json 格式无效。' }; }
 
-  if (tag !== 'v' + manifest?.version && tag !== manifest?.version) {
+  if (tag.replace(/^v/i, '') !== manifest?.version) {
     return { ok: false, error: '发行标签与清单版本不一致，已停止升级。' };
   }
+  const order = releaseOrder(manifest.version, installed.installedVersion);
+  if (order === null || order < 0) return { ok: false, error: '目标版本较旧或版本无法识别，已停止升级。需要恢复旧版时请使用回退功能。' };
   const downloaded = {};
   for (const name of requiredArtifacts) {
     const url = buildReleaseAssetUrl({ repo, tag, file: name, mirror });

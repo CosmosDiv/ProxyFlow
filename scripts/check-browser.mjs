@@ -129,7 +129,7 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     const editorUrl = api + '/file/' + objects.editor;
     const response = await editor.goto(editorUrl);
     assert.match(response.headers()['content-security-policy'], /sha256-/);
-    await status('没有可读取的最近成功快照');
+    await status('暂无上次成功生成的节点数据');
     assert.equal(requests.filter(([, url]) => isOutput(url)).length, 0);
     // Exercise the private file reader with a disposable encrypted credential only.
     const { newSecretsKey, serializeSecretsFile } = await import('../src/iplens/secrets.mjs');
@@ -140,6 +140,7 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     const processFixture = operator(await readProject('dist/proxyflow-pipeline.js'), { secretsFile, secretsKey });
     await expect(200, '/api/collection/' + objects.sources, 'PATCH', { process: processFixture });
     await click('view', 'engine');
+    await click('engine-tab', 'detection');
     await click('engine-secrets-open');
     const card = editor.locator('[data-sec-provider="abuseipdb"]');
     await card.waitFor();
@@ -153,7 +154,12 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     assert.equal(await card.locator('code').count(), 0);
     await click('sec-edit', 'abuseipdb');
     assert.equal(await card.locator('input').inputValue(), '');
+    const beforeFormatCheck = requests.length;
+    await card.locator('input').fill('FILL_PLACEHOLDER');
+    assert.match(await card.innerText(), /请检查 API Key/);
     await card.locator('input').fill('replacement');
+    assert.match(await card.innerText(), /格式检查通过/);
+    assert.equal(requests.length, beforeFormatCheck);
     await click('sec-edit', 'abuseipdb');
     assert.ok(await editor.locator('[data-act="sec-save"]').isDisabled());
     await click('sec-view', 'abuseipdb');
@@ -196,7 +202,7 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     assert.equal(await editor.evaluate(v => JSON.stringify([localStorage, sessionStorage]).includes(v), marker), false);
     await expect(200, '/api/collection/' + objects.sources, 'PATCH', { process: [] });
     await editor.reload();
-    await status('没有可读取的最近成功快照');
+    await status('暂无上次成功生成的节点数据');
     console.log('Private credential view, hide, cancellation and no writes passed');
     const firstResponse = editor.waitForResponse(res => isOutput(res.url()));
     await click('generate');
@@ -280,7 +286,7 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
 
     // Direct formal save (C UX: no redundant confirmation drawer for normal policy save)
     await click('save-direct');
-    await status('已保存并读回配置方案');
+    await status('方案已保存到 Sub-Store，并已核对');
     assert.equal(requests.filter(([method, url]) => method === 'PATCH' && url === api + '/file/' + objects.policy).length, 1);
     const revision = JSON.parse((JSON.parse(await expect(200, '/api/wholeFile/' + objects.policy)).data).content);
     assert.equal(revision.revision, 2);
@@ -457,21 +463,22 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     await refreshClick('view', 'template');
     await refreshPage.locator('[data-file="template"]').setInputFiles({ name: 'refresh-template.yaml', mimeType: 'text/yaml',
       buffer: Buffer.from(JSON.stringify(candidateTemplate)) });
-    await refreshPage.getByRole('dialog', { name: '应用 YAML 模板候选' }).waitFor();
+    await refreshPage.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
     await refreshClick('template-apply');
     await refreshStatus('尚未保存');
     await refreshClick('save');
     assert.match(await refreshPage.locator('.drawerbody').innerText(), /模板与方案将按顺序更新/);
+    assert.ok(await refreshPage.locator('button[data-act="pair-apply"]').isEnabled());
     const [recoveryDownload] = await Promise.all([refreshPage.waitForEvent('download'), refreshClick('pair-export')]);
     const { readFile } = await import('node:fs/promises');
     const recovery = JSON.parse(await readFile(await recoveryDownload.path(), 'utf8'));
     assert.equal(recovery.kind, 'proxyflow-template-pair-recovery');
     assert.equal(recovery.binding.templateFile, refreshFiles.base);
-    await refreshPage.locator('[data-field="pairBackupSaved"]:not([disabled])').waitFor();
-    await refreshPage.locator('[data-field="pairBackupSaved"]').check();
+    assert.match(await refreshPage.locator('.drawerbody').innerText(), /已发起更新前后的备份文件下载/);
+    assert.equal(await refreshPage.locator('.notice-anchor .notice').count(), 0, 'previous notices must not obscure pair actions');
     const patchesBeforePair = refreshRequests.filter(([method]) => method === 'PATCH').length;
     await refreshClick('pair-apply');
-    await refreshStatus('Template 与 Policy 已分别写入并读回核对');
+    await refreshStatus('模板和方案已保存到 Sub-Store，并已核对');
     const pairPatches = refreshRequests.slice().filter(([method]) => method === 'PATCH');
     assert.equal(pairPatches.length - patchesBeforePair, 2);
     assert.ok(pairPatches.some(([, url]) => new URL(url).pathname.endsWith('/' + refreshFiles.base)));
@@ -495,8 +502,6 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     assert.match(await refreshPage.locator('.foot').innerText(), /本机已自动暂存/);
     assert.equal(refreshRequests.filter(([method]) => method === 'PATCH').length, patchesBeforeDraft);
     await refreshPage.goto(api + '/file/' + refreshFiles.editor);
-    await refreshPage.locator('[data-testid="local-draft-recovery-bar"]').waitFor();
-    await refreshPage.locator('[data-testid="local-draft-recovery-bar"] [data-act="draft-restore"]').click();
     await refreshStatus('已恢复上次未提交的本机编辑');
     assert.equal(refreshRequests.filter(([method]) => method === 'PATCH').length, patchesBeforeDraft);
     await refreshClick('undo');
@@ -586,10 +591,10 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     refreshFixture.rename('Refresh generated');
     await failClick('view', 'output');
     await failClick('generate');
-    await failStatus('已生成完整 YAML 并核对回执');
+    await failStatus('已生成完整 YAML 并核对结果');
     await failClick('view', 'node');
     await failPage.getByRole('heading', { name: 'Refresh generated', exact: true }).waitFor();
-    assert.match(await failPage.locator('.data-bar-title').innerText(), /上次成功快照/);
+    assert.match(await failPage.locator('.data-bar-title').innerText(), /节点数据 · 上次生成/);
     assert.equal(await failPage.locator('.data-bar .error').count(), 0, 'stale refresh failure hint must clear after verified formal generation');
     assert.doesNotMatch(await failPage.locator('.data-bar').innerText(), /获取失败|正在获取/);
     await failPage.close();
@@ -613,13 +618,11 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     await intClick('view', 'template');
     await interruptPage.locator('[data-field="templateText"]').fill(JSON.stringify(interruptedTemplate));
     await intClick('template-check');
-    await interruptPage.getByRole('dialog', { name: '应用 YAML 模板候选' }).waitFor();
+    await interruptPage.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
     await intClick('template-apply');
     await intStatus('尚未保存');
     await intClick('save');
-    await Promise.all([interruptPage.waitForEvent('download'), intClick('pair-export')]);
-    await interruptPage.locator('[data-field="pairBackupSaved"]:not([disabled])').waitFor();
-    await interruptPage.locator('[data-field="pairBackupSaved"]').check();
+    assert.ok(await interruptPage.locator('button[data-act="pair-apply"]').isEnabled());
     let policyPatchIntercepted;
     const interrupted = new Promise(resolve => { policyPatchIntercepted = resolve; });
     await interruptPage.route('**/api/file/' + refreshFiles.policy, async route => {
@@ -647,11 +650,11 @@ export async function checkNativeWorkbench({ api, origin, expect, local, save, r
     const resClick = action => resumePage.locator('button[data-act="' + action + '"]:visible').first().click();
     const resStatus = text => resumePage.locator('.notice').filter({ hasText: text }).waitFor();
     await resumePage.goto(api + '/file/' + refreshFiles.editor);
-    await resStatus('发现一次未完成的成对更新');
+    await resStatus('上次保存中断，模板已写入');
     assert.equal(resumeRequests.filter(([method]) => method === 'PATCH').length, 0);
     await resumePage.locator('button[data-act="pair-resume"]:visible').waitFor();
     await resClick('pair-resume');
-    await resStatus('已根据恢复记录完成 Policy 写入并读回核对');
+    await resStatus('已恢复并核对编排方案');
     const resumePatches = resumeRequests.filter(([method]) => method === 'PATCH');
     assert.equal(resumePatches.length, 1);
     assert.ok(new URL(resumePatches[0][1]).pathname.endsWith('/' + refreshFiles.policy));
@@ -750,8 +753,8 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await status('已读取活动方案');
     await click('view', 'template');
     await upload();
-    await editor.getByRole('dialog', { name: '应用 YAML 模板候选' }).waitFor();
-    assert.match(await editor.locator('.drawerbody').innerText(), /旧工作流曾自动追加/);
+    await editor.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
+    assert.match(await editor.locator('.drawerbody').innerText(), /请在 rules 末尾自行添加 MATCH,REJECT/);
     assert.equal(await editor.locator('[data-field="extract"]').count(), 0);
     await editor.keyboard.press('Escape');
     assert.match(await editor.locator('.foot').innerText(), /正式方案已保存/);
@@ -764,17 +767,14 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await editor.setViewportSize({ width: 1200, height: 700 });
     await click('save');
     assert.match(await editor.locator('.drawerbody').innerText(), /模板与方案将按顺序更新/);
-    assert.match(await editor.locator('.drawerbody').innerText(), /不提供跨文件事务或 CAS/);
     await editor.getByText('相对已保存输入的影响', { exact: true }).click();
     assert.ok(await editor.locator('.drawerbody .change-item:visible').count() > 18);
     assert.equal(await editor.locator('button[data-act="save-confirm"]').count(), 0);
-    assert.ok(await editor.locator('button[data-act="pair-apply"]').isDisabled());
+    assert.ok(await editor.locator('button[data-act="pair-apply"]').isEnabled());
     const pairBackup = JSON.parse(await download('pair-export'));
     assert.equal(pairBackup.kind, 'proxyflow-template-pair-recovery');
     assert.equal(JSON.parse(pairBackup.candidate.policy).workbench.contract, 'explicit-members-v1');
     assert.equal(pairBackup.binding.templateFile, files['old-base']);
-    await editor.locator('[data-field="pairBackupSaved"]:not([disabled])').waitFor();
-    await editor.locator('[data-field="pairBackupSaved"]').check();
     assert.ok(await editor.locator('button[data-act="pair-apply"]').isEnabled());
     await click('close');
     await click('view', 'output');
@@ -858,7 +858,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await action('f-apply', 'group:Daily');
     await save(files['new-policy'], JSON.stringify({ ...prepared, revision: prepared.revision + 1 }));
     await action('save-direct');
-    await reopenedStatus('服务器上的方案、模板或当前输入已变化');
+    await reopenedStatus('服务器上的配置已变化');
     assert.match(await reopened.locator('.foot').innerText(), /未保存/);
     await save(files['new-policy'], policyText);
     let patchReceived = false;
@@ -871,7 +871,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await reopened.route(api + '/wholeFile/' + files['new-policy'], route =>
       patchReceived ? route.fulfill({ status: 503, body: 'synthetic interrupted readback' }) : route.continue());
     await action('save-direct');
-    await reopenedStatus('已尝试写入，结果待核对');
+    await reopenedStatus('暂时无法确认是否保存成功');
     assert.ok(patchReceived);
     assert.match(await reopened.locator('.foot').innerText(), /未保存/);
     assert.equal(JSON.parse(await text(files['new-policy'])).revision, prepared.revision + 1);
@@ -902,7 +902,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await fix.goto(api + '/file/' + files.editor);
     await fixStatus('已读取活动方案');
     await fixClick('view', 'settings');
-    assert.match(await fix.locator('.workspace-main').innerText(), /一人使用一个页面编辑/);
+    assert.match(await fix.locator('.workspace-main').innerText(), /只在一个页面编辑此工作区/);
     await fixClick('view', 'group');
     await fixClick('navgroup', 'group:Auto');
     await fixClick('g-filter-toggle', 'Auto');
@@ -910,7 +910,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await fix.locator('[data-combo-menu="group:Auto:1"] [data-opt-val="' + files.source + '"]').click();
     await fixClick('f-apply', 'group:Auto');
     await fixClick('save-direct');
-    await fixStatus('已保存并读回配置方案');
+    await fixStatus('方案已保存到 Sub-Store，并已核对');
     assert.equal(methods.filter(method => method === 'PATCH').length, 1);
     assert.deepEqual(parse(await expect(200, output)), beforeEdit);
 
@@ -919,7 +919,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await regexLeaf.locator('input').press('Enter');
     await fixClick('f-apply', 'group:Auto');
     await fixClick('save-direct');
-    await fixStatus('已保存并读回配置方案');
+    await fixStatus('方案已保存到 Sub-Store，并已核对');
     assert.equal(methods.filter(method => method === 'PATCH').length, 2);
     const editedYaml = await expect(200, output);
     await checkMihomo(editedYaml);
@@ -945,7 +945,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
     await fix.locator('[data-field="f-tentry:group:Auto:0"]').press('Enter');
     await fixClick('f-apply', 'group:Auto');
     await fixClick('save-direct');
-    await fixStatus('已保存并读回配置方案');
+    await fixStatus('方案已保存到 Sub-Store，并已核对');
     const exactYaml = await expect(200, output);
     await checkMihomo(exactYaml);
     beforeExact['proxy-groups'][1].proxies = [comma.name, sg.name].sort();
@@ -1292,7 +1292,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
       // Check 晨光 usage count = 2 (1 rule + 1 parent group)
       await bPage.locator('button[data-act="view"][data-id="group"]').click();
       await bPage.locator('.sidelist button', { hasText: '晨光' }).first().click();
-      assert.match(await bPage.locator('details[data-group-usage="晨光"] summary').innerText(), /使用位置\s*2/);
+      assert.match(await bPage.locator('details[data-group-usage="晨光"] summary').innerText(), /谁在引用本组\s*2/);
 
       // Navigate to 链式线路 -> 线路乙 -> assign to 晨光 & 晨光-备用 via UI modal
       await bPage.locator('button[data-act="view"][data-id="node"]').click();
@@ -1312,7 +1312,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
       // Click normal 保存方案 (save-direct)
       const patchesBeforeSave = bRequests.filter(([m]) => m === 'PATCH').length;
       await bPage.locator('button[data-act="save-direct"]').click();
-      await bPage.getByRole('status').getByText('已保存并读回配置方案', { exact: false }).waitFor();
+      await bPage.getByRole('status').getByText('方案已保存到 Sub-Store，并已核对', { exact: false }).waitFor();
       const savePatches = bRequests.filter(([m]) => m === 'PATCH').slice(patchesBeforeSave);
       assert.equal(savePatches.length, 1, 'Normal save must PATCH Policy only, never Template');
       assert.ok(new URL(savePatches[0][1]).pathname.endsWith('/' + files['new-policy']));
@@ -1371,7 +1371,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
 
       const br1PatchesBefore = br1Requests.filter(([m]) => m === 'PATCH').length;
       await br1Page.locator('button[data-act="save-direct"]').click();
-      await br1Page.getByRole('status').getByText('已保存并读回配置方案', { exact: false }).waitFor();
+      await br1Page.getByRole('status').getByText('方案已保存到 Sub-Store，并已核对', { exact: false }).waitFor();
       const br1SavePatches = br1Requests.filter(([m]) => m === 'PATCH').slice(br1PatchesBefore);
       assert.equal(br1SavePatches.length, 1, 'B-R1 normal save must PATCH Policy only');
       assert.equal(await text(files['new-base']), bTemplateYaml, 'B-R1 save must leave Template untouched');
@@ -1436,7 +1436,7 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
         await act('view', 'template');
         await page.locator('#template-yaml-editor').fill(writeConfig(raw));
         await act('template-check');
-        await page.getByRole('dialog', { name: '应用 YAML 模板候选' }).waitFor();
+        await page.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
         if (!keepChild) assert.match(await page.locator('.drawerbody').innerText(), /移除子组引用 · Region → Region Auto/);
       };
       try {
@@ -1467,10 +1467,9 @@ export async function checkStandardNative({ api, origin, expect, local, save, re
         await act('save');
         const [backup] = await Promise.all([page.waitForEvent('download'), act('pair-export')]);
         const { candidate } = JSON.parse(await readFile(await backup.path(), 'utf8'));
-        await page.locator('[data-field="pairBackupSaved"]').check();
         assert.deepEqual(patches, []);
         await act('pair-apply');
-        await ready('Template 与 Policy 已分别写入并读回核对');
+        await ready('模板和方案已保存到 Sub-Store，并已核对');
         assert.deepEqual(patches, [files['new-base'], files['new-policy']]);
         assert.equal(await text(files['new-base']), candidate.template);
         assert.equal(await text(files['new-policy']), candidate.policy);

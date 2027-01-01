@@ -5,6 +5,7 @@ import {
   ensureProcessOperatorIds,
   isTruthySubStoreFlag,
 } from '../engine-operator.mjs';
+import { planCodeRollback } from '../rollback.mjs';
 import { parsePlatformOverlay } from '../platform-overlay.mjs';
 import {
   API_PROVIDER_BY_ID,
@@ -35,6 +36,17 @@ import {
 import { nativeFailure, userFailure } from './feedback.mjs';
 
 const slug = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const localSaveQueues = new Map();
+function runWithSaveLock(lockName, task) {
+  if (globalThis.navigator?.locks?.request) {
+    return globalThis.navigator.locks.request(lockName, () => task());
+  }
+  const prev = localSaveQueues.get(lockName) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  const tracked = next.finally(() => { if (localSaveQueues.get(lockName) === tracked) localSaveQueues.delete(lockName); });
+  localSaveQueues.set(lockName, tracked);
+  return tracked;
+}
 // Default body JSON limit in the supported Sub-Store HTTP-META backend.
 export const nativeDefaultBytes = 1024 * 1024;
 // Quoted Files bodies include the file text, JSON escaping and native metadata.
@@ -247,7 +259,9 @@ export function nativeWorkspace(location, config, entrySource) {
       throw new Error('E_ONLINE_SNAPSHOT_BINDING');
     }
     const snapshotText = await request('file', snapshotFile);
-    const result = responseJSON(snapshotText);
+    let result;
+    try { result = JSON.parse(snapshotText); }
+    catch { throw new Error('E_ONLINE_SNAPSHOT_FORMAT'); }
     if (result?.code === 'E_NO_SNAPSHOT') {
       // Saving a migration may be necessary before the first valid generation.
       if (allowEmpty && output.snapshotFile === snapshotFile && Object.keys(result).length === 1) return null;
@@ -360,7 +374,7 @@ export function nativeWorkspace(location, config, entrySource) {
     return { colRecord, isEngineOp, existingBound, fileName, key: keys[0], readPrivate };
   }
 
-  return {
+  const workspace = {
     generateUrl: fileUrl('file', outputFile).href,
     async generate(active, expected, expectedTemplate, externalRequestId, platform) {
       await verifyBinding(active);
@@ -566,7 +580,7 @@ export function nativeWorkspace(location, config, entrySource) {
       if (result?.collection !== active.collection || result.outputFile !== active.outputFile) throw new Error('E_ENGINE_CONFIG_BINDING');
       return result;
     },
-    async readEngineBinding(active, requestId) {
+    async readEngineBinding(active, requestId, testId) {
       if (!config.engineBinding) {
         return {
           collection: active.collection, configFile: '', hasEngineOperator: null,
@@ -576,8 +590,10 @@ export function nativeWorkspace(location, config, entrySource) {
         };
       }
       const host = location.pathname.split('/').pop();
-      const result = responseJSON(await request('file', host, undefined, 25000, undefined, { pwEngine: 'binding' },
-        undefined, requestId ? { 'x-proxyflow-request-id': requestId } : {}));
+      if (testId && !Object.hasOwn(API_PROVIDER_BY_ID, testId)) throw new Error('E_ENGINE_CONFIG_BINDING');
+      const result = responseJSON(await request('file', host, undefined, 25000, undefined, { pwEngine: testId ? 'test-api' : 'binding' },
+        undefined, testId ? { 'x-proxyflow-action': 'test-api', 'x-proxyflow-provider': testId }
+          : requestId ? { 'x-proxyflow-request-id': requestId } : {}));
       if (result?.collection !== active.collection) throw new Error('E_ENGINE_CONFIG_BINDING');
       const configuredApis = Array.isArray(result.configuredApis)
         ? result.configuredApis.filter(id => typeof id === 'string' && API_PROVIDER_BY_ID[id])
@@ -638,6 +654,13 @@ export function nativeWorkspace(location, config, entrySource) {
         secretsFileBound: Boolean(result.secretsFileBound),
         configuredApiCount: Number.isInteger(result.configuredApiCount) ? result.configuredApiCount : configuredApis.length,
         configuredApis,
+        ...(result.ipqsCreditsExhausted === true ? { ipqsCreditsExhausted: true } : {}),
+        apiUsage: Object.fromEntries(configuredApis.flatMap(id => {
+          const u = result.apiUsage?.[id];
+          return Number.isSafeInteger(u?.used) && u.used >= 0 && Number.isSafeInteger(u.cap) && u.cap > 0
+            ? [[id, { used: u.used, cap: u.cap }]] : [];
+        })),
+        ...(testId ? { testResult: result.testResult } : {}),
         incompleteApis,
         notify,
         ...(runState ? { runState } : {}),
@@ -672,7 +695,8 @@ export function nativeWorkspace(location, config, entrySource) {
       if (!notify?.bark?.url) throw new Error('E_SECRETS_UNREADABLE');
       return notify.bark.url;
     },
-    async saveApiSecrets(active, { patchProviders = {}, clearIds = [], targetFileName = '' } = {}) {
+    async saveApiSecrets(active, { patchProviders = {}, clearIds = [], targetFileName = '' } = {}, { onStage } = {}) {
+      onStage?.('正在读取组合绑定与现有密钥文件…');
       const { colRecord, isEngineOp, existingBound, fileName, key = newSecretsKey(), readPrivate } =
         await privateApiFile(active, targetFileName);
       let previous;
@@ -681,6 +705,7 @@ export function nativeWorkspace(location, config, entrySource) {
         if (err.message !== 'E_ONLINE_HTTP_404') throw err;
       }
       if (previous !== undefined && !existingBound) throw new Error('E_SECRETS_FILE_EXISTS_OTHER');
+      onStage?.('正在本地加密密钥（AES-GCM）…');
       const parsedPrev = previous ? await parseSecretsFileContent(previous, key) : { providers: {}, notify: {} };
       const nextProviders = mergeSecretsProviders(parsedPrev.providers, patchProviders, clearIds);
       const expectedStatus = inspectSecretsStatus(nextProviders);
@@ -712,15 +737,18 @@ export function nativeWorkspace(location, config, entrySource) {
       const readProcess = async () => responseJSON(await request('collection', active.collection))?.data?.process;
       if (JSON.stringify(await readProcess()) !== JSON.stringify(colRecord.process)) throw new Error('E_SECRETS_BINDING_CONFLICT');
       if (JSON.stringify(updatedProcess) !== JSON.stringify(colRecord.process)) {
+        onStage?.('正在绑定组合脚本参数并核对…');
         await request('collection', active.collection, JSON.stringify({ process: updatedProcess }), 25000, undefined, {}, 'PATCH');
         if (JSON.stringify(await readProcess()) !== JSON.stringify(updatedProcess)) throw new Error('E_ONLINE_READBACK');
       }
+      onStage?.('正在写入 Sub-Store 私有密钥文件…');
       if (previous !== undefined) {
         if (await readPrivate() !== previous) throw new Error('E_SECRETS_BINDING_CONFLICT');
         await request('file', fileName, JSON.stringify({ content: nextContent }), 25000, undefined, {}, 'PATCH');
       } else {
         await request('files', '', JSON.stringify({ name: fileName, source: 'local', content: nextContent }), 25000, undefined, {}, 'POST');
       }
+      onStage?.('正在读回核验写入结果…');
       if (await readPrivate() !== nextContent) throw new Error('E_ONLINE_READBACK');
       const bindingAfter = await this.readEngineBinding(active);
       if (config.engineBinding && (!bindingAfter.secretsFileBound ||
@@ -925,27 +953,11 @@ export function nativeWorkspace(location, config, entrySource) {
       }
       const { names, records } = backup;
       validateUpgradeNames(active, names);
-      onStage('正在恢复并核对旧版核心、入口、工作台与引擎脚本…');
-      const steps = [];
-      async function restore(kind, name, record, keys) {
-        const before = await upgradeRecord(kind, name);
-        const payload = {};
-        for (const key of keys) {
-          if (key === 'process' ? !Array.isArray(record?.process) : typeof record?.content !== 'string') {
-            throw new Error('备份不完整，已停止回退。');
-          }
-          payload[key] = record[key];
-        }
-        steps.push({ kind, name, payload, before });
-      }
-      await restore('file', names.core, records.core, ['content']);
-      await restore('file', names.output, records.output, ['process']);
-      await restore('file', names.snapshot, records.snapshot, ['process']);
-      for (const name of names.extraOutputs ?? []) {
-        await restore('file', name, records.extraOutputs?.[name], ['process']);
-      }
-      await restore('file', names.workbench, records.workbench, ['content', 'process']);
-      if (names.collection) await restore('collection', names.collection, records.collection, ['process']);
+      onStage('正在检查当前组合操作、密钥绑定和全部附属订阅…');
+      if (!records.collection?.process) throw new Error('组合备份不完整，已停止回退。');
+      const listing = responseJSON(await request('files', '', undefined, 25000, undefined, {}, undefined, {}, maxFileResponseBytes))?.data;
+      const steps = await planCodeRollback(names, records, listing, upgradeRecord);
+      onStage('正在恢复旧版程序，保留当前配置并读回核对…');
       await writeUpgradeSteps(steps, onStage);
       return { ok: true, restoredVersion: backup.fromVersion, savedAt: backup.savedAt };
     },
@@ -1215,4 +1227,11 @@ export function nativeWorkspace(location, config, entrySource) {
       }
     },
   };
+  // Acquire before the baseline read so a waiting tab or client sees the earlier write.
+  const lockName = `proxyflow:save:${base.href}:${outputFile}`;
+  for (const method of ['save', 'updatePair', 'resumePair']) {
+    const write = workspace[method];
+    workspace[method] = (...args) => runWithSaveLock(lockName, () => write(...args));
+  }
+  return workspace;
 }

@@ -109,7 +109,7 @@ const simpleRules = new Set([
 const commaRules = new Set([
   'AND', 'OR', 'NOT', 'SUB-RULE', 'DOMAIN-REGEX', 'PROCESS-NAME-REGEX', 'PROCESS-PATH-REGEX',
 ]);
-const groupTypes = new Set(['select', 'url-test', 'fallback', 'load-balance', 'smart']);
+export const groupTypes = new Set(['select', 'url-test', 'fallback', 'load-balance', 'smart']);
 const nonProxyEntries = new Set(['direct', 'reject', 'dns', 'rematch']);
 const terminalOutbounds = new Set(['DIRECT', 'REJECT', 'REJECT-DROP']);
 const passingOutbounds = new Set(['PASS', 'PASS-RULE']);
@@ -301,7 +301,7 @@ function checkDns(dns, knownOutbound, knownBeforeCompile, standard, report) {
 }
 
 export function inspectGraph({ graph = new Map(), template, builtins, nodes, staticNodes, groups, dialers, policy, report, restricted = new Set(),
-  derivedRejectFrontGroups = new Set(), standard, protectedFallback, ambiguousNames, obsolete, knownBeforeCompile, onNativeReference }) {
+  derivedRejectGroups = new Set(), derivedRejectFrontGroups = new Set(), standard, protectedFallback, ambiguousNames, obsolete, knownBeforeCompile, onNativeReference }) {
   const known = name => builtins.has(name) || nodes.has(name) || staticNodes.has(name) || groups.has(name);
   const unambiguous = name => !standard || !obsolete.has(name) && !ambiguousNames.has(name);
   const bound = name => {
@@ -315,7 +315,8 @@ export function inspectGraph({ graph = new Map(), template, builtins, nodes, sta
   const knownOutbound = name => bound(name) && known(name) && !restricted.has(name) && unambiguous(name);
   const runtime = new Set();
   const uncertainGroups = new Set();
-  const chainTargets = new Set();
+  const dialerTargets = new Set();
+  const criticalTargets = new Set();
   const providers = template['proxy-providers'] ?? {};
 
   for (const [name, group] of groups) {
@@ -367,38 +368,51 @@ export function inspectGraph({ graph = new Map(), template, builtins, nodes, sta
   }
 
   for (const [name, target] of dialers) {
-    chainTargets.add(target);
+    dialerTargets.add(target);
     if (typeof target !== 'string' || !known(target)) report('E_CHAIN_TARGET', 'dialer-proxy', name);
     graph.set(name, [target]);
   }
   for (const [name, setting] of Object.entries(policy.groups)) {
-    if (setting.critical && groups.has(name)) chainTargets.add(name);
+    if (setting.critical && groups.has(name)) criticalTargets.add(name);
   }
 
   const cycle = findCycle(graph);
   if (cycle) report('E_DEPENDENCY_CYCLE', 'references', cycle);
-  const directDialerTargets = new Set(dialers.values());
-  const inspected = new Set();
-  const pending = [...chainTargets].map(name => ({ name, depth: 0 }));
-  while (pending.length) {
-    const { name, depth } = pending.pop();
-    const visitKey = `${name}:${depth > 0 ? 1 : 0}`;
-    if (inspected.has(visitKey)) continue;
-    inspected.add(visitKey);
-    const outboundType = nodes.get(name)?.protocol ?? staticNodes.get(name)?.type;
-    // Allow Mihomo-verified system-derived REJECT ONLY for direct empty front-only select groups (not nested/transitive).
-    if (depth === 0 && directDialerTargets.has(name) && derivedRejectFrontGroups.has(name) &&
-        !runtime.has(name) && !uncertainGroups.has(name) &&
-        groups.get(name)?.proxies?.length === 1 && groups.get(name).proxies[0] === 'REJECT') {
-      continue;
+  const isDerivedRejectGroup = name =>
+    standard &&
+    (derivedRejectGroups.has(name) || derivedRejectFrontGroups.has(name)) &&
+    !runtime.has(name) && !uncertainGroups.has(name) &&
+    groups.get(name)?.proxies?.length === 1 && groups.get(name).proxies[0] === 'REJECT';
+  const reportedUnverified = new Set();
+  const reportUnverified = name => {
+    if (reportedUnverified.has(name)) return;
+    reportedUnverified.add(name);
+    report('E_UNVERIFIED_ENTRY', 'dialer-proxy', name);
+  };
+  const checkEntryTargets = (roots, allowDerivedReject) => {
+    const inspected = new Set();
+    const pending = [...roots];
+    while (pending.length) {
+      const name = pending.pop();
+      if (inspected.has(name)) continue;
+      inspected.add(name);
+      const outboundType = nodes.get(name)?.protocol ?? staticNodes.get(name)?.type;
+      // Allow Mihomo-verified system-derived REJECT for static empty groups on non-critical dialer paths
+      // (both direct empty front groups and nested empty child groups such as Front Proxy -> Mine / Fallback -> TW Auto).
+      // Manual REJECT / DIRECT / COMPATIBLE / dynamic groups / critical paths remain strictly blocked.
+      if (allowDerivedReject && isDerivedRejectGroup(name)) {
+        continue;
+      }
+      if (runtime.has(name) || uncertainGroups.has(name) || builtins.has(name) || !known(name) || nonProxyEntries.has(outboundType) ||
+          (groups.has(name) && !groups.get(name).proxies?.length)) {
+        reportUnverified(name);
+        continue;
+      }
+      for (const ref of graph.get(name) ?? []) pending.push(ref);
     }
-    if (runtime.has(name) || uncertainGroups.has(name) || builtins.has(name) || !known(name) || nonProxyEntries.has(outboundType) ||
-        (groups.has(name) && !groups.get(name).proxies?.length)) {
-      report('E_UNVERIFIED_ENTRY', 'dialer-proxy', name);
-      continue;
-    }
-    for (const ref of graph.get(name) ?? []) pending.push({ name: ref, depth: depth + 1 });
-  }
+  };
+  checkEntryTargets(dialerTargets, true);
+  checkEntryTargets(criticalTargets, false);
 
   const subRules = template['sub-rules'] ?? {};
   const ruleProviders = template['rule-providers'] ?? {};

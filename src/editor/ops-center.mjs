@@ -76,35 +76,32 @@ export function hasBarkPendingChanges(draft, binding = {}) {
 }
 
 export function renderSubStoreCacheGuideListHTML() {
-  return `<div class="guide-list">
-    <div class="guide-item">
-      <span class="guide-num">1</span>
-      <div class="guide-body">
-        <div class="guide-title">资源缓存有效期（<code>resourceCacheTtl</code>）</div>
-        <div class="guide-desc">前往 <code>Sub-Store → 我的 → 缓存配置</code>，建议将默认 <code>3600</code>（1 小时）改为 <code>14400</code>（4 小时），与 IPLens 出口缓存对齐，减少频繁拉取机场订阅（修改后仅对新写入的缓存生效）。</div>
-      </div>
+  return `<details class="refs">
+    <summary>订阅更新、超时与日志排查</summary>
+    <div class="guide-list">
+    <div class="guide-item"><div class="guide-body">
+      <div class="guide-title">刷新后没看到新节点</div>
+      <div class="guide-desc">Sub-Store 默认缓存订阅 1 小时。启用乐观缓存后，缓存到期时会先用旧节点，后台更新成功后，下次刷新才能看到新节点。</div>
+    </div></div>
+    <div class="guide-item"><div class="guide-body">
+      <div class="guide-title">订阅经常超时</div>
+      <div class="guide-desc">先在 Sub-Store 单独预览订阅。如果下载较慢，可在「我的 → 请求配置」将「默认超时」调至 <strong>15000</strong> 毫秒。</div>
+    </div></div>
+    <div class="guide-item"><div class="guide-body">
+      <div class="guide-title">订阅偶尔超时</div>
+      <div class="guide-desc">如能接受节点延迟更新，可启用乐观缓存。订阅链接没有 # 参数时，在末尾加 <code>#cacheKey=别名</code>，每个来源用不同别名。</div>
+    </div></div>
+    <div class="guide-item"><div class="guide-body">
+      <div class="guide-title">需要查看后端日志</div>
+      <div class="guide-desc">在「我的 → 缓存配置」将「最大保存日志条数」临时设为 <strong>200</strong>，重试后搜索 <code>[ProxyFlow]</code> 或 <code>[IPLens]</code>。日志可能含私密链接，排查后恢复原值。</div>
+    </div></div>
     </div>
-    <div class="guide-item">
-      <span class="guide-num">2</span>
-      <div class="guide-body">
-        <div class="guide-title">偶发超时订阅兜底（<code>#cacheKey</code> 乐观缓存）</div>
-        <div class="guide-desc">前往 <code>Sub-Store → 订阅</code>，编辑偶发超时的远程订阅，在链接末尾追加 <code>#cacheKey=自定义别名</code>（需该订阅实际成功下载一次、日志出现「写入自定义缓存」后完成初始化；此后缓存过期时先返回旧缓存并后台刷新）。</div>
-      </div>
-    </div>
-    <div class="guide-item">
-      <span class="guide-num">3</span>
-      <div class="guide-body">
-        <div class="guide-title">后端日志条数上限（<code>logsMaxCount</code>）</div>
-        <div class="guide-desc">前往 <code>Sub-Store → 我的 → 缓存配置</code>，建议设为 <code>200</code>–<code>300</code>；既方便搜索 <code>[ProxyFlow]</code> / <code>[IPLens]</code> 定位问题，又避免持久化日志过大拖慢低内存容器。</div>
-      </div>
-    </div>
-    <div class="guide-item">
-      <span class="guide-num">4</span>
-      <div class="guide-body">
-        <div class="guide-title">编辑组合时保护脚本操作</div>
-        <div class="guide-desc">在 Sub-Store 前端往组合增删机场时，请确保保留首项通用设置（<code>Quick Setting Operator</code>）与后面的 ProxyFlow 脚本操作，避免前端覆写脚本参数。</div>
-      </div>
-    </div>
+  </details>
+  <div class="guide-list">
+    <div class="guide-item"><div class="guide-body">
+      <div class="guide-title">添加或移除机场</div>
+      <div class="guide-desc">在 Sub-Store 编辑组合订阅，保留原有的通用设置和 ProxyFlow 脚本。保存后回到工作台刷新节点。</div>
+    </div></div>
   </div>`;
 }
 
@@ -135,57 +132,17 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
 
   if (tab === 'schedule') {
     tabContent = `<div class="stack-sm" data-testid="ops-tab-schedule">
-      <div class="path info-banner small">
-        <strong>每日 1 次全自动闭环：</strong>Sub-Store 定时触发 <code>${esc(outputName)}</code> → 自动拉取机场订阅、执行 IPLens 增量体检与 NodeForm 命名、编排策略组、推进工作台快照，并覆盖推送到你的 GitHub Gist（或 GitLab Snippet）。
-      </div>
+      <p class="small">需要自动发布时，在 Sub-Store「同步」里选择 Gist 或 GitLab Snippet，添加主订阅 <code>${esc(outputName)}</code> 和需要的附属订阅。</p>
       <div class="ops-cron-grid">
-        <div class="ops-cron-card recommended">
-          <div class="row between wrap">
-            <strong>每天 06:30（推荐）</strong>
-            <span class="badge good">避峰 · 不扰眠</span>
-          </div>
-          <div class="ops-cron-code"><code>30 6 * * *</code>${b(draft.copiedCron === '30 6 * * *' ? '已复制' : '复制 Cron', 'ops-copy-cron', '30 6 * * *', 'ghost sm')}</div>
-          <p class="small muted">避开整点 07:00 全球脚本与机场高峰；就算遇上 7 天情报批量刷新，7 点起床拿手机时也已推送就绪，且异常告警不会在凌晨吵醒你。</p>
-        </div>
-        <div class="ops-cron-card">
-          <div class="row between wrap">
-            <strong>每天 07:00（备选）</strong>
-            <span class="badge">整点刷新</span>
-          </div>
-          <div class="ops-cron-code"><code>0 7 * * *</code>${b(draft.copiedCron === '0 7 * * *' ? '已复制' : '复制 Cron', 'ops-copy-cron', '0 7 * * *', 'ghost sm')}</div>
-          <p class="small muted">每天早间 7 点准点运行 1 次；与 4 小时出口缓存、7–14 天 IP 情报缓存配合，日常个人使用每天 1 次已足够且最省 API 额度。</p>
-        </div>
+        ${[['06:30', '30 6 * * *'], ['07:00', '0 7 * * *']].map(([time, cron]) =>
+          `<div class="ops-cron-card"><strong>每天 ${time}</strong>
+            <div class="ops-cron-code"><code>${cron}</code>${b(draft.copiedCron === cron ? '已复制' : '复制 Cron', 'ops-copy-cron', cron, 'ghost sm')}</div>
+          </div>`).join('')}
       </div>
-      <div class="guide-list">
-        <div class="guide-item">
-          <span class="guide-num">1</span>
-          <div class="guide-body">
-            <div class="guide-title">只同步最终输出文件 <code>${esc(outputName)}</code></div>
-            <div class="guide-desc">前往 <code>Sub-Store → 同步</code> 新建或编辑同步配置，目标选 GitHub Secret Gist（或 GitLab Snippet），<strong>同步项里只添加 <code>${esc(outputName)}</code></strong>；切勿把组合订阅、Snapshot 快照或 Workbench 工作台放进同步任务。</div>
-          </div>
-        </div>
-        <div class="guide-item">
-          <span class="guide-num">2</span>
-          <div class="guide-body">
-            <div class="guide-title">设置定时表达式并核对时区</div>
-            <div class="guide-desc">在 Sub-Store 该同步任务的定时字段填入 <code>30 6 * * *</code>（或在 Docker 容器配置环境变量 <code>SUB_STORE_BACKEND_SYNC_CRON=30 6 * * *</code>，两者二选一以免撞车），同时确保容器环境变量包含 <code>TZ=Asia/Shanghai</code>，否则会按 UTC 时间执行。</div>
-          </div>
-        </div>
-        <div class="guide-item">
-          <span class="guide-num">3</span>
-          <div class="guide-body">
-            <div class="guide-title">后台定时不受 Cloudflare 100 秒（524）限制</div>
-            <div class="guide-desc">定时同步由服务器本机 Sub-Store 进程直接跑完并直连 Gist API，不经过浏览器与 Cloudflare 网关；即使批量重测耗时数分钟也会完整推送。</div>
-          </div>
-        </div>
-        <div class="guide-item">
-          <span class="guide-num">4</span>
-          <div class="guide-body">
-            <div class="guide-title">失败自动保底 + 搭配 Bark 第一时间知情</div>
-            <div class="guide-desc">若机场超时或策略校验阻断，脚本会中止发布并保留 Gist 上一版可用配置，客户端不断网；建议在上方切换到「Bark 推送通知」配置异常告警，避免静默停更。</div>
-          </div>
-        </div>
-      </div>
+      <p class="small muted">复制一个表达式填入同步任务。时间按服务器时区计算。已在 Docker 设置定时同步时，避免重复配置。</p>
+      <details class="small"><summary>在 Docker 中设置</summary>
+        <p>例如每天北京时间 06:30 同步，设置 <code>TZ=Asia/Shanghai</code> 和 <code>SUB_STORE_BACKEND_SYNC_CRON=30 6 * * *</code>。</p>
+      </details>
     </div>`;
   } else if (tab === 'bark') {
     const secretsBound = Boolean(binding?.secretsFileBound);
@@ -203,22 +160,22 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
 
     const previewMap = {
       alerts: {
-        title: 'ProxyFlow · 订阅已更新（需关注）',
+        title: 'ProxyFlow · 订阅已生成（需关注）',
         sub: `${outputName} · 修订 15 · 92 可用`,
-        body: '本次订阅已生成就绪，但发现以下需关注的变动：\n• 1 条链式线路已暂停：JP 家宽专线（前置节点已被全局筛选排除）\n概览：共 105 个节点（92 可用 / 13 全局排除），30 个策略组。',
-        level: '普通提醒（失败时自动升级为穿透专注模式的重要提醒）',
+        body: '请留意以下变化\n• 1 条链式线路已暂停：JP 家宽专线（前置节点已被全局筛选排除）\n概览：共 105 个节点（92 可用 / 13 全局排除），30 个策略组。',
+        level: '普通提醒，生成失败时发送时效性通知',
       },
       always: {
-        title: 'ProxyFlow · 每日订阅已更新',
+        title: 'ProxyFlow · 订阅已生成',
         sub: `${outputName} · 修订 15`,
-        body: '共 105 个节点（92 可用 / 13 全局排除），30 个策略组。\n质量分布：🟢纯净 42 · 🔵正常 38 · 🟠存疑 12 · 🛡免测 3。\n耗时 18 秒，配置已就绪，可安心使用。',
-        level: 'iOS 静默卡片（passive，不亮屏不响铃；异常/失败时自动响铃提醒）',
+        body: '共 105 个节点（92 可用 / 13 全局排除），30 个策略组。\n质量分布：🟢纯净 42 · 🔵正常 38 · 🟠存疑 12 · 🛡免测 3。\n生成耗时 18 秒。',
+        level: '正常时静默通知，异常时提醒。实际提示方式取决于系统设置',
       },
       errors: {
-        title: 'ProxyFlow · 订阅更新失败',
-        sub: `${outputName} · 旧配置仍正常运行`,
-        body: '未能完整拉取全部机场订阅，已自动中止本次发布以防节点丢失。（E_COLLECTION_READ）\n现状：Gist 与客户端仍沿用上一版可用配置，日常使用不受影响。\n建议：检查订阅状态或追加 #cacheKey=别名 启用乐观缓存。',
-        level: '穿透专注模式的重要提醒（timeSensitive）',
+        title: 'ProxyFlow · 订阅生成失败',
+        sub: `${outputName} · 请核对上次发布的配置`,
+        body: '未能获取所有订阅来源，本次生成已停止。（E_COLLECTION_READ）\n请在 Sub-Store 逐个预览订阅。若只是偶尔超时，可尝试乐观缓存。\n请核对客户端是否仍在使用旧配置。',
+        level: '时效性通知（能否在专注模式下提醒取决于系统设置）',
       },
       off: {
         title: '自动推送已暂停',
@@ -235,7 +192,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
         ${statusBadge}
       </div>
       <div class="sec-storage-box small">
-        <div><strong>端到端安全存储：</strong>Bark 地址与设备 Key 与 API 密钥一样，由用户自行填写并通过 <code>AES-256-GCM</code> 加密保存在 Sub-Store 私有 Secrets 文件中；<strong>绝不写入编排方案（Policy）、快照、备份或源码</strong>，推送正文也严格脱敏（不含节点地址、密钥、订阅链接与出口 IP）。</div>
+        <div><strong>Bark 地址和设备密钥</strong>加密保存在 Sub-Store 私有文件中。<strong>请勿分享整库备份。</strong>通知可能包含文件名、线路名或策略组名。</div>
         ${online && !secretsBound ? `<div class="mt2">
           <label class="label">私有密钥文件名（将自动创建并绑定至当前组合）</label>
           <input type="text" data-field="ops-bark-filename" value="${esc(draft.targetFileName)}" placeholder="例如 ProxyFlow-Secrets" ${draft.saving ? 'disabled' : ''}>
@@ -261,7 +218,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
           </div>` : ''}
         </div>
         <div class="stack-sm">
-          <label class="label">提醒频率与打扰策略</label>
+          <label class="label">何时发送通知</label>
           <div class="choice-cards cols-2" role="radiogroup" aria-label="Bark 推送策略">
             ${NOTIFY_MODES.map(m => {
               const activeCard = draft.barkMode === m.id;
@@ -287,7 +244,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
             <div class="ops-bark-body">${esc(preview.body)}</div>
           </div>
         </div>
-        <div class="small muted">提示：配置此处后无需再在 Sub-Store Docker 中重复配置 <code>SUB_STORE_PUSH_SERVICE</code>，避免手机收到重复提醒。</div>
+        <div class="small muted">若收到重复提醒，请检查 Docker 是否也配置了 <code>SUB_STORE_PUSH_SERVICE</code>。</div>
       `}
       ${draft.error ? `<div class="path error-banner small" role="alert">${esc(draft.error)}</div>` : ''}
       ${draft.feedback ? `<div class="path ${draft.feedback.ok ? 'good-banner' : 'error-banner'} small" role="status">${esc(draft.feedback.text)}</div>` : ''}
@@ -299,7 +256,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
     }
   } else if (tab === 'cache') {
     tabContent = `<div class="stack-sm" data-testid="ops-tab-cache">
-      <p class="small guide-intro">ProxyFlow 自动管理<strong>出口 IP（2–6 小时）</strong>、<strong>IP 情报（7–14 天）</strong>与<strong>最近成功快照</strong>；以下 4 项属于 Sub-Store 原生设置，建议在 Sub-Store 前端按需配置，无需改动服务器或脚本：</p>
+      <p class="small guide-intro">保留 Sub-Store 默认设置即可。ProxyFlow 会自动管理 IP 检测缓存。</p>
       ${renderSubStoreCacheGuideListHTML()}
     </div>`;
   } else {
@@ -346,7 +303,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
       <div class="ops-upgrade-card stack-sm">
         <div>
           <strong>在线检查与一键升级</strong>
-          <div class="small muted mt1">ProxyFlow 在本地稳定运行（每日定时不依赖 GitHub）；需要升级时，直接在此点一下即可由服务器拉取 GitHub Release、核对全部 SHA-256 完整性并自动备份旧版，<strong>你的策略（Policy）、模板与密钥零改动</strong>。</div>
+          <div class="small muted mt1">升级或回退前，先单独备份 Sub-Store，暂停定时同步并等待进行中的任务结束。完成后验证主订阅和附属订阅，再恢复同步。</div>
         </div>
 
         ${!online ? `<div class="path warn-banner small">当前为离线打开模式。通过 Sub-Store 在线链接打开工作台后，即可在此直接检查更新、一键升级或回退旧版。</div>` : `
@@ -376,19 +333,23 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
           ${b('立即刷新页面', 'ops-upgrade-reload', '', 'primary sm')}
         </div>` : ''}
 
-        ${res && res.ok && !draft.upgradeDone ? (res.hasUpdate ? `<div class="ops-release-box" data-testid="ops-upgrade-available">
+        ${res && res.ok && !draft.upgradeDone ? ((res.hasUpdate || res.repair) ? `<div class="ops-release-box" data-testid="ops-upgrade-available">
           <div class="row between wrap">
             <div class="row wrap">
-              <strong>发现新版本：v${esc(res.latestVersion)}</strong>
+              <strong>${res.repair ? '安装内容与发布版不同，可修复：' : '发现新版本：'}v${esc(res.latestVersion)}</strong>
               <span class="badge good">${esc(res.latestTag)}</span>
               ${res.publishedAt ? `<span class="small muted">${esc(formatShortTime(res.publishedAt))}</span>` : ''}
             </div>
-            ${b(draft.upgradeApplying ? '升级中…' : '备份并一键升级', 'ops-upgrade-apply', '', 'primary sm', working)}
+            ${b(draft.upgradeApplying ? '正在更新…' : res.repair ? '备份并修复' : '备份并一键升级', 'ops-upgrade-apply', '', 'primary sm', working)}
           </div>
           ${res.outdatedLabels?.length ? `<div class="small muted mt1">待更新模块：${esc(res.outdatedLabels.join('、'))}</div>` : ''}
           ${res.notes ? `<pre class="ops-release-notes mt1">${esc(res.notes)}</pre>` : ''}
-        </div>` : `<div class="path good-banner small" data-testid="ops-upgrade-uptodate">
-          当前已是最新版本（<strong>v${esc(res.latestVersion)}</strong> · ${esc(res.latestTag)}），全部核心与工作台文件校验一致，无需升级。
+        </div>` : `<div class="path ${res.unknownOrder ? 'warn-banner' : 'good-banner'} small" data-testid="ops-upgrade-uptodate">
+          ${res.unknownOrder
+            ? `无法自动比较当前版本（${esc(res.currentVersion)}）与发布版（v${esc(res.latestVersion)}）的顺序，已跳过升级入口。${res.outdatedLabels?.length ? '内容差异模块：' + esc(res.outdatedLabels.join('、')) + '。' : '文件校验一致。'}`
+            : res.currentNewer
+              ? '当前版本 v' + esc(res.currentVersion) + ' 比发布版 v' + esc(res.latestVersion) + ' 更新，无需升级。'
+              : '当前版本 v' + esc(res.latestVersion) + ' 与发布版一致，无需升级。'}
         </div>`) : ''}
 
         ${online && rb?.available && !draft.upgradeDone ? `<div class="ops-rollback-bar" data-testid="ops-rollback-bar">
@@ -444,7 +405,7 @@ export function renderOpsCenterModal(draft, binding = {}, opts = {}) {
   const footerNote = draft.tab === 'bark'
     ? '仅在正式生成（含每日定时）时触发 · 预览刷新不打扰'
     : (draft.tab === 'upgrade'
-      ? '全程校验 SHA-256 · 永不触碰策略、模板与密钥 · 随时一键回退'
+      ? '升级校验 SHA-256 · 回退前检查绑定与兼容性'
       : '全部设置均复用 Sub-Store 原生能力，零额外常驻服务');
 
   const footer = `<div class="row between wrap" style="width:100%">

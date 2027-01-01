@@ -24,7 +24,7 @@ export const messages = Object.freeze({
   E_COLLECTION_OUTPUT: '组合返回的节点结构或数量超出处理范围。请检查组合及其操作。',
   E_COLLECTION_PROXIES: '订阅 YAML 中的 proxies 列表为空或含不完整条目。请修正对应来源。',
   E_COLLECTION_PROXY_PARSE: 'Sub-Store 未能解析全部节点。请在原生预览中核对被跳过的条目。',
-  E_COLLECTION_READ: 'Sub-Store 无法完成组合采集。请在 Sub-Store 中检查组合订阅及其来源，或稍后重试。若某个远程订阅偶发超时，可在其链接末尾加 #cacheKey=别名 启用乐观缓存，并在 Sub-Store「我的 → 缓存配置」调大资源缓存有效期。',
+  E_COLLECTION_READ: 'Sub-Store 无法读取组合订阅。请逐个预览订阅来源，确认链接有效且服务器可以访问，再重试。',
   E_COLLECTION_URI: '订阅中有 URI 无法完整解析。请在原生预览中核对协议及参数。',
   E_DEPENDENCY_CYCLE: '成员或前置引用形成循环。请断开其中一处引用，再重新检查。',
   E_DNS_OUTBOUND_REFERENCE: 'DNS 选择器引用了原模板或节点数据中的出站，但该出站在编排后缺失、歧义或受保护。请检查该 DNS 选择器的绑定。',
@@ -46,12 +46,12 @@ export const messages = Object.freeze({
   E_OVERLAY_NAME_INVALID: '输出文件名或平台覆写文件名无效。请使用字母、数字、点、横线或下划线（1–64 字符），且两者不能重名。',
   E_OVERLAY_ALIAS_LIMIT: '参考 YAML 的运行参数引用过多，超过安全解析上限。可简化这些字段的锚点和别名后再上传。',
   E_OVERLAY_OPENCLASH_DEPENDENCY: '主模板包含自定义监听器、隧道或脚本。请使用自定义平台差异来保留这些配置。',
-  E_OVERLAY_FORMAT: '平台覆写 YAML 格式无效或超限。请检查字段类型、缩进与端口范围（0–65535）。',
+  E_OVERLAY_FORMAT: '无法读取平台差异 YAML。请检查缩进、字段类型和文件大小。端口需在 0–65535 之间。',
   E_OVERLAY_FORBIDDEN_KEY: '安全护栏已拦截：平台覆写仅允许平台级参数，严禁修改 mode、proxies、proxy-groups、rules、proxy-providers 或 listeners。',
   E_OVERLAY_UNKNOWN_KEY: '平台覆写包含不受支持的顶层或指令字段。请仅保留标准 Mihomo 平台运行参数或 proxyflow-overlay 指令。',
-  E_GEN_FETCH_EXPIRED: '后台暂存的本次完整 YAML 已过期或服务已重启。请点击「生成正式订阅」复用热缓存重新获取。',
-  E_INSPECT_FETCH_EXPIRED: '后台暂存的本次节点刷新结果已过期或服务已重启。请点击「从缓存读取节点」重新同步。',
-  E_ENGINE_REPAIR_UNAVAILABLE: '暂未在 Sub-Store 服务端找到可自动恢复的引擎脚本备份。请前往「系统设置 → 版本与升级」重新部署或使用本地升级脚本恢复。',
+  E_GEN_FETCH_EXPIRED: '后台已无法提供本次生成的 YAML。可能是缓存已过期或服务已重启，请重新生成订阅。',
+  E_INSPECT_FETCH_EXPIRED: '本次刷新结果已过期，或后台服务已重启。请重新刷新订阅节点。',
+  E_ENGINE_REPAIR_UNAVAILABLE: '无法核对引擎脚本备份或操作顺序。请先在 Sub-Store 检查组合脚本、位置与参数，再尝试恢复。',
   E_FILE: '文件脚本收到了不完整的输入。请核对该文件的原生操作参数。',
   E_FILTER_CONDITION: '筛选条件未填完整或不支持。请核对条件类型、运算和取值。',
   E_FILTER_LIMIT: '筛选条件层数或数量超出范围。请精简条件组。',
@@ -98,21 +98,24 @@ export const messages = Object.freeze({
   E_NATIVE_DERIVED_MEMBERSHIP: '原生全量组会纳入链式线路。请在模板中明确指定成员，或移除该全量引用。',
   E_NO_ACCEPTED_NODES: '当前没有可生成的节点。请检查来源、全局筛选和节点用途。',
   E_NOT_FIXTURE: '当前节点不属于演练用数据。请使用合成来源或移除演练操作。',
-  E_NO_SNAPSHOT: '没有可读取的最近成功快照。请更新节点并生成订阅，或在 Sub-Store 预览订阅输出。',
+  E_NO_SNAPSHOT: '暂无上次成功生成的节点数据。请先刷新节点并生成订阅，或在 Sub-Store 预览主订阅文件。',
   E_NODE_FILE: '节点资源需要是含有效 proxies 列表的 Mihomo YAML。请检查来源文件。',
   E_NODE_STRUCTURE: '节点记录缺少协议、身份或准入字段。请重新导入该节点来源。',
-  E_ONLINE_BINDING: '无法验证活动生成入口。请核对工作台、订阅输出及同版脚本的绑定。',
-  E_ONLINE_CONFLICT: '服务器上的方案、模板或当前输入已变化。请私密保管导出的草稿，关闭其他编辑页并停止其他写入后重新连接。',
-  E_ONLINE_FILE: '绑定的文件不是有效的本地普通 Files。请核对文件名、类型和来源。',
-  E_ONLINE_NETWORK: '未收到完整的 Sub-Store 响应。请检查管理连接，再重试当前操作。',
-  E_ONLINE_READBACK: '已尝试写入，结果待核对。请关闭其他编辑页并停止其他写入，在 Sub-Store 核对活动方案再决定是否重试。',
+  E_ONLINE_BINDING: '无法确认生成订阅所用的文件。请检查工作台和主订阅文件是否匹配，脚本版本是否一致。',
+  E_ONLINE_CONFLICT: '服务器上的配置已变化，本页修改已保留。可先下载当前修改，再重新读取工作区。请勿同时在多台设备或多个窗口编辑同一工作区。',
+  E_ONLINE_FILE: '无法使用关联的文件。请在 Sub-Store 核对文件名，并确认它是来源为「本地」的普通文件。',
+  E_ONLINE_NETWORK: '与 Sub-Store 的连接中断。请检查网络和登录状态，再重试。',
+  E_ONLINE_READBACK: '暂时无法确认是否保存成功。请关闭其他编辑页并暂停其他写入工具。先在 Sub-Store 核对方案，再决定是否重试。',
   E_ONLINE_HTTP_404: '未找到对应的 Sub-Store 资源，请核对文件和组合名称。',
   E_SECRETS_UPGRADE: '请先更新工作台及组合中的 IPLens 或联合脚本，以支持加密密钥文件。',
-  E_ONLINE_HTTP_413: '服务端返回 HTTP 413，拒绝了写入请求。草稿仍在。请让部署维护者核对 Sub-Store 的 SUB_STORE_BODY_JSON_LIMIT 和代理请求体限制。',
+  E_ONLINE_HTTP_413: '上传内容过大，服务器拒绝了请求（HTTP 413）。请保留草稿，联系管理员检查 Sub-Store 的 SUB_STORE_BODY_JSON_LIMIT 和反向代理的上传限制。',
   E_ONLINE_RESPONSE: 'Sub-Store 返回了无法识别的管理响应。请核对访问入口和文件配置。',
   E_ONLINE_SIZE: 'Sub-Store 响应超过读取上限。请检查绑定文件和节点快照大小。',
+  E_SNAPSHOT_TOO_LARGE: '方案和模板已正常载入。节点检测详情过多，超出工作台单次读取范围；可减少检测来源后重新刷新节点。',
+  E_SNAPSHOT_NEWER: '节点数据比当前方案更新。请重新读取工作区，核对方案后再生成。',
+  E_ONLINE_SNAPSHOT_FORMAT: '工作台无法识别节点快照的格式。请检查工作台和核心脚本是否为配套版本，无需重置订阅。',
   E_ONLINE_SNAPSHOT_BINDING: '节点快照与当前工作区或方案不匹配。请核对快照及订阅输出入口。',
-  E_ONLINE_PROCESSING_INTERRUPTED: '网关等待超时或连接中断（如 Cloudflare 100 秒限制），Sub-Store 后台可能仍在继续检测并写入缓存。请勿重复点击生成，先使用「检查后台是否完成」核对进度。',
+  E_ONLINE_PROCESSING_INTERRUPTED: '请求超时或连接中断。Sub-Store 可能还在运行，请先点「立即刷新进度」，避免重复提交。',
   E_ONLINE_TIMEOUT: '等待 Sub-Store 响应超时。请检查连接，再重试当前操作。',
   E_ONLINE_INSPECT_BINDING: '独立节点刷新返回的数据与当前工作区不符。当前节点和成功快照均已保留。',
   E_ENGINE_CONFIG_FILE: '无法读取脚本指定的引擎配置。已停止处理，请核对文件名、JSON 和免测设置。',
@@ -150,6 +153,7 @@ export const messages = Object.freeze({
   E_INVALID_WORKSPACE_FILE_NAME: '派生工作区文件名超出 Sub-Store 允许格式（1–64 字符）。',
   E_INSTALL_FILE_EXISTS: 'Sub-Store 中已存在同名文件，已阻止全新安装以防误覆盖；升级既有工作区请改用 upgrade 命令。',
   E_LOCAL_DRAFT_FORMAT: '本机草稿格式无法读取。正式方案未受影响。',
+  E_LOCAL_DRAFT_TEMPLATE: '所选 YAML 与暂存时的模板不一致。请重新选择原文件，暂存记录已保留。',
   E_LOCAL_DRAFT_CONFLICT: '本机草稿保存时的工作区、方案或模板基线已变化。请先核对远程内容，草稿不会自动覆盖它。',
   E_LOCAL_DRAFT_PAIR: '当前模板候选尚未写入远程文件，不能与正式方案分开保存为可恢复草稿。请导出私密模板与方案恢复包。',
   E_LOCAL_DRAFT_POLICY: '草稿含有当前版本不支持的配置字段，未写入本机存储。',
@@ -160,7 +164,7 @@ export const messages = Object.freeze({
   E_PAIR_BACKUP_REQUIRED: '更新前请先下载私密恢复包，并确认已保存在安全位置。',
   E_TEMPLATE_PAIR_CONTRACT: '模板和方案不能按当前标准契约安全成对更新。请先完成模板迁移并修复编排问题。',
   E_TEMPLATE_GROUP_MAP_CONFLICT: '策略组迁移关系无效或重复。请为每个旧组选择唯一的新组，并核对新组、别名、自建组和旧引用是否重名。',
-  E_TEMPLATE_PAIR_UNKNOWN: '模板和方案的远程状态不确定。生成已保持失败关闭；请在 Sub-Store 核对文件并使用私密恢复包。',
+  E_TEMPLATE_PAIR_UNKNOWN: '暂时无法确认模板和方案是否全部保存。请先在 Sub-Store 核对两个文件，必要时使用私密恢复包。',
   E_POLICY_CONFLICT: '同一节点的人工设置同时指定加入和排除。请保留一种设置。',
   E_POLICY_INPUT: '配置方案为空、过大或格式不正确。请选择有效的方案 JSON。',
   E_POLICY_JSON: '无法读取配置方案 JSON。请检查括号、引号及文件格式。',
@@ -172,7 +176,7 @@ export const messages = Object.freeze({
   E_STANDARD_TEMPLATE_MEMBERS: '模板仍含组成员。请重新导入模板，将组成员写入配置方案。',
   E_STANDARD_DYNAMIC_FIELD: '标准模板仍含原生动态成员字段。请先在模板导入中处置该字段。',
   E_STANDARD_LEGACY_MATCH: '标准方案的自动条件应写入工作台规则。请重新设置该组的旧筛选条件。',
-  E_STANDARD_IMPORT_PENDING: '原模板的成员或来源尚未处置。请打开对应策略组并确认新成员设置。',
+  E_STANDARD_IMPORT_PENDING: '请到对应策略组添加成员、设置自动条件或核对原模板中未转换的内容。',
   E_STANDARD_FIXED_REFERENCE: '固定名称只可引用当前策略组或可用内置出站。请按节点身份加入物理节点。',
   E_STANDARD_EMPTY_CONFLICT: '方案的空组拒绝与模板的 empty-fallback 冲突。请在模板和方案中明确一种空组行为。',
   E_STANDARD_DNS_OUTBOUND: 'DNS 选择器引用了原模板或节点数据中的出站，但该出站在编排后缺失、歧义或受保护。请检查该 DNS 选择器的绑定。',
@@ -186,8 +190,8 @@ export const messages = Object.freeze({
   E_PROVIDER_WORKBENCH_BOUNDARY: '存在全局筛选、仅前置或仅落地限制时，Mihomo 动态 Provider 的运行时成员无法应用同样的保护。请将相关来源纳入 Sub-Store 组合，并在模板改用可核对的成员引用。',
   E_PROXY_PROVIDER: '策略组引用了不存在或格式错误的 Provider。请在 YAML 模板中核对 use。',
   E_PROXY_PROVIDERS_STRUCTURE: '节点 Provider 定义的结构无效。请核对 YAML 模板。',
-  E_QUALITY_EVIDENCE: '质量准入需要当前路径的有效证据。请检查受检来源和路径，免测节点继续按现有保护流程处理。',
-  E_QUALITY_PATH: '质量准入阻止生成。现有证据不能证明新的路径，请恢复已核验路径或按既有质量流程核验新路径，并保留免测保护。',
+  E_QUALITY_EVIDENCE: '当前线路缺少有效的 IP 检测结果。请核对订阅来源和线路后重新检测。免测规则仍然生效。',
+  E_QUALITY_PATH: '线路已变化，原检测结果不再适用。请恢复已检测的线路，或按原流程检测新线路后再生成。请保留免测设置。',
   E_REBIND_CONFLICT: '目标节点已有互斥的设置。请先在对应组或节点核对人工设置。',
   E_REBIND_GROUP: '请选择模板中可用的新策略组。已有托管设置的目标组需要先处理。',
   E_REBIND_REFERENCE: '当前方案已找不到旧节点的引用。请刷新配置检查。',
@@ -230,17 +234,23 @@ export const messages = Object.freeze({
   E_TEMPLATE_GROUP_BINDING: '工作台的组无法对应当前 YAML 模板。请恢复原模板或重新应用组设置。',
   E_TEMPLATE_INPUT: '无法读取 YAML 模板输入。请核对文件大小和内容。',
   E_TEMPLATE_OBJECT: 'YAML 的顶层必须是配置对象。请检查导入文件。',
+  E_TEMPLATE_SOURCES: '这份文件只有节点来源。请先在 Sub-Store 添加订阅并加入工作区组合，再刷新节点。当前模板未更改。',
+  E_TEMPLATE_NODES: '未找到策略组。纯节点 YAML 请在「节点管理 → 订阅来源」导入。远程 Provider 请在 Sub-Store 管理。',
+  E_TEMPLATE_RULES: '这是规则片段或规则集。请在当前模板中引用规则集，或合并规则后再预览。当前模板未更改。',
+  E_TEMPLATE_RUNTIME: '只找到了运行参数。请编辑当前模板，或在「订阅输出 → 多端分发」设置平台差异。',
+  E_TEMPLATE_POLICY: '这是 ProxyFlow 编排方案或备份文件，不是 YAML 模板。请在「系统设置」导入方案或恢复备份。当前模板未更改。',
+  E_TEMPLATE_POLICY_ONLINE: '这是 ProxyFlow 编排方案或备份文件，不是 YAML 模板。请在「订阅输出 → 备份与迁移」恢复编排方案。当前模板未更改。',
   E_TEMPLATE_STRUCTURE: 'YAML 模板缺少有效的 proxy-groups 或节点列表结构。请核对模板文件。',
   E_TEMPLATE_MODE_STRUCTURE: '模板的 mode 必须是文本值。请检查 YAML 字段类型。',
   E_TEMPLATE_TAG: 'YAML 含有未支持的自定义标签。请去除该标签或使用普通 Mihomo YAML。',
   E_TEMPLATE_YAML: '无法解析 YAML。请核对缩进、重复字段或文档数量。',
-  E_TEMPLATE_ALIAS_LIMIT: '模板的 YAML 别名展开超限。请提供较小或已展开的模板副本。',
+  E_TEMPLATE_ALIAS_LIMIT: 'YAML 引用展开超限，当前模板未更改。请简化重复引用。若只需 OpenClash 管理运行参数，可直接用「多端分发」。',
   E_TUNNEL_PROXY: '隧道引用了不存在或受保护的出站。请核对 YAML 模板。',
   E_TUNNELS_STRUCTURE: '隧道列表的结构无效。请核对 YAML 模板。',
   E_UNVERIFIED_ENTRY: '前置引用含内置出站、动态成员或无法核实的节点。请选用可核对的代理节点或固定成员组。',
   E_VALIDATION_MODE: '原生校验模式无效。请核对订阅输出文件的 validation 参数。',
   W_CHAIN_NODE_MISSING: '未设前置的旧节点暂时缺失。待节点重新出现后可再次核对。',
-  W_CHAIN_PATH_UNVERIFIED: '新路径或运行时前置无法沿用旧检测证据。普通准入可以生成，相关检测属性按未知处理。保留免测设置，并在需要证据时按来源的质量流程核对实际路径。',
+  W_CHAIN_PATH_UNVERIFIED: '线路已变化，或前置由客户端选择。原检测结果不再适用，相关属性显示为未知。普通模式仍可生成。请保留免测设置，按需检测实际线路。',
   W_DEFAULT_SELECTED_RUNTIME: '该组由 Mihomo 运行时计算，预览无法核对默认成员。请在客户端确认实际选择。',
   W_DEFAULT_SELECTED_MISSING: '默认成员不在该组最终成员中。Mihomo 1.19.34 会改用第一个可用成员；原模板值已保留。请恢复成员或更新 default-selected。',
   W_DNS_SELECTOR_UNVERIFIED: '该 DNS 选择器不是 ProxyFlow 可确认的节点或策略组。配置已保留；目标环境会按其接口或选择器语义处理。',
@@ -261,7 +271,7 @@ export const messages = Object.freeze({
   W_TARGET_MODE_UNVERIFIED: 'ProxyFlow 不识别此运行模式。配置已保留，兼容性及行为由目标客户端内核验证。',
   W_STANDARD_PROTECTED_GLOBAL: '按已声明的仅前置用途生成 GLOBAL，移除前置专用组与节点作为普通出口的选项。',
   W_SNAPSHOT_CACHE_WRITE: 'YAML 已生成，最近成功节点数据写入失败。请检查原生存储后重试。',
-  W_SNAPSHOT_NOT_ADVANCED: '最近成功节点数据未更新。输入变动、快照超限或生成起始时间相同及更早时会跳过。已有快照会保留。',
+  W_SNAPSHOT_NOT_ADVANCED: 'YAML 已生成，最近成功节点数据未更新。输入变动、快照超限或生成起始时间相同及更早时会跳过。已有快照会保留。',
   W_NODEFORM_EXCLUDE_ALL_CANCELLED: 'NodeForm 排除规则会删空全部节点，已自动取消本次排除并保留全部节点。',
   W_NODEFORM_EXCLUDED_REF: 'NodeForm 检测到存活节点引用了已被排除的节点，请检查链式前置设置。',
   W_NODEFORM_AMBIGUOUS_REF: 'NodeForm 检测到链式字段引用了重名节点，已保留原值以避免错绑。',
@@ -272,7 +282,7 @@ export const messages = Object.freeze({
   W_NODEFORM_MANUAL_KEY: 'NodeForm 人工映射使用了未知属性 Key，已忽略该项。',
   W_NODEFORM_UNKNOWN_KEY: 'NodeForm 收到未定义的参数 Key，已忽略该项。',
   I_EMPTY_GROUP_REJECT_FALLBACK: '策略组暂无成员。生成订阅时将使用 REJECT 拒绝连接，有成员后自动取消。',
-  I_EMPTY_FRONT_GROUP_REJECT_FALLBACK: '前置专用策略组暂无可用前置成员。生成订阅时将派生唯一 REJECT 拒绝新流量，有效前置恢复后自动取消。',
+  I_EMPTY_FRONT_GROUP_REJECT_FALLBACK: '前置组暂无可用成员。生成时本组只保留 REJECT，拒绝新连接。有可用成员后自动恢复。',
 });
 
 const severityName = { error: '需要处理', warning: '建议关注', info: '提示' };
@@ -309,6 +319,9 @@ export function userFailure(error, context) {
 }
 
 export function feedbackText(item) {
+  if (item.code === 'I_EMPTY_GROUP_REJECT_FALLBACK' && item.emptyReason === 'unconfigured') {
+    return '策略组尚未添加成员。生成时会用 REJECT 拒绝连接，添加成员后自动取消。';
+  }
   if (Object.hasOwn(messages, item.code)) return messages[item.code];
   const status = http.exec(item.code)?.[1];
   if (status === '403') {
@@ -323,7 +336,7 @@ export function feedbackText(item) {
     }
   }
   if (['401', '403'].includes(status)) return 'Sub-Store 或前置网关（如 Cloudflare Access / WAF）拒绝了请求（HTTP ' + status + '）。请刷新页面重新完成认证，或检查防火墙拦截规则。';
-  if (status === '404') return 'Sub-Store 找不到当前入口。请核对文件是否仍在及其唯一名称。';
+  if (status === '404') return 'Sub-Store 找不到对应文件。请检查文件是否存在、名称是否正确。';
   if (status) return 'Sub-Store 未完成请求。请检查相应原生文件和连接，再重试。';
   return item.severity === 'error' ? '这次操作未完成。请保存或导出当前草稿，再从对应入口重试。'
     : '收到尚无法解读的提示。可在技术详情确认提示代码。';
@@ -349,7 +362,17 @@ export function diagnosticHTML(items, data) {
       ? button('管理失效配置', 'open-stale', destination.key, 'ghost sm')
       : ['group', 'node', 'line'].includes(destination?.kind)
         ? button('查看' + (destination.kind === 'group' ? '策略组' : '节点'), 'open', destination.key, 'ghost sm')
-        : item.code === 'E_NO_SNAPSHOT' || item.code.startsWith('E_ONLINE_')
+        : item.code === 'E_TEMPLATE_NODES'
+          ? button('去导入订阅来源', 'node-sub', 'sources', 'ghost sm')
+        : item.code === 'E_TEMPLATE_RUNTIME' || item.code === 'E_TEMPLATE_ALIAS_LIMIT'
+          ? button('前往多端分发', 'output-tab', 'multi', 'ghost sm')
+        : item.code === 'E_TEMPLATE_POLICY_ONLINE'
+          ? button('前往备份与迁移', 'output-tab', 'backup', 'ghost sm')
+        : item.code === 'E_ONLINE_CONFLICT'
+          ? button('下载我的修改', 'export-conflict', '', 'sm') + button('重新读取', 'connect', '', 'ghost sm')
+        : item.code === 'E_SNAPSHOT_NEWER'
+          ? button('重新读取', 'connect', '', 'sm')
+        : item.code === 'E_NO_SNAPSHOT' || item.code === 'E_TEMPLATE_POLICY' || item.code.startsWith('E_ONLINE_')
           ? button('打开工作区设置', 'view', 'settings', 'ghost sm')
           : ['E_PROVIDER_WORKBENCH_BOUNDARY', 'E_RULE_TARGET', 'E_RULE_FALLBACK', 'E_TEMPLATE_STRUCTURE', 'E_STANDARD_DNS_OUTBOUND',
             'E_STANDARD_RULE_PROTECTION', 'E_STANDARD_NODE_PROVIDERS', 'E_STANDARD_TEMPLATE_NODES', 'W_STANDARD_RULE_FALLTHROUGH',
@@ -360,11 +383,14 @@ export function diagnosticHTML(items, data) {
     const baseCopy = item.code === 'E_ROLE_FRONT_MEMBER' && group && target?.kind === 'line' && !target.legacy
       ? `前置专用组「${safeField(group.name)}」不能包含链式线路「${safeField(targetName)}」。请在该组的实际成员中移除线路，或在「调整分配」中取消勾选该组。`
       : item.code === 'E_ROLE_GROUP_MEMBER' && group && targetName
-      ? `普通策略组「${safeField(group.name)}」直接引用了前置专用成员「${safeField(targetName)}」。普通出口不能直接引用前置专用节点或前置专用策略组，请移出该引用或调整用途。`
+      ? `普通策略组「${safeField(group.name)}」包含仅供前置使用的成员「${safeField(targetName)}」。请将该成员移出本组，或调整成员用途。`
       : feedbackText(item);
     const copy = item.operation === 'refresh-nodes'
       ? (item.code === 'E_COLLECTION_READ'
-        ? '无法获取订阅节点。请在 Sub-Store 中检查组合订阅及其来源，或稍后重试。若某远程订阅偶发超时，可在其链接末尾加 #cacheKey=别名 启用乐观缓存并调大资源缓存有效期。已保留当前节点和未保存的修改。'
+        ? '无法获取订阅节点。' + (detail
+          ? '请在 Sub-Store 单独预览出错来源「' + detail + '」，确认订阅有效且服务器能访问。'
+          : '请在 Sub-Store 中检查组合订阅及其来源，或稍后重试。') +
+          '本页已保留当前节点和未保存的修改。修复后直接点「刷新订阅节点」。'
         : `无法获取订阅节点。${baseCopy} 已保留当前节点和未保存的修改。`)
       : (item.context ? item.context + '未完成。' : '') + baseCopy;
     const end = copy.indexOf('。') + 1 || copy.length;

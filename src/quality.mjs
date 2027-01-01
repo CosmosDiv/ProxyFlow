@@ -214,7 +214,7 @@ export function readQuality(node, now, expectedPath) {
     riskScore: (legacy || token(raw.riskModel)) && Number.isFinite(measured.riskScore) &&
       measured.riskScore >= 0 && measured.riskScore <= 100 ? measured.riskScore : null,
   };
-  if (attributes.riskScore !== null && !legacy) attributes.riskModel = raw.riskModel;
+  if (fresh && !legacy && token(raw.riskModel) && (attributes.riskScore !== null || raw.iplens?.grade)) attributes.riskModel = raw.riskModel;
   for (const field of ['native', 'dualIsp']) {
     if (triStates.has(measured[field])) attributes[field] = measured[field];
   }
@@ -264,9 +264,11 @@ export function readQuality(node, now, expectedPath) {
   }
   const detection = { status };
   if (raw.simulated === true) detection.simulated = true;
-  if (status === 'failed' && typeof raw.errorReason === 'string' &&
-      ['timeout', 'connect', 'tls', 'dns', 'http', 'invalid_response', 'probe_failed'].includes(raw.errorReason)) {
-    detection.errorReason = raw.errorReason;
+  if (status === 'failed') {
+    const reasons = ['timeout', 'connect', 'tls', 'dns', 'http', 'invalid_response', 'probe_failed', 'deferred'];
+    for (const key of ['errorReason', 'ipv4Error', 'ipv6Error']) {
+      if (reasons.includes(raw[key])) detection[key] = raw[key];
+    }
   }
   if (supported && !legacy) {
     if (token(raw.provider)) detection.provider = raw.provider;

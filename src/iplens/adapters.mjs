@@ -245,7 +245,9 @@ export function normalizeIpokResponse(raw) {
   const usageRaw = typeof raw.usageType === 'string' ? raw.usageType.trim().toLowerCase() : '';
   const usageType = usageRaw === 'dual_isp' ? 'isp' : (usageRaw && usageRaw !== 'unknown' ? usageRaw : null);
   const ipType = ipTypeRaw && ipTypeRaw !== 'unknown' ? ipTypeRaw : null;
-  const scoreAvailable = raw.riskAssessment?.scoreAvailable === true;
+  const hasContributors = (Array.isArray(raw.riskBreakdown?.contributors) && raw.riskBreakdown.contributors.length > 0)
+    || (Array.isArray(raw.sources) && raw.sources.some(s => s?.ok && typeof s?.risk === 'number'));
+  const scoreAvailable = raw.riskAssessment?.scoreAvailable === true || hasContributors;
   const risk = scoreAvailable && typeof raw.risk === 'number' && Number.isFinite(raw.risk)
     ? Math.max(0, Math.min(100, Math.round(raw.risk)))
     : null;
@@ -268,6 +270,9 @@ export function normalizeIpokResponse(raw) {
     is_residential_proxy: signals.has('residential_proxy'),
     is_mobile: ipType === 'mobile' || usageRaw === 'mobile',
     is_spam: blListed >= 2,
+    is_abuse: signals.has('abuser') || signals.has('abuse'),
+    is_bot: signals.has('bot'),
+    is_attacker: signals.has('attacker'),
   };
 }
 
@@ -284,17 +289,22 @@ export function normalizeIpxalResponse(raw) {
   const typeMap = { isp: 'isp', mobile: 'mobile', hosting: 'hosting', business: 'business', edu: 'education', pseudo: 'hosting' };
   const ipType = typeMap[verdictRaw] ?? null;
 
+  const dnsblList = Array.isArray(raw.dnsbl?.list) ? raw.dnsbl.list : [];
+  const dnsblListed = dnsblList.filter(item => String(item?.status || '').toLowerCase() === 'listed').length;
+  const hasHealthEvidence = health.coverage?.low !== true
+    || (typeof health.coverage?.intel === 'number' && health.coverage.intel >= 1)
+    || (Array.isArray(health.items) && health.items.length >= 2)
+    || dnsblList.length > 0;
+
   // Normalize ipx.al health.score (0..ceiling, higher=healthier) relative to its type ceiling
   // so clean hosting IPs (ceiling=55, score=55, 0 deductions) normalize to risk=0 instead of 45.
   let risk = null;
-  if (health.coverage?.low !== true && typeof health.score === 'number' && Number.isFinite(health.score)) {
+  if (hasHealthEvidence && typeof health.score === 'number' && Number.isFinite(health.score)) {
     const ceiling = typeof health.ceiling === 'number' && health.ceiling > 0 ? health.ceiling : 100;
     const deduction = Math.max(0, ceiling - health.score);
     risk = Math.max(0, Math.min(100, Math.round((deduction / ceiling) * 100)));
   }
 
-  const dnsblList = Array.isArray(raw.dnsbl?.list) ? raw.dnsbl.list : [];
-  const dnsblListed = dnsblList.filter(item => String(item?.status || '').toLowerCase() === 'listed').length;
   // ipdb.vpn.cat === 2 is privacy relay (e.g. Apple iCloud Private Relay) — do not mark as VPN risk!
   const isVpn = Boolean(ipdb.vpn && ipdb.vpn.cat !== 2);
   const isPseudo = verdictRaw === 'pseudo' || typ.pseudoResi === true;
@@ -307,18 +317,43 @@ export function normalizeIpxalResponse(raw) {
     org: typeof raw.org === 'string' ? raw.org : null,
     ipType,
     risk,
+    is_proxy: Boolean(ipdb.corp_proxy),
     is_hosting: Boolean(ipdb.datacenter) || verdictRaw === 'hosting' || isPseudo,
     is_vpn: isVpn,
     is_tor: Boolean(ipdb.tor_relay),
-    is_crawler: Boolean(ipdb.crawler),
+    is_crawler: Boolean(ipdb.crawler || ipdb.scanner),
     is_attacker: Boolean(ipdb.honeypot),
     is_residential_proxy: isPseudo,
     is_spam: dnsblListed >= 2,
   };
 }
 
-export function httpCircuitReason(status) {
+export function httpCircuitReason(status, channel, body) {
+  if (status === 200 && channel === 'ipqs_api' && /insufficient credits/i.test(body)) {
+    try {
+      const data = JSON.parse(body);
+      if (data?.success === false && /insufficient credits/i.test(data.message)) return 'CREDITS_EXHAUSTED';
+    } catch { /* The adapter handles malformed JSON. */ }
+  }
   return status === 429 ? 'RATE_LIMIT' : status === 401 ? 'INVALID_KEY' : null;
+}
+
+export function createSubStoreTransport($) {
+  return async req => {
+    const method = String(req.method || 'GET').toLowerCase();
+    const opt = {
+      url: req.url,
+      headers: req.headers || {},
+      timeout: req.timeoutMs || 10000,
+      ...(req.proxy ? { proxy: req.proxy } : {}),
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    };
+    const r = await $.http[method](opt);
+    return {
+      status: Number(r?.statusCode ?? r?.status ?? r?.response?.statusCode ?? 0),
+      body: String(r?.body ?? ''),
+    };
+  };
 }
 
 export async function fetchChannelJson({
@@ -354,7 +389,7 @@ export async function fetchChannelJson({
       timeoutMs,
     });
     const status = Number(res?.status ?? res?.statusCode ?? 0);
-    const code = httpCircuitReason(status);
+    const code = httpCircuitReason(status, channelKey, res?.body);
     if (code) throw Object.assign(new Error(code), { safeCode: code, http: status });
     if ([402, 403, 451].includes(status)) {
       throw Object.assign(new Error('ACCESS_DENIED'), { safeCode: 'ACCESS_DENIED', http: status });
@@ -386,10 +421,18 @@ export async function fetchChannelJson({
       return { http: res.status, data: parseIpwhoisHtmlResponse(res.body, decode64) };
     }
     if (channelKey === 'ipok_web') {
+      const headers = { Accept: 'application/json', 'User-Agent': 'ProxyFlow-IPLens/2.3' };
+      // When querying through the node's own proxy, IPOK's self-IP route is exempt from
+      // the third-party daily lookup quota; fall back to ?ip= only on dual-stack family mismatch.
+      if (useProxy) {
+        const selfRes = await sendRaw({ url: 'https://ipok.io/api/ip', method: 'GET', headers }, true);
+        const selfData = normalizeIpokResponse(parseJsonBody(selfRes.body));
+        if (canonicalIP(selfData.ip) === canonicalIP(ip)) return { http: selfRes.status, data: selfData };
+      }
       const res = await sendRaw({
         url: withQuery('https://ipok.io/api/ip', { ip }),
         method: 'GET',
-        headers: { Accept: 'application/json', 'User-Agent': 'ProxyFlow-IPLens/2.3' },
+        headers,
       }, useProxy);
       return { http: res.status, data: normalizeIpokResponse(parseJsonBody(res.body)) };
     }

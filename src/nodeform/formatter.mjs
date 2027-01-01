@@ -1,6 +1,7 @@
 // NodeForm Pure Display Formatter, Smart Tail Cleanup, Disambiguation & Reference Synchronizer
 import {
   CAPABILITY_TAG_ORDER,
+  REGION_ALPHA2_TO_CANONICAL,
   NETWORK_TAG_ORDER,
   ROUTE_TAG_ORDER,
   displayTag,
@@ -22,9 +23,10 @@ function orderedUnion(order, ...lists) {
 }
 
 export function resolveDisplayRegion(declaredRegion, measuredInfo, regionSource) {
-  const measuredCountry = measuredInfo?.consensusCountry || measuredInfo?.country || '';
+  const code = measuredInfo?.consensusCountry || measuredInfo?.country || '';
+  const measuredCountry = REGION_ALPHA2_TO_CANONICAL[code] ?? code;
   if (regionSource === 'measured-consensus' && measuredInfo?.consensusCountry) {
-    return { region: measuredInfo.consensusCountry, origin: 'measured-consensus' };
+    return { region: measuredCountry, origin: 'measured-consensus' };
   }
   if (regionSource === 'measured-consensus' && measuredInfo?.historyCountry &&
       (!declaredRegion || declaredRegion === 'UnknownRegion')) {

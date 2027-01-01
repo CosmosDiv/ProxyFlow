@@ -161,7 +161,7 @@ function validateDirective(directive) {
   if (directive === undefined || directive === null) return;
   if (!isRecord(directive)) throw new Error('E_OVERLAY_FORMAT');
   for (const key of Object.keys(directive)) {
-    if (!['convert-url-test-to-smart', 'smart-options', 'runtime-owner'].includes(key)) {
+    if (!['convert-url-test-to-smart', 'smart-options', 'smart-groups', 'runtime-owner'].includes(key)) {
       throw new Error('E_OVERLAY_UNKNOWN_KEY');
     }
   }
@@ -170,6 +170,12 @@ function validateDirective(directive) {
     throw new Error('E_OVERLAY_FORMAT');
   }
   if (Object.hasOwn(directive, 'runtime-owner') && directive['runtime-owner'] !== 'openclash') {
+    throw new Error('E_OVERLAY_FORMAT');
+  }
+  const names = directive['smart-groups'];
+  if (names !== undefined && (directive['convert-url-test-to-smart'] !== true ||
+      directive['runtime-owner'] || !Array.isArray(names) || !names.length ||
+      names.some(name => typeof name !== 'string' || !name.trim()) || new Set(names).size !== names.length)) {
     throw new Error('E_OVERLAY_FORMAT');
   }
   const opts = directive['smart-options'];
@@ -310,9 +316,10 @@ export function applyPlatformOverlay(compiledConfig, overlayInput) {
   }
 
   if (directive?.['convert-url-test-to-smart'] === true && Array.isArray(result['proxy-groups'])) {
+    const selected = directive['smart-groups'] ? new Set(directive['smart-groups']) : null;
     const smartOpts = isRecord(directive['smart-options']) ? directive['smart-options'] : {};
     result['proxy-groups'] = result['proxy-groups'].map(group => {
-      if (!isRecord(group) || group.type !== 'url-test') return group;
+      if (!isRecord(group) || group.type !== 'url-test' || (selected && !selected.has(group.name))) return group;
       const next = { ...group, type: 'smart' };
       delete next.tolerance;
       for (const [optKey, optVal] of Object.entries(smartOpts)) {
@@ -462,7 +469,7 @@ export function extractPlatformOverlay(baseTemplate, referenceInput) {
     }
   }
 
-  // Detect `url-test -> smart` conversion across matching proxy-group names (or overall smart usage).
+  // A partial or unrelated reference must never opt all groups into Smart.
   let smartConvertedCount = 0;
   let smartOptions = {};
   if (Array.isArray(baseTemplate['proxy-groups']) && Array.isArray(refDoc['proxy-groups'])) {
@@ -471,15 +478,12 @@ export function extractPlatformOverlay(baseTemplate, referenceInput) {
         .filter(g => isRecord(g) && typeof g.name === 'string')
         .map(g => [g.name, g.type]),
     );
-    const smartGroups = refDoc['proxy-groups'].filter(g => isRecord(g) && g.type === 'smart');
-    for (const g of smartGroups) {
-      if (typeof g.name === 'string' && baseTypeByName.get(g.name) === 'url-test') {
-        smartConvertedCount++;
-      }
-    }
-    const baseHasUrlTest = baseTemplate['proxy-groups'].some(g => isRecord(g) && g.type === 'url-test');
-    if (smartConvertedCount > 0 || (smartGroups.length > 0 && baseHasUrlTest && !refDoc['proxy-groups'].some(g => isRecord(g) && g.type === 'url-test'))) {
-      const sample = smartGroups[0];
+    const matches = new Map(refDoc['proxy-groups']
+      .filter(g => isRecord(g) && g.type === 'smart' && baseTypeByName.get(g.name) === 'url-test')
+      .map(g => [g.name, g]));
+    smartConvertedCount = matches.size;
+    if (smartConvertedCount) {
+      const sample = matches.values().next().value;
       const opts = {};
       if (typeof sample.uselightgbm === 'boolean') opts.uselightgbm = sample.uselightgbm;
       if (typeof sample.collectdata === 'boolean') opts.collectdata = sample.collectdata;
@@ -489,6 +493,7 @@ export function extractPlatformOverlay(baseTemplate, referenceInput) {
       smartOptions = opts;
       overlay[OVERLAY_DIRECTIVE_KEY] = {
         'convert-url-test-to-smart': true,
+        'smart-groups': [...matches.keys()],
         ...(Object.keys(opts).length ? { 'smart-options': opts } : {}),
       };
     }

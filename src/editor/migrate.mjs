@@ -35,7 +35,7 @@ export function planGroupMigration(group, { template, snapshot, policy }) {
   return { group: updated, setting };
 }
 
-export function standardDynamic(group, knownScope) {
+export function standardDynamic(group, knownScope, hasNodes = true) {
   const flags = ['include-all', 'include-all-proxies', 'include-all-providers'];
   const filters = ['filter', 'exclude-filter', 'exclude-type'];
   if (flags.some(key => Object.hasOwn(group, key) && typeof group[key] !== 'boolean') ||
@@ -48,10 +48,15 @@ export function standardDynamic(group, knownScope) {
   if (group['exclude-type'] || group['exclude-filter']) return { reason: '原排除条件需要完整重配。' };
   const terms = group.filter ? filterTerms(group.filter) : null;
   if (group.filter && !terms) return { reason: '名称表达式超出已验证的字面量范围。' };
-  if (group.type !== 'select' || group.proxies?.length || !(group['include-all'] || group['include-all-proxies'])) {
+  const directFirst = !group.filter && group.proxies?.length === 1 && group.proxies[0] === 'DIRECT';
+  if (group.type !== 'select' || (group.proxies?.length && !directFirst) || !(group['include-all'] || group['include-all-proxies'])) {
     return { reason: '原类型、显式成员与自动候选的组合需要重新配置。' };
   }
   if (!knownScope) return { reason: '无法核实原来的完整候选范围。' };
-  if (group['empty-fallback'] !== 'REJECT') return { reason: '原空组没有明确的 REJECT 回退，需要确认新的空组行为。' };
+  if (group.filter && !hasNodes) return { reason: '当前尚未获取节点，名称筛选需刷新节点后核对。' };
+  // A fixed DIRECT member keeps the group nonempty even when there are no eligible nodes.
+  if (group['empty-fallback'] !== 'REJECT' && !(directFirst && group['empty-fallback'] === undefined)) {
+    return { reason: '原空组没有明确的 REJECT 回退，需要确认新的空组行为。' };
+  }
   return { rule: terms ? { field: 'name', op: 'regex', values: terms } : { op: 'and', items: [] } };
 }

@@ -1,0 +1,112 @@
+# 666OS/YYDS Mini 中文版 v2.0.6 by YYDS666 · GPL-3.0 · 见 YYDS-LICENSE.txt
+# https://github.com/666OS/YYDS/blob/main/mihomo/config/cn/Mini_cn.yaml
+# ProxyFlow 2026-12-28 适配。由工作区编排节点，省略共享凭据，规则集直接使用原始文件地址。
+mode: rule
+port: 7890
+socks-port: 7891
+redir-port: 7892
+mixed-port: 7893
+tproxy-port: 7895
+ipv6: false
+allow-lan: false
+unified-delay: true
+tcp-concurrent: true
+log-level: silent
+bind-address: '*'
+find-process-mode: always
+keep-alive-interval: 15
+keep-alive-idle: 600
+experimental:
+  quic-go-disable-gso: true
+# 本机管理面板不设密钥，请勿直接将控制器开放到外网。
+external-ui-url: https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip
+external-ui-name: zashboard
+external-ui: ui
+external-controller: 127.0.0.1:9090
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+sniffer:
+  enable: true
+  sniff:
+    HTTP: {ports: [80, 8080-8880], override-destination: true}
+    TLS: {ports: [443, 8443]}
+    QUIC: {ports: [443, 8443]}
+  skip-domain: ["Mijia Cloud", "+.push.apple.com"]
+
+tun:
+  enable: false
+  stack: mixed
+  dns-hijack: ["any:53", "tcp://any:53"]
+  auto-route: true
+  auto-redirect: true
+  auto-detect-interface: true
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  default-nameserver: [119.29.29.29, 180.184.1.1, 223.5.5.5]
+  nameserver: [https://dns.alidns.com/dns-query, https://doh.pub/dns-query]
+  fake-ip-filter: ["+.lan", "*.local", "+.gstatic.com", "+.miwifi.com", "+.market.xiaomi.com", "+.push.apple.com"]
+
+proxy-groups:
+  - name: 国外流量
+    type: select
+    empty-fallback: REJECT
+    icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Global.png
+  - name: 国内流量
+    type: select
+    icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/China.png
+  - name: 漏网之鱼
+    type: select
+    empty-fallback: REJECT
+    icon: https://github.com/Koolson/Qure/raw/master/IconSet/Color/Final.png
+
+rules:
+  - RULE-SET,Private,DIRECT
+  - RULE-SET,PrivateIP,DIRECT,no-resolve
+  - RULE-SET,Proxy,国外流量
+  - RULE-SET,ProxyIP,国外流量,no-resolve
+  - RULE-SET,China,国内流量
+  - RULE-SET,ChinaIP,国内流量,no-resolve
+  - MATCH,漏网之鱼
+rule-providers:
+  Private:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/domain/Private.mrs
+  Proxy:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/domain/Proxy.mrs
+  China:
+    type: http
+    behavior: domain
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/domain/China.mrs
+  PrivateIP:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/ip/Private.mrs
+  ProxyIP:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/ip/Proxy.mrs
+  ChinaIP:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    interval: 86400
+    url: https://raw.githubusercontent.com/666OS/rules/release/mihomo/ip/China.mrs

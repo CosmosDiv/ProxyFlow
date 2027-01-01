@@ -53,6 +53,18 @@ export function workspaceChanges(before, after, left, right) {
     }));
     for (const [key, item] of current) if (!previous.has(key)) add('join', item, 'member', subject);
     for (const [key, item] of previous) if (!current.has(key)) add('leave', item, 'member', subject);
+    const oldInc = new Set(before.policy.groups?.[old?.name ?? group.name]?.include ?? before.policy.groups?.[old?.name ?? group.name]?.members ?? []);
+    const newInc = new Set(after.policy.groups?.[group.name]?.include ?? after.policy.groups?.[group.name]?.members ?? []);
+    for (const id of newInc) {
+      if (oldInc.has(id) || current.has(id)) continue;
+      const line = right.lines?.find(l => l.id === id && l.paused);
+      if (line) add('join', entity('line', resourceName(line), line.key), 'member', subject);
+    }
+    for (const id of oldInc) {
+      if (newInc.has(id) || previous.has(id)) continue;
+      const line = (left.lines ?? right.lines)?.find(l => l.id === id && l.paused);
+      if (line) add('leave', entity('line', resourceName(line), line.key), 'member', subject);
+    }
     if (old && previous.size === current.size && [...previous.keys()].every(key => current.has(key)) &&
         (differ([...previous.keys()], [...current.keys()]) || old.membership?.autoOrder !== group.membership?.autoOrder ||
           differ(old.membership?.pinned ?? [], group.membership?.pinned ?? []))) {

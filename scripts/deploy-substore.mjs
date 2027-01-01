@@ -28,6 +28,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { planCodeRollback } from '../src/rollback.mjs';
+import { initialWorkspace } from '../src/install/initial.mjs';
 import { hasValidProcessOperatorIds } from '../src/engine-operator.mjs';
 import {
   ENGINE_SCRIPT_FILES,
@@ -87,8 +89,8 @@ function printHelp() {
 
 其他选项:
   --profile <id>          install 必选：工作区 profileId（如 my-proxy）
-  --template <path>       install 可选：初始 YAML 模板路径（默认 examples/standard-base.yaml）
-  --policy <path>         install 可选：初始 Policy JSON 路径（默认 examples/standard-policy.json）
+  --template <path>       install 可选：初始 YAML 模板路径（均省略时使用 YYDS Mini 适配模板）
+  --policy <path>         install 可选：配套 Policy JSON 路径（仅指定其中一项时另一项沿用 examples/standard-*）
   --backup-dir <dir>      备份输出目录（默认 ~/.local/state/proxyflow-upgrades）
   --backup <path>         rollback 必选：备份 JSON 文件路径
   --dry-run               预演模式：完成拉取、SHA-256 校验与计划输出，但不向 Sub-Store 写入任何变更
@@ -160,32 +162,28 @@ export function createSubStoreClient({ baseUrl, timeoutMs = 30000, fetchFn = fet
 
   async function req(apiPath, { method = 'GET', body, expectJson = true } = {}) {
     const url = `${cleanBase}${apiPath}`;
-    let res;
+    // Never echo an upstream body, query, or user-provided file name.
+    const endpoint = method + ' ' + apiPath.split(/[/?]/)[2];
+    let res, text;
     try {
       res = await fetchWithTimeout(url, {
         method,
         headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
         ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
       }, timeoutMs, fetchFn);
+      if (res.ok) text = await res.text();
     } catch (err) {
-      throw new Error(`E_SUBSTORE_NETWORK (${method} ${apiPath} @ ${safeOrigin}): ${err?.name === 'AbortError' ? 'timeout' : 'network error'}`);
+      throw new Error(`E_SUBSTORE_NETWORK (${endpoint}): ${err?.name === 'AbortError' ? 'timeout' : 'network error'}`);
     }
-    const text = await res.text();
     if (!res.ok) {
-      let detail = '';
-      try {
-        const parsed = JSON.parse(text);
-        detail = parsed?.error?.code || parsed?.error?.message || parsed?.message || '';
-      } catch {
-        detail = text.slice(0, 160).replace(/\s+/g, ' ').trim();
-      }
-      throw new Error(`E_SUBSTORE_HTTP_${res.status} (${method} ${apiPath}): ${detail || 'request failed'}`);
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`E_SUBSTORE_HTTP_${res.status} (${endpoint})`);
     }
     if (!expectJson) return { status: res.status, text, headers: res.headers };
     try {
       return { status: res.status, json: JSON.parse(text), text, headers: res.headers };
     } catch {
-      throw new Error(`E_SUBSTORE_JSON (${method} ${apiPath}): invalid JSON response`);
+      throw new Error(`E_SUBSTORE_JSON (${endpoint}): invalid JSON response`);
     }
   }
 
@@ -193,7 +191,8 @@ export function createSubStoreClient({ baseUrl, timeoutMs = 30000, fetchFn = fet
     safeOrigin,
     async listFiles() {
       const { json } = await req('/api/files');
-      return Array.isArray(json?.data) ? json.data : [];
+      if (!Array.isArray(json?.data)) throw new Error('E_SUBSTORE_JSON: invalid file listing');
+      return json.data;
     },
     async listCollections() {
       const { json } = await req('/api/collections');
@@ -680,18 +679,19 @@ export async function executeInstall({
   prefix,
   profileId,
   collectionName,
-  templatePath = join(REPO_ROOT, 'examples/standard-base.yaml'),
-  policyPath = join(REPO_ROOT, 'examples/standard-policy.json'),
+  templatePath,
+  policyPath,
   engineMode = 'script',
   engineScript = 'pipeline',
   engineUrl = '',
   dryRun = false,
 } = {}) {
+  const defaults = !templatePath && !policyPath ? await initialWorkspace() : null;
   const [allFiles, allCollections, rawTemplate, rawPolicy] = await Promise.all([
     client.listFiles(),
     client.listCollections(),
-    readFile(resolve(templatePath), 'utf8'),
-    readFile(resolve(policyPath), 'utf8'),
+    defaults?.templateContent ?? readFile(resolve(templatePath ?? join(REPO_ROOT, 'examples/standard-base.yaml')), 'utf8'),
+    defaults?.policyContent ?? readFile(resolve(policyPath ?? join(REPO_ROOT, 'examples/standard-policy.json')), 'utf8'),
   ]);
 
   let policyContent = rawPolicy;
@@ -931,23 +931,26 @@ export async function executeRollback({ client, backupPath }) {
       !Array.isArray(rec.extraOutputs?.[extra.name]?.process) || !rec.extraOutputs[extra.name].process.length)) {
     throw new Error('E_BACKUP_INCOMPLETE: 旧备份缺少附属输出入口，未执行回滚');
   }
-  const steps = [];
-  if (rec.core && ws.core) steps.push(['core', ws.core, { content: rec.core.content }]);
-  if (rec.output && ws.output) steps.push(['output', ws.output, { process: rec.output.process }]);
-  if (rec.snapshot && ws.snapshot) steps.push(['snapshot', ws.snapshot, { process: rec.snapshot.process }]);
-  for (const { name } of extras) steps.push(['extra-output', name, { process: rec.extraOutputs[name].process }]);
-  if (rec.workbench && ws.workbench) {
-    steps.push(['workbench', ws.workbench, { content: rec.workbench.content, process: rec.workbench.process }]);
+  const steps = await planCodeRollback({ ...ws, extraOutputs: extras.map(extra => extra.name) },
+    rec, await client.listFiles(), (kind, name) => readStep(client, { kind, name }));
+  const attempted = [];
+  let probes;
+  try {
+    for (const step of steps) {
+      const fields = Object.fromEntries(Object.keys(step.payload).map(key => [key, step.before[key]]));
+      if (!matchesPayload(await readStep(client, step), fields)) throw new Error('E_ROLLBACK_CONFLICT');
+      if (!matchesPayload(step.before, step.payload)) {
+        attempted.push(step);
+        await restoreStep(client, step);
+      }
+      restored.push({ role: step.role, name: step.name });
+    }
+    probes = await verifyWorkspaceLiveProbes(client, { workbench: { name: ws.workbench }, snapshot: { name: ws.snapshot } },
+      { allowNoSnapshot: true });
+  } catch (err) {
+    const failed = await rollbackSteps(client, attempted);
+    throw new Error(`E_ROLLBACK_FAILED (${err.message}); auto-restore=${failed.length ? failed.join(', ') : 'OK'}`);
   }
-  if (rec.collection && ws.collection) steps.push(['collection', ws.collection, { process: rec.collection.process }]);
-  for (const [role, name, payload] of steps) {
-    await restoreStep(client, { kind: role === 'collection' ? 'collection' : 'file', name, payload });
-    restored.push({ role, name });
-  }
-
-  const probes = ws.workbench && ws.snapshot
-    ? await verifyWorkspaceLiveProbes(client, { workbench: { name: ws.workbench }, snapshot: { name: ws.snapshot } }, { allowNoSnapshot: true })
-    : null;
 
   return {
     ok: true,

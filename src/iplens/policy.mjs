@@ -1,7 +1,7 @@
-// IPLens v2.1 Pure Full-Profile Builder, Weighted Two-Component Risk Model & 4-Tier Policy Engine
+// IPLens v3: reputation grades use evidence groups. Numeric scores are separate.
 // Preserves ALL normalized multi-source evidence in a canonical IPProfile (zero field discard).
 // Supports 3 built-in policy tiers (tag-only / balanced / strict) + 4th fully customizable tier (custom).
-import { IPLENS_VERSION, parseIPLensConfig } from './schema.mjs';
+import { IPLENS_VERSION, RISK_MODEL, parseIPLensConfig } from './schema.mjs';
 
 const unique = values => [...new Set((values || []).filter(Boolean))];
 const clamp100 = n => Math.max(0, Math.min(100, Math.round(n)));
@@ -9,7 +9,7 @@ const clamp100 = n => Math.max(0, Math.min(100, Math.round(n)));
 const FACTOR_TO_RISK_CATEGORY = Object.freeze({
   tor: ['tor', 'tor_exit', 'active_tor'],
   abuse: ['abuse', 'recent_abuse', 'external_blacklist', 'blacklist_ipsum', 'compromised'],
-  spam: ['spambot', 'blacklist_drop'],
+  spam: ['spam', 'spambot', 'blacklist_drop'],
   bot: ['bot', 'operamini_bot', 'semrush_bot'],
   attacker: ['attacker'],
   threat: ['threat'],
@@ -34,20 +34,9 @@ const SOURCE_WEIGHTS = Object.freeze({
   abuseipdb_api: 1.1,
   proxycheck_api: 1.1,
   dbip_web: 0.9,
-  iphub_api: 0.8,
-  // ipapi.is abuser_score measures subnet/ASN-wide abuse proportion (not single-IP telemetry)
-  ipapi_api: 0.75,
   // Free keyless Web APIs (IPOK is a meta-aggregator; ipx.al uses ceiling-normalized health score + open ipdb)
   ipok_web: 0.75,
   ipxal_web: 0.85,
-});
-
-const IPAPI_LABEL_SCORE = Object.freeze({
-  'very low': 5,
-  low: 15,
-  elevated: 50,
-  high: 78,
-  'very high': 92,
 });
 
 const SOURCE_SHORT = Object.freeze({
@@ -110,17 +99,12 @@ function classifySourceRatings(view, thresholds) {
   const abScore = readFirstScore(scores, 'abuseipdb_api', 'abuse_confidence');
   if (typeof abScore === 'number' && Number.isFinite(abScore)) {
     const abWhitelisted = view?.indicators?.['abuseipdb_api.whitelisted']?.[0]?.value === true;
-    const abReports = view?.indicators?.['abuseipdb_api.report_exists']?.[0]?.value;
     const abReporters = view?.indicators?.['abuseipdb_api.reporter_count']?.[0]?.value;
     if (abWhitelisted) {
       results.push({ source: 'abuseipdb_api', weight: SOURCE_WEIGHTS.abuseipdb_api, level: 'Clean', score: 0, reason: 'AB:Whitelisted' });
-    } else if (abScore >= thresholds.abuseipdbRisk &&
-        Number.isSafeInteger(abReports) && abReports < 3 &&
-        Number.isSafeInteger(abReporters) && abReporters < 2) {
-      const capped = Math.min(clamp100(abScore), 30);
-      results.push({ source: 'abuseipdb_api', weight: SOURCE_WEIGHTS.abuseipdb_api, level: 'Caution', score: capped, reason: `AB:LowReports(${capped})` });
     } else {
-      const level = abScore >= thresholds.abuseipdbRisk ? 'Risk' : 'Clean';
+      const risk = abScore >= thresholds.abuseipdbRisk || (abScore >= 50 && Number.isSafeInteger(abReporters) && abReporters >= 3);
+      const level = risk ? 'Risk' : abScore >= 25 ? 'Caution' : 'Clean';
       results.push({ source: 'abuseipdb_api', weight: SOURCE_WEIGHTS.abuseipdb_api, level, score: clamp100(abScore), reason: `AB:${clamp100(abScore)}` });
     }
   }
@@ -132,23 +116,8 @@ function classifySourceRatings(view, thresholds) {
   }
 
   const pcScore = readFirstScore(scores, 'proxycheck_api', 'risk');
-  if (typeof pcScore === 'number' && Number.isFinite(pcScore)) {
-    const level = pcScore >= thresholds.proxycheckRisk ? 'Risk' : pcScore >= thresholds.proxycheckCaution ? 'Caution' : 'Clean';
-    results.push({ source: 'proxycheck_api', weight: SOURCE_WEIGHTS.proxycheck_api, level, score: clamp100(pcScore), reason: `PC:${clamp100(pcScore)}` });
-  }
-
-  const iaObj = readFirstScore(scores, 'ipapi_api', 'company_abuse') ?? readFirstScore(scores, 'ipapi_api', 'asn_abuse');
-  if (iaObj && typeof iaObj === 'object' && typeof iaObj.label === 'string') {
-    const lbl = iaObj.label.trim().toLowerCase();
-    // Calibrate ipapi.is ASN/company abuser_score by its official qualitative band (ratio is subnet %, e.g. 0.025 = High!)
-    const numeric = IPAPI_LABEL_SCORE[lbl] ?? (typeof iaObj.ratio === 'number' ? clamp100(iaObj.ratio * 1000) : 25);
-    if (lbl === 'very low' || lbl === 'low') {
-      results.push({ source: 'ipapi_api', weight: SOURCE_WEIGHTS.ipapi_api, level: 'Clean', score: numeric, reason: `IA:${iaObj.label}` });
-    } else if (lbl === 'elevated') {
-      results.push({ source: 'ipapi_api', weight: SOURCE_WEIGHTS.ipapi_api, level: 'Caution', score: numeric, reason: 'IA:Elevated' });
-    } else if (lbl === 'high' || lbl === 'very high') {
-      results.push({ source: 'ipapi_api', weight: SOURCE_WEIGHTS.ipapi_api, level: 'Risk', score: numeric, reason: `IA:${iaObj.label.replace(/\s+/g, '')}` });
-    }
+  if (Number.isFinite(pcScore) && pcScore >= thresholds.proxycheckRisk) {
+    results.push({ source: 'proxycheck_api', weight: SOURCE_WEIGHTS.proxycheck_api, level: 'Risk', score: clamp100(pcScore), reason: `PC:${clamp100(pcScore)}` });
   }
 
   const dbLevel = readFirstScore(scores, 'dbip_web', 'threat_level');
@@ -159,18 +128,10 @@ function classifySourceRatings(view, thresholds) {
     else if (low === 'high') results.push({ source: 'dbip_web', weight: SOURCE_WEIGHTS.dbip_web, level: 'Risk', score: 90, reason: 'DB:High' });
   }
 
-  const ihBlock = readFirstScore(scores, 'iphub_api', 'block');
-  if (typeof ihBlock === 'number') {
-    if (ihBlock === 0) results.push({ source: 'iphub_api', weight: SOURCE_WEIGHTS.iphub_api, level: 'Clean', score: 5, reason: 'IH:Block0' });
-    else if (ihBlock === 1 || ihBlock === 2) {
-      results.push({ source: 'iphub_api', weight: SOURCE_WEIGHTS.iphub_api, level: 'Caution', score: 45, reason: `IH:Block${ihBlock}` });
-    }
-  }
-
   const okScore = readFirstScore(scores, 'ipok_web', 'risk');
   if (typeof okScore === 'number' && Number.isFinite(okScore)) {
     const sc = clamp100(okScore);
-    const level = sc >= 70 ? 'Risk' : sc >= 35 ? 'Caution' : 'Clean';
+    const level = sc >= 70 ? 'Risk' : sc >= 50 ? 'Caution' : 'Clean';
     results.push({ source: 'ipok_web', weight: SOURCE_WEIGHTS.ipok_web, level, score: sc, reason: `OK:${sc}` });
   }
 
@@ -210,7 +171,7 @@ function collectAllSignals(view) {
     }
   }
 
-  // VirusTotal malicious engine hit (>=2) or AlienVault OTX multi-pulse (>=3) -> threat signal
+  // VirusTotal malicious engine hit (>=3) or AlienVault OTX multi-pulse (>=3) -> threat signal
   const pushThreatSource = (rawSrc, label) => {
     if (!byCategory.threat) byCategory.threat = [];
     if (!byCategory.threat.includes(rawSrc)) byCategory.threat.push(rawSrc);
@@ -226,7 +187,7 @@ function collectAllSignals(view) {
   };
 
   const vtMal = view?.indicators?.['virustotal_api.malicious_engine_hit'];
-  if (Array.isArray(vtMal) && vtMal.some(x => x.value >= 2)) {
+  if (Array.isArray(vtMal) && vtMal.some(x => x.value >= 3)) {
     pushThreatSource('virustotal_api', sourceCode('virustotal_api'));
   }
   const otxPulse = view?.indicators?.['otx_api.pulse_hit'];
@@ -508,6 +469,13 @@ function buildByChannelSummary(aggregatedProfile, view, ratings) {
       const rating = ratingBySource.get(ch);
       if (rating) {
         item.score = `${rating.score} (${rating.level})`;
+      } else if (ch === 'ipapi_api') {
+        const subnet = pickVal(list, 'scores.company_abuse') ?? pickVal(list, 'scores.asn_abuse');
+        if (subnet?.label) item.score = 'Network: ' + subnet.label;
+      } else if (ch === 'iphub_api' || ch === 'proxycheck_api') {
+        const block = ch === 'iphub_api';
+        const n = pickVal(list, block ? 'info.block_class' : 'scores.risk');
+        if (Number.isFinite(n)) item.score = (block ? 'Block: ' : 'Proxy: ') + n;
       } else if (ch === 'virustotal_api') {
         const mal = pickVal(list, 'info.engine_malicious');
         const susp = pickVal(list, 'info.engine_suspicious');
@@ -560,6 +528,7 @@ function buildQuotaFallbackSummary(aggregatedProfile) {
 function evaluateRiskPolicyDecision({
   config,
   grade,
+  riskGroups,
   riskScore,
   ratings,
   signals,
@@ -582,10 +551,6 @@ function evaluateRiskPolicyDecision({
   const riskReasons = unique([...ratingRisk.map(r => r.reason), ...triggeredFactorEntries]);
   const riskSourceCount = triggeringSources.size;
 
-  const hasSevereSingle = signals.hardMalicious.some(h => SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category));
-  const uniqueHardSources = new Set(signals.hardMalicious.flatMap(h => h.rawSources || []));
-  const hasMultiHardMalicious = uniqueHardSources.size >= 2;
-
   if (!config.filterRisk || config.riskPolicyMode === 'tag-only') {
     return { blocked: false, riskReasons, riskSourceCount, policyAction: 'accept', blockReasons: [] };
   }
@@ -603,15 +568,12 @@ function evaluateRiskPolicyDecision({
 
   if (config.riskPolicyMode === 'balanced') {
     const blockReasons = [];
-    if (hasSevereSingle) {
-      blockReasons.push(...signals.hardMalicious.filter(h => SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category)).map(h => `Severe:${h.category}`));
+    const blocked = grade === 'high_risk';
+    for (const h of signals.hardMalicious) {
+      if (SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category)) blockReasons.push(`Severe:${h.category}`);
     }
-    if (hasMultiHardMalicious) blockReasons.push('MultiSourceMalicious');
-    if (riskSourceCount >= 2) blockReasons.push(`RiskConsensus(${riskSourceCount})`);
-    if (typeof riskScore === 'number' && riskScore >= 80 && riskSourceCount >= 1) {
-      blockReasons.push(`HighScore(${riskScore})`);
-    }
-    const blocked = blockReasons.length > 0;
+    if (riskGroups >= 2) blockReasons.push(`RiskConsensus(${riskGroups})`);
+    if (blocked && !blockReasons.length) blockReasons.push('HighRiskGrade');
     return {
       blocked,
       riskReasons,
@@ -644,18 +606,44 @@ function evaluateRiskPolicyDecision({
   };
 }
 
-function rateQuality(score, ratings, hard, minTrustSources) {
-  const uniqueHardSources = new Set((hard || []).flatMap(h => h.rawSources || []));
-  if (hard.some(h => SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category)) || score >= 80 ||
-      uniqueHardSources.size >= 2) return 'high_risk';
-  if (hard.length || score >= 56) return 'elevated';
-  if (!ratings.length || score == null) return 'unknown';
-  if (score <= 25 && ratings.every(r => r.level === 'Clean') && ratings.length >= minTrustSources) return 'clean';
-  return 'moderate';
+// A provider's score and its flags share a vote. Aggregators never supply a second vote.
+const EVIDENCE_GROUP = Object.freeze({
+  SC: 'fraud', IQ: 'fraud', AB: 'reports', VT: 'threat', OTX: 'threat', DB: 'threat',
+  PC: 'proxycheck', OK: 'support', IX: 'support',
+});
+
+export function reputationEvidence(ratings, hard, indicators, minTrustSources = 2) {
+  const core = new Set();
+  const risks = new Set();
+  let caution = false;
+  let supportingRisk = false;
+  const add = (source, level) => {
+    const group = EVIDENCE_GROUP[sourceCode(source)] || 'malicious';
+    if (level === 'Caution') caution = true;
+    if (group === 'support') {
+      if (level === 'Risk') supportingRisk = true;
+      return;
+    }
+    core.add(group);
+    if (level === 'Risk') risks.add(group);
+  };
+  for (const r of ratings) add(r.source, r.level);
+  for (const h of hard) for (const source of h.sources || []) add(source, 'Risk');
+  for (const count of [indicators?.vtMalicious, indicators?.otxPulses]) {
+    if (Number.isSafeInteger(count)) add('VT', count >= 3 ? 'Risk' : count > 0 ? 'Caution' : 'Clean');
+  }
+  const severeSignals = hard.filter(h => SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category));
+  const severe = severeSignals.length > 0;
+  const severeSources = [...new Set(severeSignals.flatMap(h => h.sources || []))];
+  const grade = severe || risks.size >= 2 ? 'high_risk'
+    : !core.size ? 'unknown'
+    : risks.size || supportingRisk ? 'elevated'
+    : !caution && core.size >= minTrustSources ? 'clean' : 'moderate';
+  return { grade, coreCount: core.size, riskGroups: risks.size, riskGroupNames: [...risks], severe, severeSources, supportingRisk, caution };
 }
 
 function legacyQuality(grade, policy) {
-  if (grade === 'high_risk' || policy.blocked || policy.riskReasons.length) return 'Risk';
+  if (grade === 'high_risk' || grade === 'elevated' || policy.blocked) return 'Risk';
   return grade === 'clean' ? 'Trust' : grade === 'unknown' ? 'Unrated' : 'Normal';
 }
 
@@ -692,17 +680,13 @@ export function evaluateProfileVerdict(aggregatedProfile, config, declaredNodeFo
   const clean = ratings.filter(r => r.level === 'Clean');
   const cautionReasons = unique(caution.map(r => r.reason));
 
-  // Weighted Two-Component Risk Score (`iplens.v2` calibrated across all 15 official APIs + free Web APIs):
-  // Preserves high sensitivity when >=2 sources corroborate risk, while dampening an uncorroborated
-  // single-source outlier (e.g. IPQS +75 proxy baseline or lone Scamalytics spike against >=2 Clean sources).
+  const { grade, coreCount, riskGroups, severe } = reputationEvidence(ratings, signals.hardMalicious, compactInd, config.minTrustSources);
+  // The numeric score remains available for display and explicit custom thresholds.
   const weightedSum = ratings.reduce((acc, r) => acc + r.score * r.weight, 0);
   const weightTotal = ratings.reduce((acc, r) => acc + r.weight, 0);
   const sortedScores = ratings.map(r => r.score).sort((a, b) => b - a);
   const maxScore = sortedScores.length ? sortedScores[0] : null;
   const secondScore = sortedScores.length >= 2 ? sortedScores[1] : null;
-  const uniqueHardSources = new Set(signals.hardMalicious.flatMap(h => h.rawSources || []));
-  const hasSevere = signals.hardMalicious.some(h => SEVERE_SINGLE_SOURCE_CATEGORIES.has(h.category));
-  const hasMultiHard = uniqueHardSources.size >= 2;
   const hasHardMalicious = signals.hardMalicious.length > 0;
 
   let riskScore = null;
@@ -718,10 +702,10 @@ export function evaluateProfileVerdict(aggregatedProfile, config, declaredNodeFo
       riskScore = clamp100(0.45 * weightedMean + 0.55 * maxScore);
     }
   }
-  if (hasSevere) {
+  if (severe) {
     if ((riskScore ?? 0) < 88) scoreBasis = 'severe_floor';
     riskScore = Math.max(riskScore ?? 0, 88);
-  } else if (hasMultiHard) {
+  } else if (riskGroups >= 2 && hasHardMalicious) {
     if ((riskScore ?? 0) < 88) scoreBasis = 'multi_hard_floor';
     riskScore = Math.max(riskScore ?? 0, 88);
   } else if (hasHardMalicious) {
@@ -729,11 +713,8 @@ export function evaluateProfileVerdict(aggregatedProfile, config, declaredNodeFo
     riskScore = Math.max(riskScore ?? 0, 62);
   }
 
-  const confidence = ratings.length >= 3 ? 'high' : ratings.length === 2 ? 'medium' : ratings.length === 1 ? 'low' : 'none';
-
-  const grade = rateQuality(riskScore, ratings, signals.hardMalicious, config.minTrustSources);
-
-  const policyRes = evaluateRiskPolicyDecision({ config, grade, riskScore, ratings, signals });
+  const confidence = coreCount >= 3 ? 'high' : coreCount === 2 ? 'medium' : coreCount === 1 ? 'low' : 'none';
+  const policyRes = evaluateRiskPolicyDecision({ config, grade, riskGroups, riskScore, ratings, signals });
 
   const qualityVerdict = legacyQuality(grade, policyRes);
 
@@ -871,7 +852,7 @@ export function evaluateProfileVerdict(aggregatedProfile, config, declaredNodeFo
     },
     reputation: {
       riskScore,
-      riskModel: 'iplens.v2',
+      riskModel: RISK_MODEL,
       scoreBasis,
       grade,
       legacyQuality: qualityVerdict,
@@ -897,6 +878,7 @@ export function evaluateProfileVerdict(aggregatedProfile, config, declaredNodeFo
   return {
     version: IPLENS_VERSION,
     grade,
+    riskGroups,
     qualityVerdict,
     networkIdentity: networkDetail.verdict,
     ipType: networkDetail.ipType,
@@ -1011,18 +993,20 @@ export function simulateIPLensPolicy(nodes = [], rawConfig = {}, now = Date.now(
     for (const f of flags) {
       const sources = profile?.signals?.find(signal => signal.category === f)?.sources;
       byCategory[f] = sources?.length ? sources : ['snapshot'];
-      if (HARD_MALICIOUS_CATEGORIES.has(f)) hardMalicious.push({ category: f, count: byCategory[f].length });
+      if (HARD_MALICIOUS_CATEGORIES.has(f)) hardMalicious.push({ category: f, sources: byCategory[f], count: byCategory[f].length });
     }
     const ratings = profile?.breakdown?.length
       ? profile.breakdown.map(r => ({ ...r, reason: r.source + ':' + r.score }))
       : score !== null ? [{ source: 'snapshot', score, level: score >= 80 ? 'Risk' : 'Unverified', reason: 'Score:' + score }] : [];
-    // Older snapshots without individual ratings cannot prove a new trust threshold.
-    const grade = fresh && !profile?.breakdown?.length && attrs.grade
-      ? attrs.grade : rateQuality(score, ratings, hardMalicious, config.minTrustSources);
+    // Do not reinterpret historical thresholds or infer trust from a legacy score.
+    const evidence = reputationEvidence(profile?.breakdown || [], hardMalicious, profile?.indicators, config.minTrustSources);
+    const grade = fresh && attrs.riskModel !== RISK_MODEL && attrs.grade ? attrs.grade
+      : !profile && !hardMalicious.length && score !== null ? 'moderate' : evidence.grade;
 
     const policyRes = evaluateRiskPolicyDecision({
       config,
       grade,
+      riskGroups: evidence.riskGroups,
       riskScore: score,
       ratings,
       signals: { byCategory, hardMalicious, traits: [] },

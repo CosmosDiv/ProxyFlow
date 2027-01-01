@@ -1,3 +1,4 @@
+import { initialWorkspace } from '../src/install/initial.mjs';
 import { NODEFORM_VERSION } from '../src/nodeform/schema.mjs';
 import { IPLENS_VERSION } from '../src/iplens/schema.mjs';
 import { buildReleaseManifest, planFreshInstall, verifyReleaseBundle } from '../src/release.mjs';
@@ -44,7 +45,7 @@ const bundle = await build({
   write: false,
   format: 'iife',
   globalName: 'ProxyWorkflow',
-  target: 'es2022',
+  target: 'es2022', charset: 'utf8', minifyWhitespace: true,
   minifyIdentifiers: true,
   minifySyntax: true,
   legalComments: 'inline',
@@ -166,7 +167,7 @@ const editor = await build({
   bundle: true,
   write: false,
   format: 'iife',
-  target: 'es2022',
+  target: 'es2022', charset: 'utf8', minifyWhitespace: true,
   minifyIdentifiers: true,
   minifySyntax: true,
   loader: { '.yaml': 'text' },
@@ -234,8 +235,8 @@ const builtProcessorTexts = {};
 for (const [name, entryPath, invokeOperator, namespace, banner] of processors) {
   const outputFile = await build({
     entryPoints: [fileURLToPath(new URL(entryPath, import.meta.url))],
-    bundle: true, write: false, format: 'iife', globalName: namespace, target: 'es2022',
-    minifySyntax: true,
+    bundle: true, write: false, format: 'iife', globalName: namespace, target: 'es2022', charset: 'utf8', minifyWhitespace: true,
+    minifyIdentifiers: true, minifySyntax: true,
   });
   const text = banner + outputFile.outputFiles[0].text + `
 async function operator(proxies) {
@@ -246,7 +247,14 @@ ${invokeOperator}
   await writeFile(new URL(`${name}.js`, output), text);
 }
 const host = await readFile(new URL('host.js', editorDir), 'utf8');
+const apiHelper = await build({
+  entryPoints: [fileURLToPath(new URL('../src/iplens/api-check.mjs', import.meta.url))],
+  bundle: true, write: false, format: 'iife', globalName: 'PFChecks', target: 'es2022', charset: 'utf8', minify: true,
+});
 const hostEditorScript = host
+  .replace('/*__API_DIAGNOSTICS__*/ {}', () => `await (async () => { ${apiHelper.outputFiles[0].text}
+    return PFChecks.apiDiagnostics(apiOptions);
+  })()`)
   .replace('__EDITOR_DIGEST__', createHash('sha256').update(editorHTML.trim()).digest('hex'))
   .replace('__EDITOR_SCRIPT_DIGESTS__', [bootstrap, inline]
     .map(script => `'sha256-${createHash('sha256').update(script).digest('base64')}'`).join(' '));
@@ -275,17 +283,42 @@ if (!selfCheck.ok) {
 }
 await writeFile(new URL('release-manifest.json', output), JSON.stringify(manifest, null, 2) + '\n');
 
-// Derive the offline copy guide from the same bindings used for a fresh CLI install.
-const initial = JSON.parse(await readFile(new URL('../examples/standard-policy.json', import.meta.url)));
-initial.profileId = 'proxyflow';
-initial.workbench.memberships['Proxy Pool'].rule.values = ['.+'];
-initial.workbench.engine = { enableIPLens: false, enableNodeForm: true };
+const { templateContent, policyContent } = await initialWorkspace();
 const { steps } = planFreshInstall({
-  prefix: 'ProxyFlow', profileId: initial.profileId, collectionName: 'ProxyFlow-Collection',
-  templateContent: await readFile(new URL('../examples/standard-base.yaml', import.meta.url), 'utf8'),
-  policyContent: JSON.stringify(initial, null, 2), files: releaseFiles,
+  prefix: 'ProxyFlow', profileId: 'proxyflow', collectionName: 'ProxyFlow-Collection',
+  templateContent, policyContent, files: releaseFiles,
 });
 const installer = (await readFile(new URL('../src/install/index.html', import.meta.url), 'utf8'))
   .replace('__VERSION__', version)
   .replace('__DATA__', () => JSON.stringify(steps).replaceAll('<', '\\u003c'));
 await writeFile(new URL('install.html', output), installer);
+
+// The Files import carries the same fresh-install plan, with large programs replaced by pinned asset names.
+const programs = ['policy.js', 'entry.js', 'editor.html', 'host-editor.js', 'proxyflow-pipeline.js'];
+const pins = Object.fromEntries(programs.map(name => [name, manifest.artifacts[name].sha256]));
+const plan = steps.map(({ payload }) => JSON.parse(JSON.stringify(payload, (key, value) =>
+  key === 'content' ? programs.find(name => releaseFiles[name] === value) ?? value : value)));
+const digest = (text, format = 'hex') => createHash('sha256').update(text).digest(format);
+const offline = gzipSync(JSON.stringify(steps.map(step => step.payload)), { level: 9 });
+await writeFile(new URL('ProxyFlow-Offline.pfpack', output), offline);
+const installDir = new URL('../src/install/', import.meta.url);
+const quick = await build({
+  entryPoints: [fileURLToPath(new URL('quick.mjs', installDir))],
+  bundle: true, write: false, format: 'iife', target: 'es2022', charset: 'utf8', minify: true,
+  define: { PF_INSTALL: JSON.stringify({ version, plan, pins, offline: digest(offline) }) },
+});
+const script = quick.outputFiles[0].text.replace(/\r\n?/g, '\n');
+if (/<\/script/i.test(script)) throw new Error('Unsafe installation script boundary');
+const content = (await readFile(new URL('quick.html', installDir), 'utf8')).trim()
+  .replace('__VERSION__', version)
+  .replace('<!-- SCRIPT -->', () => '<script>' + script + '</script>');
+const operator = (await readFile(new URL('host.js', installDir), 'utf8'))
+  .replace('__HTML_HASH__', digest(content))
+  .replace('__SCRIPT_HASH__', digest(script, 'base64'))
+  .replace('__VERSION__', version)
+  .replace('__PINS__', JSON.stringify(pins));
+const record = {
+  name: 'ProxyFlow-Install', displayName: 'ProxyFlow 安装程序', source: 'local', content,
+  process: [{ id: 'pw-install', type: 'Script Operator', args: { mode: 'script', content: operator, arguments: {} } }],
+};
+await writeFile(new URL('ProxyFlow-Install.json', output), JSON.stringify(record) + '\n');

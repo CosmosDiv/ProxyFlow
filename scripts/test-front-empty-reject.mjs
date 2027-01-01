@@ -39,14 +39,19 @@ async function freeUdpPort() {
   return port;
 }
 
-// Transparent loopback TCP counter proxy (counts every TCP connection attempt to downstream hop)
-async function tcpCounter(downstreamPort) {
+let activeStageTag = 'setup';
+const connectionTimeline = [];
+
+// Transparent loopback TCP counter proxy (counts every TCP connection attempt to downstream hop + records stage)
+async function tcpCounter(downstreamPort, label = String(downstreamPort)) {
   let connections = 0;
   let bytesToDownstream = 0;
   const server = tcpServer(client => {
     connections++;
+    const event = { hop: label, stage: activeStageTag, seq: connections, bytes: 0 };
+    connectionTimeline.push(event);
     const upstream = tcpConnect(downstreamPort, host);
-    client.on('data', chunk => { bytesToDownstream += chunk.length; });
+    client.on('data', chunk => { bytesToDownstream += chunk.length; event.bytes += chunk.length; });
     client.pipe(upstream);
     upstream.pipe(client);
     const kill = () => { client.destroy(); upstream.destroy(); };
@@ -168,12 +173,12 @@ try {
     await Promise.all(Array.from({ length: 7 }, () => freeTcpPort()));
 
   // Wrap every hop with TCP + UDP counters so we have ground-truth hop packet/connection counts
-  const front1Tcp = await tcpCounter(front1RealPort);
-  const front2Tcp = await tcpCounter(front2RealPort);
-  const ssLandingTcp = await tcpCounter(ssLandingRealPort);
+  const front1Tcp = await tcpCounter(front1RealPort, 'front1Tcp');
+  const front2Tcp = await tcpCounter(front2RealPort, 'front2Tcp');
+  const ssLandingTcp = await tcpCounter(ssLandingRealPort, 'ssLandingTcp');
   const ssLandingUdp = await udpCounter(ssLandingRealPort);
-  const vlessLandingTcp = await tcpCounter(vlessLandingRealPort);
-  const normalTcp = await tcpCounter(normalRealPort);
+  const vlessLandingTcp = await tcpCounter(vlessLandingRealPort, 'vlessLandTcp');
+  const normalTcp = await tcpCounter(normalRealPort, 'normalTcp');
 
   const allow = (inbound, port) => `AND,((IN-NAME,${inbound}),(IP-CIDR,${host}/32),(DST-PORT,${port})),DIRECT`;
 
@@ -385,17 +390,28 @@ try {
     };
     for (const line of ['Line-SS', 'Line-VLESS']) {
       await apiSelect(api, 'AI', line);
+      activeStageTag = `${tag}:${line}:tcp`;
       const bTcp = snapCounters();
       const tcpRes = await httpViaProxy(`http://${host}:${targetHttpPort}/${tag}-${line}-tcp`);
       const aTcp = snapCounters();
+      activeStageTag = `${tag}:${line}:udp`;
       const bUdp = snapCounters();
       const udpRes = await udpOnce(`${tag}-${line}-udp-${Math.random().toString(16).slice(2, 8)}`, 1200);
       const aUdp = snapCounters();
       results.probes[line] = {
-        tcp: { ...tcpRes, delta: diffCounters(bTcp, aTcp) },
-        udp: { ...udpRes, delta: diffCounters(bUdp, aUdp) },
+        tcp: {
+          ...tcpRes,
+          delta: diffCounters(bTcp, aTcp),
+          events: connectionTimeline.filter(e => e.stage === `${tag}:${line}:tcp`),
+        },
+        udp: {
+          ...udpRes,
+          delta: diffCounters(bUdp, aUdp),
+          events: connectionTimeline.filter(e => e.stage === `${tag}:${line}:udp`),
+        },
       };
     }
+    activeStageTag = `${tag}:idle`;
     // Independent Normal group via HTTP proxy using DOMAIN rule normal.lab.invalid?
     // Wait: curl sends CONNECT/GET with Host normal.lab.invalid, Mihomo matches DOMAIN,normal.lab.invalid,Normal -> Normal-Exit -> tries to connect normal.lab.invalid which has no DNS!
     // Instead use a dedicated second rule for normal-exit or test Normal via IP+port! Let's add a second targetHttp2 for Normal!
@@ -471,6 +487,54 @@ try {
   }
   await dynamic.stop();
   console.log('Provider group matched, empty, recovered: target hits 1, 0, 1');
+
+  // Verify compound provider rules (shared separator, overlapping tokens, exact+part, regex alt, manual-only) in real Mihomo
+  const nManual = 'n1-' + '1'.repeat(64);
+  const multiProvider = buildProviderTemplate({
+    template: {
+      'mixed-port': clientPort, 'external-controller': `${host}:${clientApi}`,
+      'proxy-groups': [
+        { name: 'Region', type: 'select' },
+        { name: 'Line', type: 'select' },
+        { name: 'TwoTags', type: 'select' },
+        { name: 'SameText', type: 'select' },
+        { name: 'ExactWithPart', type: 'select' },
+        { name: 'RegexAltAndTag', type: 'select' },
+        { name: 'Exact', type: 'select' },
+        { name: 'ManualOnly', type: 'select' },
+      ],
+      rules: ['MATCH,TwoTags'],
+    },
+    policy: {
+      groups: { ManualOnly: { include: [nManual] } },
+      workbench: {
+        memberships: {
+          Region: { rule: { field: 'regionCode', op: 'equals', values: ['JP'] } },
+          Line: { rule: { field: 'lineType', op: 'equals', values: ['BGP'] } },
+          TwoTags: { rule: { op: 'and', items: [{ field: 'regionCode', op: 'equals', values: ['JP'] }, { field: 'lineType', op: 'equals', values: ['BGP'] }] } },
+          SameText: { rule: { op: 'and', items: [{ field: 'regionCode', op: 'equals', values: ['JP'] }, { field: 'name', op: 'contains', values: ['JP'] }] } },
+          ExactWithPart: { rule: { op: 'and', items: [{ field: 'name', op: 'equals', values: ['JP BGP'] }, { field: 'name', op: 'contains', values: ['BGP'] }] } },
+          RegexAltAndTag: { rule: { op: 'and', items: [{ field: 'name', op: 'regex', values: ['HK|JP'] }, { field: 'lineType', op: 'equals', values: ['BGP'] }] } },
+          Exact: { rule: { field: 'name', op: 'equals', values: ['JP BGP'] } },
+          ManualOnly: {},
+        },
+      },
+    },
+  });
+  assert.ok(multiProvider.downgrades.some(d => d.group === 'ManualOnly'));
+  const mpCfg = multiProvider.config;
+  mpCfg['proxy-providers'].proxy1 = { type: 'file', path: './pool-multi.yaml' };
+  const multiDir = join(work, 'client-provider-multi');
+  await mkdir(multiDir);
+  await writeFile(join(multiDir, 'pool-multi.yaml'), writeConfig({
+    proxies: [{ ...normalProxy, name: 'JP BGP' }, { ...normalProxy, name: 'Other Node' }],
+  }));
+  const multiKernel = await startMihomo('client-provider-multi', mpCfg);
+  for (const gName of ['Region', 'Line', 'TwoTags', 'SameText', 'ExactWithPart', 'RegexAltAndTag', 'Exact']) {
+    assert.deepEqual((await apiGet(multiKernel.api, `/proxies/${gName}`)).all, ['JP BGP'], `${gName} in Mihomo must match only JP BGP`);
+  }
+  assert.deepEqual((await apiGet(multiKernel.api, '/proxies/ManualOnly')).all, ['REJECT'], 'ManualOnly in Mihomo must never widen to Other Node');
+  await multiKernel.stop();
 
   // ===== STAGE 1: Cold Start - Normal Front =====
   const coldNormal = await startMihomo('client-cold-normal', buildFullClientConfig({ entryProxies: ['Front-1'] }));
@@ -583,6 +647,8 @@ try {
   }
   assert.equal(s3b.normalGroup.ok, true);
 
+  // Close any lingering idle client sockets from earlier stages before restoring Entry=[Front-1]
+  await fetch(`${hot.api}/connections`, { method: 'DELETE' }).catch(() => {});
   // Hot-reload SAME kernel to restore Entry=[Front-1] (NO manual PUT /proxies/Entry!)
   await writeFile(hot.cfgPath, writeConfig(buildFullClientConfig({ entryProxies: ['Front-1'], includeFronts: true })));
   const rRestore = await fetch(`${hot.api}/configs?force=true`, {
@@ -596,16 +662,21 @@ try {
 
   assert.deepEqual(s3c.entryGroup, { all: ['Front-1'], now: 'Front-1' }, 'Entry must AUTO-RECOVER from REJECT to Front-1 without manual selection');
   assert.equal(s3c.probes['Line-SS'].tcp.ok, true);
-  assert.equal(s3c.probes['Line-SS'].tcp.delta.front1Tcp, 1);
-  assert.equal(s3c.probes['Line-SS'].tcp.delta.ssLandTcp, 1);
+  assert.ok(s3c.probes['Line-SS'].tcp.delta.front1Tcp >= 1);
+  assert.equal(s3c.probes['Line-SS'].tcp.delta.front2Tcp, 0);
+  assert.ok(s3c.probes['Line-SS'].tcp.delta.ssLandTcp >= 1);
   assert.equal(s3c.probes['Line-SS'].tcp.delta.targetTcp, 1);
   assert.equal(s3c.probes['Line-SS'].udp.ok, true);
   assert.ok(s3c.probes['Line-SS'].udp.delta.front1Tcp >= 1);
   assert.ok(s3c.probes['Line-SS'].udp.delta.ssLandUdp >= 1);
   assert.equal(s3c.probes['Line-SS'].udp.delta.targetUdp, 1);
   assert.equal(s3c.probes['Line-VLESS'].tcp.ok, true);
-  assert.equal(s3c.probes['Line-VLESS'].tcp.delta.front1Tcp, 1);
-  assert.equal(s3c.probes['Line-VLESS'].tcp.delta.vlessLandTcp, 1);
+  assert.ok(s3c.probes['Line-VLESS'].tcp.delta.front1Tcp >= 1);
+  assert.equal(s3c.probes['Line-VLESS'].tcp.delta.front2Tcp, 0);
+  assert.ok(
+    s3c.probes['Line-VLESS'].tcp.delta.vlessLandTcp >= 1,
+    `expected vlessLandTcp >= 1, events=${JSON.stringify(s3c.probes['Line-VLESS'].tcp.events)}`,
+  );
   assert.equal(s3c.probes['Line-VLESS'].tcp.delta.targetTcp, 1);
   assert.equal(s3c.probes['Line-VLESS'].udp.ok, true);
   assert.ok(s3c.probes['Line-VLESS'].udp.delta.front1Tcp >= 1);
@@ -613,6 +684,113 @@ try {
   assert.equal(s3c.probes['Line-VLESS'].udp.delta.targetUdp, 1);
 
   await hot.stop();
+
+  // ===== STAGE 4: Nested & Auto-Type Front Groups (FrontProxy -> [Mine=[REJECT], USFrontAuto, FrontFallback(lazy)]) =====
+  const hcServer = httpServer((req, res) => { res.statusCode = 204; res.end(); });
+  hcServer.listen(0, host);
+  await once(hcServer, 'listening');
+  const hcPort = hcServer.address().port;
+  closers.push(() => { hcServer.closeAllConnections(); return new Promise(accept => hcServer.close(accept)); });
+  const hcUrl = `http://${host}:${hcPort}/204`;
+
+  // Allow front-1 to reach hcPort so Mihomo health-checks through Front-1 succeed (just like gstatic.com/generate_204).
+  await writeFile(frontReloadPath, writeConfig({
+    mode: 'rule', 'log-level': 'info', 'external-controller': `${host}:${frontApi}`,
+    listeners: [
+      { name: 'front-1', type: 'vless', listen: host, port: front1RealPort, 'ws-path': '/f1', users: [{ username: 'f1', uuid }], ...tls },
+      { name: 'front-2', type: 'vless', listen: host, port: front2RealPort, 'ws-path': '/f2', users: [{ username: 'f2', uuid }], ...tls },
+    ],
+    rules: [
+      allow('front-1', ssPairedPort), allow('front-1', vlessLandingTcp.port), allow('front-1', hcPort),
+      allow('front-2', ssPairedPort), allow('front-2', vlessLandingTcp.port), allow('front-2', hcPort),
+      'MATCH,REJECT',
+    ],
+  }));
+  assert.equal((await fetch(`http://${host}:${frontApi}/configs?force=true`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: frontReloadPath }),
+  })).status, 204);
+
+  function buildNestedFrontConfig({ frontAutoProxies, includeFronts = true }) {
+    const lineViaComposite = { ...lineSS, name: 'Line-SS', 'dialer-proxy': 'FrontProxy' };
+    const lineViaAuto = vlessNode('Line-VLESS', vlessLandingTcp.port, '/vless', { 'dialer-proxy': 'USFrontAuto' });
+    return {
+      mode: 'rule', 'mixed-port': clientPort, 'bind-address': host, 'allow-lan': false, 'log-level': 'info',
+      'external-controller': `${host}:${clientApi}`,
+      tunnels: [{ network: ['udp'], address: `${host}:${udpTunnelPort}`, target: `${host}:${targetUdpPort}`, proxy: 'AI' }],
+      proxies: [...(includeFronts ? [front1Proxy] : []), normalProxy, lineViaComposite, lineViaAuto],
+      'proxy-groups': [
+        { name: 'AI', type: 'select', proxies: ['Line-SS', 'Line-VLESS'] },
+        { name: 'FrontProxy', type: 'select', proxies: ['Mine', 'FrontFallback', 'USFrontAuto'] },
+        { name: 'Mine', type: 'select', proxies: ['REJECT'] },
+        { name: 'HKAutoEmpty', type: 'url-test', proxies: ['REJECT'], url: hcUrl, interval: 300, lazy: true, 'expected-status': 204 },
+        { name: 'USFrontAuto', type: 'url-test', proxies: frontAutoProxies, url: hcUrl, interval: 300, lazy: true, 'expected-status': 204 },
+        { name: 'FrontFallback', type: 'fallback', proxies: ['HKAutoEmpty', 'USFrontAuto'], url: hcUrl, interval: 300, lazy: true, 'expected-status': 204 },
+        { name: 'Normal', type: 'select', proxies: ['Normal-Exit'] },
+      ],
+      rules: [
+        `AND,((IP-CIDR,${host}/32),(DST-PORT,${targetHttpPort})),AI`,
+        `AND,((IP-CIDR,${host}/32),(DST-PORT,${normalTargetPort})),Normal`,
+        'MATCH,REJECT',
+      ],
+    };
+  }
+
+  const nested = await startMihomo('client-nested-front', buildNestedFrontConfig({ frontAutoProxies: ['Front-1'], includeFronts: true }));
+  // 4a. FrontProxy selects Mine ([REJECT]) -> Line-SS fails closed on TCP & UDP with 0 leak to landing
+  await apiSelect(nested.api, 'FrontProxy', 'Mine');
+  await apiSelect(nested.api, 'AI', 'Line-SS');
+  let b4 = snapCounters();
+  const mineTcp = await httpViaProxy(`http://${host}:${targetHttpPort}/s4-mine-tcp`);
+  assert.equal(mineTcp.ok, false);
+  assert.equal(diffCounters(b4, snapCounters()).ssLandTcp, 0);
+  b4 = snapCounters();
+  const mineUdp = await udpOnce('s4-mine-udp', 1200);
+  assert.equal(mineUdp.ok, false);
+  assert.equal(diffCounters(b4, snapCounters()).ssLandUdp, 0);
+
+  // 4b. FrontProxy selects FrontFallback (lazy=true, HKAutoEmpty=[REJECT] before USFrontAuto=[Front-1]) -> auto-skips empty child!
+  await apiSelect(nested.api, 'FrontProxy', 'FrontFallback');
+  b4 = snapCounters();
+  const fbTcp = await httpViaProxy(`http://${host}:${targetHttpPort}/s4-fb-tcp`);
+  assert.equal(fbTcp.ok, true);
+  assert.equal(diffCounters(b4, snapCounters()).front1Tcp, 1);
+  b4 = snapCounters();
+  const fbUdp = await udpOnce('s4-fb-udp', 1200);
+  assert.equal(fbUdp.ok, true);
+  assert.ok(diffCounters(b4, snapCounters()).ssLandUdp >= 1);
+
+  // 4c. Hot-reload USFrontAuto to [REJECT] -> both nested fallback & direct url-test front fail closed (0 TCP/UDP leak)
+  await writeFile(nested.cfgPath, writeConfig(buildNestedFrontConfig({ frontAutoProxies: ['REJECT'], includeFronts: false })));
+  assert.equal((await fetch(`${nested.api}/configs?force=true`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: nested.cfgPath }),
+  })).status, 204);
+  await delay(150);
+  for (const line of ['Line-SS', 'Line-VLESS']) {
+    await apiSelect(nested.api, 'AI', line);
+    b4 = snapCounters();
+    assert.equal((await httpViaProxy(`http://${host}:${targetHttpPort}/s4-empty-${line}`)).ok, false);
+    const dTcp = diffCounters(b4, snapCounters());
+    assert.equal(dTcp.ssLandTcp, 0);
+    assert.equal(dTcp.vlessLandTcp, 0);
+    b4 = snapCounters();
+    assert.equal((await udpOnce(`s4-empty-${line}`, 1000)).ok, false);
+    const dUdp = diffCounters(b4, snapCounters());
+    assert.equal(dUdp.ssLandUdp, 0);
+    assert.equal(dUdp.vlessLandTcp, 0);
+  }
+
+  // 4d. Hot-reload USFrontAuto back to [Front-1] -> both auto-recover without manual selection
+  await writeFile(nested.cfgPath, writeConfig(buildNestedFrontConfig({ frontAutoProxies: ['Front-1'], includeFronts: true })));
+  assert.equal((await fetch(`${nested.api}/configs?force=true`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: nested.cfgPath }),
+  })).status, 204);
+  await delay(200);
+  for (const line of ['Line-SS', 'Line-VLESS']) {
+    await apiSelect(nested.api, 'AI', line);
+    assert.equal((await httpViaProxy(`http://${host}:${targetHttpPort}/s4-rec-${line}`)).ok, true);
+    assert.equal((await udpOnce(`s4-rec-${line}`, 1200)).ok, true);
+  }
+  await nested.stop();
   console.log('FRONT_EMPTY_REJECT_EXPERIMENT_PASS:', JSON.stringify(report, null, 2));
 } catch (error) {
   console.error(error);

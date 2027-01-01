@@ -4,9 +4,9 @@ import { createLayeredCache, createMemoryCache } from '../src/iplens/cache.mjs';
 import { IPLENS_CONTRACT } from '../src/iplens/contract.mjs';
 import { runIPLens } from '../src/iplens/engine.mjs';
 import { buildEvidenceProfile, canonicalIP, parseProviderResponse } from '../src/iplens/parser.mjs';
-import { simulateIPLensPolicy } from '../src/iplens/policy.mjs';
-import { defaultIPLensConfigObject, serializeIPLensArgs } from '../src/iplens/schema.mjs';
-import { createSnapshot } from '../src/substore.mjs';
+import { evaluateProfileVerdict, simulateIPLensPolicy } from '../src/iplens/policy.mjs';
+import { parseIPLensConfig, defaultIPLensConfigObject, serializeIPLensArgs } from '../src/iplens/schema.mjs';
+import { createSnapshot, projectSnapshot } from '../src/substore.mjs';
 
 function makeMockRuntime({
   eipByServer = {},
@@ -533,7 +533,7 @@ test('IPLens v2.1: same-fingerprint cross-source exemption, full IPProfile reten
 
   // Full standardized IPProfile retained on _pw.iplens.profile with all channels' normalized fields!
   const measuredNode = res.proxies[2];
-  assert.equal(measuredNode._pw.riskModel, 'iplens.v2');
+  assert.equal(measuredNode._pw.riskModel, 'iplens.v3');
   assert.ok(measuredNode._pw.iplens.profile);
   assert.equal(measuredNode._pw.iplens.profile.ip, '203.0.113.88');
   assert.equal(measuredNode._pw.iplens.profile.geo.country, 'JP');
@@ -596,15 +596,15 @@ test('IPLens v2.2: native vs broadcast IP, dual-ISP precision, ipapi.is ASN cali
   assert.equal(nativeJp._pw.attributes.dualIsp, 'yes');
   assert.equal(nativeJp._pw.iplens.profile.network.privacyRelay, true);
   assert.ok(!(nativeJp._pw.attributes.riskFlags || []).includes('vpn'));
-  assert.equal(nativeJp._pw.iplens.profile.advisory.aiSuitability, 'high');
+  assert.equal(nativeJp._pw.iplens.profile.advisory.aiSuitability, 'standard');
 
-  // 2. Broadcast SG (ASN country GB != measured SG) + ipapi.is '0.025 (High)' calibrated to 78 (NOT 2.5!)
+  // 2. Keep subnet information visible but exclude it from per-IP ratings.
   assert.equal(broadcastSg._pw.attributes.native, 'no');
   assert.equal(broadcastSg._pw.attributes.dualIsp, 'no');
   const iaRating = broadcastSg._pw.iplens.profile.reputation.breakdown.find(b => b.source === 'IA');
-  assert.equal(iaRating.score, 78);
-  assert.equal(iaRating.level, 'Risk');
-  assert.ok(broadcastSg._pw.attributes.riskScore >= 60);
+  assert.equal(iaRating, undefined);
+  assert.match(broadcastSg._pw.iplens.profile.byChannel.find(r => r.source === 'IA').score, /Network: high/i);
+  assert.equal(broadcastSg._pw.attributes.riskScore, 40);
 
   // 3. Private snapshot projects qualityProfile (including exitIp for authenticated Workbench copy) without pathId,
   // and stripSnapshotExitIps strips exitIp cleanly for export/backup!
@@ -619,8 +619,17 @@ test('IPLens v2.2: native vs broadcast IP, dual-ISP precision, ipapi.is ASN cali
   assert.equal(jpSnap.attributes.dualIsp, 'yes');
   assert.equal(jpSnap.attributes.qualityProfile.exitIp, '203.0.113.91');
   assert.match(jpSnap.attributes.qualityProfile.city, /^tokyo$/i);
-  assert.equal(jpSnap.attributes.qualityProfile.aiSuitability, 'high');
-  assert.ok(jpSnap.attributes.qualityProfile.breakdown.length >= 2);
+  assert.equal(jpSnap.attributes.qualityProfile.aiSuitability, 'standard');
+  assert.equal(jpSnap.attributes.qualityProfile.breakdown.length, 1);
+  assert.equal(jpSnap.attributes.riskModel, 'iplens.v3');
+  const { readSnapshot } = await import('../src/editor/project.mjs');
+  const preview = projectSnapshot(snap);
+  assert.equal(readSnapshot(JSON.stringify(preview)).nodes[0].attributes.grade, 'moderate');
+  assert.equal(simulateIPLensPolicy(snap.nodes, {}, rt.now()).items[0].grade, 'moderate');
+  const old = structuredClone(preview);
+  old.nodes[0].attributes.riskModel = 'iplens.v2';
+  old.nodes[0].attributes.grade = 'clean';
+  assert.equal(simulateIPLensPolicy(readSnapshot(JSON.stringify(old)).nodes, {}, rt.now()).items[0].grade, 'clean');
   assert.doesNotMatch(JSON.stringify(jpSnap.attributes), /pathId/);
   const { stripSnapshotExitIps } = await import('../src/editor/persistence.mjs');
   assert.doesNotMatch(JSON.stringify(stripSnapshotExitIps(snap).nodes[0].attributes), /203\.0\.113\.91|pathId/);
@@ -784,11 +793,13 @@ test('IPLens v2.3.2 full-15 calibration: iphub block_class, unique-source MultiS
   });
 
   const [auNode, sgNode] = res.proxies;
-  // 1. iphub_api info.block_class bridged into IH rating breakdown!
+  // 1. IPHub block classes are informational only.
   const auIh = auNode._pw.iplens.profile.reputation.breakdown.find(b => b.source === 'IH');
   const sgIh = sgNode._pw.iplens.profile.reputation.breakdown.find(b => b.source === 'IH');
-  assert.equal(auIh?.score, 45);
-  assert.equal(sgIh?.score, 5);
+  assert.equal(auIh, undefined);
+  assert.equal(sgIh, undefined);
+  assert.equal(auNode._pw.iplens.profile.byChannel.find(r => r.source === 'IH').score, 'Block: 1');
+  assert.equal(sgNode._pw.iplens.profile.byChannel.find(r => r.source === 'IH').score, 'Block: 0');
 
   // 2. Single-source IPQS (recent_abuse + bot + score 100) vs 5 Clean sources -> elevated (NOT high_risk/MultiSourceMalicious!), accepted in balanced!
   assert.equal(auNode._pw.iplens.grade, 'elevated');
@@ -1431,7 +1442,7 @@ test('target-IP channel skips safely on quota read failure, then retries', async
   assert.equal(recovered.proxies[0]._pw.iplens.channelSummary.abuseipdb_api.state, 'parsed');
 });
 
-test('ipok_web and ipxal_web free keyless adapters normalize scores, ceilings, signals, and deliver high-confidence keyless ratings', async () => {
+test('ipok_web and ipxal_web free keyless adapters normalize scores, ceilings, signals, and provide supporting keyless ratings', async () => {
   const { normalizeIpokResponse, normalizeIpxalResponse } = await import('../src/iplens/adapters.mjs');
 
   // 1. ipok_web: respects scoreAvailable=false, maps signals & DNSBL, verifies IP identity
@@ -1442,10 +1453,24 @@ test('ipok_web and ipxal_web free keyless adapters normalize scores, ceilings, s
     signals: ['hosting', 'proxy'],
     blocklist: { listed: ['SpamCop', 'PSBL'] },
   });
-  assert.equal(ipokUnavailable.risk, null, 'must ignore ipok risk when scoreAvailable !== true');
+  assert.equal(ipokUnavailable.risk, null, 'must ignore ipok risk when scoreAvailable !== true and no contributors exist');
   assert.equal(ipokUnavailable.is_hosting, true);
   assert.equal(ipokUnavailable.is_proxy, true);
   assert.equal(ipokUnavailable.is_spam, true);
+
+  // Real-world ipok.io response with stale sub-source sets scoreAvailable=false while still returning risk + 9 contributors
+  const ipokWithStaleContributors = normalizeIpokResponse({
+    geo: { ip: '203.0.113.51', countryCode: 'DE', city: 'Frankfurt', asn: 'AS64511', isp: 'ExitHost' },
+    ipType: 'hosting', usageType: 'hosting', risk: 90,
+    riskAssessment: { scoreAvailable: false, staleSources: ['vpnapi.io'], currentSources: ['AbuseIPDB', 'proxycheck'] },
+    riskBreakdown: { contributors: [{ source: 'AbuseIPDB', risk: 100 }, { source: 'proxycheck', risk: 100 }], final: 90 },
+    signals: ['tor', 'proxy', 'vpn', 'hosting', 'abuser', 'bot'],
+    blocklist: { listed: ['S5H'] },
+  });
+  assert.equal(ipokWithStaleContributors.risk, 90, 'must preserve ipok risk when real contributors back the score');
+  assert.equal(ipokWithStaleContributors.is_abuse, true);
+  assert.equal(ipokWithStaleContributors.is_bot, true);
+  assert.equal(ipokWithStaleContributors.is_tor, true);
 
   const ipokParsed = parseProviderResponse(IPLENS_CONTRACT, {
     source: 'ipok_web', target: '203.0.113.50', observedAt: '2026-12-22T10:00:00Z',
@@ -1494,9 +1519,51 @@ test('ipok_web and ipxal_web free keyless adapters normalize scores, ceilings, s
   const lowCov = normalizeIpxalResponse({
     ip: '203.0.113.62', health: { score: 10, ceiling: 100, coverage: { low: true } },
   });
-  assert.equal(lowCov.risk, null, 'low coverage ipx.al report must NOT emit a score');
+  assert.equal(lowCov.risk, null, 'low coverage ipx.al report with zero backing items/dnsbl must NOT emit a score');
 
-  // 3. Keyless web3 profile now reaches HIGH confidence (3 independent scoring sources: DB + OK + IX) with zero API keys!
+  const lowCovWithEvidence = normalizeIpxalResponse({
+    ip: '203.0.113.63',
+    health: {
+      score: 47, ceiling: 55,
+      coverage: { low: true, intel: 1 },
+      items: [{ code: 'greynoise_malicious', pts: -8 }, { code: 'dnsbl_listed', pts: 0 }],
+    },
+    ipdb: { corp_proxy: { provider: 'CorpProxy' }, scanner: { src: 'GreyNoise' } },
+    dnsbl: { list: [{ name: 'SpamCop', status: 'clean' }] },
+  });
+  assert.equal(lowCovWithEvidence.risk, 15, 'ipx.al low-coverage report with real health items/dnsbl preserves normalized score');
+  assert.equal(lowCovWithEvidence.is_proxy, true, 'ipx.al corp_proxy maps to proxy');
+  assert.equal(lowCovWithEvidence.is_crawler, true, 'ipx.al scanner maps to crawler');
+
+  // Verify ipwhois_web & ipinfo_web extract rich geo/ASN/mobile/satellite fields cleanly
+  const iwParsed = parseProviderResponse(IPLENS_CONTRACT, {
+    source: 'ipwhois_web', target: '203.0.113.70', observedAt: '2026-12-22T10:00:00Z',
+    http: 200, transportStatus: 'PARTIAL_FIELDS', auth: 'WEB_ACCESS_UNVERIFIED',
+    data: {
+      ip: '203.0.113.70', country_code: 'JP', region: 'Tokyo', city: 'Shibuya',
+      connection: { asn: 13335, org: 'Cloudflare', isp: 'Cloudflare', type: 'hosting' },
+      security: { proxy: false, vpn: false, tor: false, hosting: true },
+    },
+  });
+  assert.equal(iwParsed.evidence.find(e => e.field === 'geo.city')?.value, 'Shibuya');
+  assert.equal(iwParsed.evidence.find(e => e.field === 'network.asn')?.value, 'AS13335');
+  assert.equal(iwParsed.evidence.find(e => e.field === 'type.company')?.value, 'hosting');
+
+  const iiParsed = parseProviderResponse(IPLENS_CONTRACT, {
+    source: 'ipinfo_web', target: '203.0.113.71', observedAt: '2026-12-22T10:00:00Z',
+    http: 200, transportStatus: 'PARTIAL_FIELDS', auth: 'WEB_ACCESS_UNVERIFIED',
+    data: {
+      data: {
+        ip: '203.0.113.71', country: 'US', region: 'California', city: 'Los Angeles',
+        is_mobile: true, is_satellite: false,
+        privacy: { proxy: false, vpn: false, tor: false, hosting: false, relay: false },
+      },
+    },
+  });
+  assert.equal(iiParsed.evidence.find(e => e.field === 'geo.region')?.value, 'California');
+  assert.equal(iiParsed.evidence.find(e => e.field === 'factor.mobile')?.value, true);
+
+  // 3. Keyless web3 provides one core group (DB) plus two supporting sources (OK + IX).
   const rt = makeMockRuntime({
     eipByServer: { '198.51.100.88': { v4: '203.0.113.88' } },
     providerResponses: cleanProviderFixtures,
@@ -1505,9 +1572,11 @@ test('ipok_web and ipxal_web free keyless adapters normalize scores, ceilings, s
     [{ name: 'JP Clean 01', type: 'socks5', server: '198.51.100.88', port: 1080, _subName: 'FreeSub' }],
     { ...rt, args: { queryStrategy: 'eco', channelProfile: 'web3', addressFamily: 'IPv4' } },
   );
+  const ipokReq = rt.calls.providerRequests.find(r => r.channel === 'ipok_web');
+  assert.equal(ipokReq?.url, 'https://ipok.io/api/ip', 'proxied ipok_web should use self-IP route to avoid third-party quota');
   const ipl = res.proxies[0]._pw.iplens;
-  assert.equal(ipl.grade, 'clean');
-  assert.equal(ipl.confidence, 'high', '5 keyless sources with 3 scorers (DB+OK+IX) achieve high confidence without API keys');
+  assert.equal(ipl.grade, 'moderate');
+  assert.equal(ipl.confidence, 'low');
   assert.equal(ipl.channelSummary.ipok_web.state, 'parsed');
   assert.equal(ipl.channelSummary.ipxal_web.state, 'parsed');
   assert.ok(ipl.profile.reputation.breakdown.some(b => b.source === 'OK'));
@@ -1543,7 +1612,7 @@ test('Scoring calibration: AbuseIPDB whitelist/dual-threshold, vendor-neutral si
     'abuseipdb_api.reporter_count': [{ value: 1 }],
   }), cfg);
   assert.equal(abSingle.profile.reputation.breakdown[0].level, 'Caution');
-  assert.equal(abSingle.riskScore, 30);
+  assert.equal(abSingle.riskScore, 65);
 
   const abMulti = evaluateProfileVerdict(mkAbView(65, {
     'abuseipdb_api.report_exists': [{ value: 5 }],
@@ -1593,9 +1662,9 @@ test('Scoring calibration: AbuseIPDB whitelist/dual-threshold, vendor-neutral si
   const strictVerdict = evaluateProfileVerdict(singleHardAgg, parseIPLensConfig({ riskPolicyMode: 'strict', filterRisk: true }));
   assert.equal(strictVerdict.accepted, false, 'strict mode must ALWAYS reject single-source hard malicious without vendor bypass');
 
-  // 3. Multi-source hardMalicious (add VT malicious=2 corroborating IPQS) -> triggers multi_hard_floor 88 high_risk!
+  // 3. Multi-source hardMalicious (add VT malicious=3 corroborating IPQS) -> triggers multi_hard_floor 88 high_risk!
   const multiHardAgg = structuredClone(singleHardAgg);
-  multiHardAgg.aggregation.decision.indicators['virustotal_api.malicious_engine_hit'] = [{ value: 2 }];
+  multiHardAgg.aggregation.decision.indicators['virustotal_api.malicious_engine_hit'] = [{ value: 3 }];
   const multiVerdict = evaluateProfileVerdict(multiHardAgg, parseIPLensConfig({ riskPolicyMode: 'balanced', filterRisk: true }));
   assert.equal(multiVerdict.profile.reputation.scoreBasis, 'multi_hard_floor');
   assert.equal(multiVerdict.grade, 'high_risk');
@@ -1616,8 +1685,8 @@ test('Scoring calibration: AbuseIPDB whitelist/dual-threshold, vendor-neutral si
   assert.equal(projected.attributes.qualityProfile.pseudoResidential, true);
   const html = renderNodeQualityReportHTML({ detection: projected.detection, attributes: projected.attributes });
   assert.match(html, /疑似伪家宽/);
-  assert.match(html, /规则归因：仅单源报风险信号/);
-  assert.match(html, /豁免全局排除/);
+  assert.match(html, /仅一家来源报告风险/);
+  assert.match(html, /跳过全局筛选/);
 });
 
 test('IPLens quota/cooldown cache-preservation fallback keeps scores stable with honest attribution and strict staleness/auth boundaries', async () => {
@@ -1685,7 +1754,7 @@ test('IPLens quota/cooldown cache-preservation fallback keeps scores stable with
   const projFresh = readQuality({ _pw: forcedNode }, rt.now());
   assert.equal(projFresh.attributes.qualityProfile.quotaFallback.length, 2);
   const htmlFresh = renderNodeQualityReportHTML({ detection: projFresh.detection, attributes: projFresh.attributes });
-  assert.match(htmlFresh, /额度保护 · 已沿用有效缓存/);
+  assert.match(htmlFresh, /本次评分使用了有效缓存/);
   assert.match(htmlFresh, /沿用缓存（额度上限）/);
 
   // 3. Advance clock by 8 days (past 7-day logical risk TTL, within 7-day grace window) + exhaust IPQS daily cap
@@ -1700,7 +1769,7 @@ test('IPLens quota/cooldown cache-preservation fallback keeps scores stable with
   assert.equal(staleNode.iplens.profile.byChannel.find(r => r.channel === 'ipqs_api')?.state, 'stale_quota');
   const projStale = readQuality({ _pw: staleNode }, rt.now());
   const htmlStale = renderNodeQualityReportHTML({ detection: projStale.detection, attributes: projStale.attributes });
-  assert.match(htmlStale, /历史缓存沿用提示/);
+  assert.match(htmlStale, /本次评分包含过期数据/);
   assert.match(htmlStale, /历史缓存（超期沿用）/);
 
   // 4. Advance clock another 7 days (total 15 days > 7d TTL + 7d grace): MUST NOT resurrect expired ancient data
@@ -1714,11 +1783,11 @@ test('IPLens quota/cooldown cache-preservation fallback keeps scores stable with
 
   // 5. INVALID_KEY must NEVER be masked by quota fallback even if fresh cache exists
   const rtAuth = makeMockRuntime({ providerResponses: baseResponses });
-  await runIPLens(nodes, { ...rtAuth, args: { channelProfile: 'custom', enabledChannels: 'ipqs_api', ipqs_key: 'iqk' } });
+  await runIPLens(nodes, { ...rtAuth, args: { queryStrategy: 'full', channelProfile: 'custom', enabledChannels: 'ipqs_api', ipqs_key: 'iqk' } });
   const badKeyRes = await runIPLens(nodes, {
     ...rtAuth,
     transport: async req => req.channel === 'ipqs_api' ? { status: 401, body: '{}' } : rtAuth.transport(req),
-    args: { channelProfile: 'custom', enabledChannels: 'ipqs_api', ipqs_key: 'iqk', forceProviderRefresh: true },
+    args: { queryStrategy: 'full', channelProfile: 'custom', enabledChannels: 'ipqs_api', ipqs_key: 'iqk', forceProviderRefresh: true },
   });
   assert.equal(badKeyRes.proxies[0]._pw.iplens.channelSummary.ipqs_api.state, 'rejected');
   assert.equal(badKeyRes.proxies[0]._pw.iplens.channelSummary.ipqs_api.reason, 'INVALID_KEY');
@@ -1909,4 +1978,181 @@ test('IPLens ux081: strided source-level circuit breaker skips unreachable large
   assert.equal(res3.summary.sourceCircuitSkipped, 0, 'if even 1 strided sample succeeds, circuit breaker MUST NOT trip and all nodes are probed');
   assert.equal(res3.summary.probedRoutes, 24, 'all 4 live + 20 partial nodes probed when strided sample finds 1 live node');
   assert.equal(res3.summary.eipOk, 5);
+});
+
+function v3Verdict({ sc, iq, ok, ix, ab, reporters, vt, otx, pc, ih = 1, flags = {} } = {}, args = {}) {
+  const scores = {};
+  for (const [source, field, value] of [
+    ['scamalytics_api', 'fraud', sc], ['ipqs_api', 'fraud', iq], ['ipok_web', 'risk', ok],
+    ['ipxal_web', 'risk', ix], ['abuseipdb_api', 'abuse_confidence', ab], ['proxycheck_api', 'risk', pc],
+    ['ipapi_api', 'asn_abuse', { label: 'very high' }], ['iphub_api', 'block', ih],
+  ]) if (value !== undefined) scores[source] = { [field]: [{ value }] };
+  const indicators = {
+    'virustotal_api.malicious_engine_hit': [{ value: vt }],
+    'otx_api.pulse_hit': [{ value: otx }],
+    'abuseipdb_api.reporter_count': [{ value: reporters }],
+  };
+  const factors = Object.fromEntries(Object.entries(flags).map(([key, source]) =>
+    [key, { bySource: { [source]: { state: 'detected' } } }]));
+  return evaluateProfileVerdict({ aggregation: { decision: { scores, indicators, factors } } }, parseIPLensConfig(args));
+}
+
+test('v3 grades independent evidence groups, not scores, duplicate reports or network identity', () => {
+  for (const [input, grade] of [
+    [{ pc: 66, ok: 35, ix: 0 }, 'unknown'],
+    [{ sc: 59, ab: 24, ok: 35, pc: 66, flags: { hosting: 'iphub_api', vpn: 'ipqs_api' } }, 'clean'],
+    [{ sc: 60, ab: 0 }, 'moderate'], [{ sc: 89 }, 'moderate'], [{ sc: 90 }, 'elevated'],
+    [{ sc: 20, iq: 1 }, 'moderate'], [{ sc: 94, iq: 99, ok: 99, ix: 99, flags: { bot: 'ipqs_api' } }, 'elevated'],
+    [{ sc: 1, ab: 0, ok: 50 }, 'moderate'], [{ sc: 1, ok: 70 }, 'elevated'],
+    [{ iq: 84, ab: 0 }, 'clean'], [{ iq: 85, ab: 0 }, 'moderate'], [{ iq: 90, ab: 80 }, 'high_risk'],
+    [{ sc: 90, ab: 50, reporters: 2 }, 'elevated'], [{ sc: 90, ab: 50, reporters: 3 }, 'high_risk'],
+    [{ ab: 79 }, 'moderate'], [{ ab: 80 }, 'elevated'], [{ ab: 80, pc: 67 }, 'high_risk'],
+    [{ vt: 0, otx: 0 }, 'moderate'], [{ vt: 0, ab: 0 }, 'clean'], [{ vt: 1, ab: 0 }, 'moderate'],
+    [{ vt: 2, otx: 2 }, 'moderate'], [{ vt: 3, otx: 3 }, 'elevated'], [{ vt: 3, sc: 90 }, 'high_risk'],
+    [{ flags: { tor: 'ipinfo_web' } }, 'high_risk'], [{ flags: { attacker: 'ipdata_api' } }, 'high_risk'],
+  ]) {
+    const v = v3Verdict(input);
+    assert.equal(v.grade, grade, JSON.stringify(input));
+    assert.equal(v.accepted, grade !== 'high_risk');
+    assert.equal(v.profile.reputation.riskModel, 'iplens.v3');
+  }
+  assert.equal(v3Verdict({ sc: 99 }, { riskPolicyMode: 'strict' }).accepted, false);
+  assert.equal(v3Verdict({ sc: 99 }, { riskPolicyMode: 'custom', maxRiskScore: 80 }).accepted, false);
+  assert.equal(v3Verdict({ sc: 99, ab: 80 }, { riskPolicyMode: 'tag-only' }).accepted, true);
+});
+
+test('smart checks IPQS only at one risk group, shares explicit quota exhaustion and recovers after manual testing', async () => {
+  const { apiDiagnostics } = await import('../src/iplens/api-check.mjs');
+  const proxies = [1, 2, 3].map(i => ({ name: 'IP ' + i, type: 'socks5', server: '192.0.2.' + i, port: 1080 }));
+  const eipByServer = Object.fromEntries(proxies.map((p, i) => [p.server, { v4: '203.0.113.' + (i + 1) }]));
+  const args = { channelProfile: 'custom', enabledChannels: 'abuseipdb_api,ipqs_api',
+    queryStrategy: 'smart', addressFamily: 'IPv4', abuseipdb_key: 'mock', ipqs_key: 'mock', riskPolicyMode: 'tag-only' };
+  const clock = { t: Date.now() };
+  let score = 0;
+  let response = { success: false, message: 'You have insufficient credits to make this query. PRIVATE' };
+  const rt = makeMockRuntime({ clock, eipByServer, providerResponses: {
+    abuseipdb_api: ip => ({ data: { ipAddress: ip, abuseConfidenceScore: score, totalReports: 1 } }),
+    ipqs_api: () => response,
+  } });
+  await runIPLens(proxies, { ...rt, args });
+  assert.equal(rt.calls.byChannel.ipqs_api || 0, 0);
+  score = 95;
+  const risky = { ...args, scope: 'quota' };
+  const run = await runIPLens(proxies, { ...rt, args: risky });
+  assert.equal(rt.calls.byChannel.ipqs_api, 1);
+  assert.ok(run.proxies.every(p => p._pw.iplens.grade === 'elevated'));
+  assert.doesNotMatch(JSON.stringify(run), /PRIVATE/);
+  await runIPLens(proxies, { ...rt, args: risky });
+  assert.equal(rt.calls.byChannel.ipqs_api, 1);
+  const opts = { store: rt.cache, configured: ['ipqs'], settings: risky, transport: rt.transport,
+    credential: { api_key: 'mock' } };
+  const paused = await apiDiagnostics(opts);
+  assert.equal(paused.ipqsCreditsExhausted, true);
+  const { createApiSecretsDraft, renderApiSecretsModal } = await import('../src/editor/engine-studio.mjs');
+  const binding = { ...paused, configuredApis: ['ipqs'], secretsFileBound: true };
+  const [, html] = renderApiSecretsModal(createApiSecretsDraft(binding), binding, { online: true });
+  assert.match(html, /<summary[^>]*>.*IPQS 额度已用完.*<\/summary>/);
+  assert.match(html, /自动查询暂停 24 小时/);
+  const afterHours = h => createLayeredCache(rt.cache, { scope: 'quota', now: () => clock.t + h * 3600000 });
+  assert.equal(afterHours(23).isChannelTripped('ipqs_api'), 'CREDITS_EXHAUSTED');
+  assert.equal(afterHours(24).isChannelTripped('ipqs_api'), null);
+  response = cleanProviderFixtures.ipqs_api();
+  assert.equal((await apiDiagnostics({ ...opts, testId: 'ipqs' })).testResult, 'parsed');
+  assert.ok(!(await apiDiagnostics(opts)).ipqsCreditsExhausted);
+  await runIPLens(proxies, { ...rt, args: risky });
+  assert.equal(rt.calls.byChannel.ipqs_api, 5);
+  response = { success: false, message: 'Invalid IPv4 address.' };
+  const other = await apiDiagnostics({ ...opts, testId: 'ipqs' });
+  assert.equal(other.testResult, 'invalid');
+  assert.ok(!other.ipqsCreditsExhausted);
+});
+
+test('v3 reports agree with projected grades, including threat evidence without a numeric score', async () => {
+  const { readQuality } = await import('../src/quality.mjs');
+  const { renderNodeQualityReportHTML } = await import('../src/editor/engine-studio.mjs');
+  const now = Date.parse('2026-12-22T10:00:00Z');
+  for (const [input, rationale] of [
+    [{ sc: 99, iq: 94, ok: 72 }, /1 组提示风险（欺诈评分）/],
+    [{ vt: 2 }, /提示注意/],
+    [{ vt: 3, otx: 5 }, /1 组提示风险（威胁情报）/],
+    [{ ok: 8, pc: 33 }, /缺少核心信誉数据/],
+  ]) {
+    const v = v3Verdict(input);
+    const raw = {
+      schemaVersion: 1, status: 'ok', provider: 'iplens', path: 'direct', pathId: 'a'.repeat(64),
+      checkedAt: '2026-12-22T09:00:00Z', expiresAt: '2026-12-22T11:00:00Z',
+      riskModel: v.profile.reputation.riskModel, attributes: v.attributes, iplens: v,
+    };
+    const projected = readQuality({ _pw: raw }, now);
+    assert.equal(projected.attributes.riskModel, 'iplens.v3');
+    assert.equal(simulateIPLensPolicy([projected], {}, now).items[0].grade, v.grade);
+    assert.match(renderNodeQualityReportHTML(projected), rationale);
+    assert.equal(readQuality({ _pw: raw }, now + 7200000).attributes.riskModel, undefined);
+  }
+});
+
+// Anonymized replay. Only rating inputs are retained, with identical combinations counted once.
+test('v3 reproduces the 67 cached exit ratings without retaining IPs or node metadata', () => {
+  // Count, grade, SC, AB, PC, OK, IX, IH, VT, OTX, distinct reporters, detected flags.
+  const cases = [
+    [2, 'clean', 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 'clean', 0, 0, 0, 3, 0, 0, 0, 0, 0],
+    [1, 'clean', 0, 0, 0, 35, 0, 0, 0, 0, 0],
+    [1, 'clean', 0, 0, 0, 35, 0, 0, 0, 0, 3],
+    [1, 'clean', 0, 0, 0, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 0, 0, 0, 6, 0, 0, 0, 0, 0],
+    [1, 'clean', 0, 0, 33, 0, 0, 0, 0, 0, 1],
+    [1, 'clean', 0, 0, 33, 0, 0, 1, 0, 0, 0],
+    [1, 'clean', 0, 0, 33, 3, 0, 0, 0, 0, 0],
+    [3, 'clean', 0, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 0, 0, 50, 0, 0, 0, 0, 0, 0],
+    [1, 'clean', 0, 0, 50, 0, 0, 1, 0, 0, 1],
+    [3, 'clean', 0, 0, 50, 35, 0, 0, 0, 0, 0],
+    [4, 'clean', 0, 0, 50, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 0, 1, 50, 35, 0, 0, 0, 0, 1],
+    [1, 'clean', 1, 0, 33, 22, 0, 0, 0, 0, 0],
+    [1, 'clean', 15, 0, 33, 3, 0, 1, 0, 0, 0],
+    [2, 'clean', 15, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 2, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 'clean', 2, 0, 33, 0, 0, 0, 0, 0, 0],
+    [2, 'clean', 2, 0, 33, 3, 0, 0, 0, 0, 0],
+    [1, 'clean', 20, 0, 33, 3, 0, 1, 0, 0, 0],
+    [1, 'clean', 20, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 20, 0, 33, 35, 0, 1, 0, 0, 1],
+    [1, 'clean', 22, 0, 0, 35, 0, 0, 0, 0, 0],
+    [2, 'clean', 24, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 39, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 4, 0, 33, 35, 0, 1, 0, 0, 0],
+    [2, 'clean', 42, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 45, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 5, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'clean', 50, 0, 33, 0, 0, 1, 0, 0, 0],
+    [1, 'clean', 6, 0, 0, 3, 0, 0, 0, 0, 0],
+    [1, 'clean', 7, 0, 50, 35, 0, 0, 0, 0, 0],
+    [1, 'elevated', 0, 0, 0, 0, 0, 0, 3, 1, 0],
+    [1, 'elevated', 0, 0, 0, 3, 6, 0, 0, 0, 0, {'abuse': 'ipapi_api'}],
+    [1, 'elevated', 0, 0, 33, 70, 9, 0, 0, 0, 0, {'abuse': 'ipapi_api'}],
+    [1, 'elevated', 0, 6, 0, 70, 14, 0, 1, 1, 2, {'spam': 'ipxal_web'}],
+    [1, 'elevated', 100, 0, 33, 3, 0, 1, 1, 0, 0],
+    [2, 'elevated', 100, 0, 33, 35, 0, 1, 0, 0, 0],
+    [1, 'elevated', 100, 0, 33, 35, 4, 0, 0, 0, 0],
+    [1, 'elevated', 100, 0, 33, 70, 13, 0, 0, 0, 0],
+    [1, 'elevated', 94, 0, 33, 35, 0, 0, 0, 0, 0],
+    [1, 'moderate', 0, 0, 0, 0, 0, 0, 2, 2, 0],
+    [1, 'moderate', 0, 0, 0, 35, 0, 0, 1, 0, 0],
+    [1, 'moderate', 0, 0, 0, 35, 0, 0, 2, 0, 0],
+    [1, 'moderate', 0, 0, 33, 22, 0, 0, 1, 0, 0],
+    [1, 'moderate', 0, 0, 33, 65, 0, 1, 0, 0, 1],
+    [1, 'moderate', 1, 0, 33, 22, 0, 0, 2, 0, 0],
+    [2, 'moderate', 24, 0, 33, 35, 0, 1, 1, 0, 0],
+    [1, 'moderate', 35, 0, 50, 35, 0, 1, 0, 1, 0],
+  ];
+  const counts = {};
+  for (const [n, expected, sc, ab, pc, ok, ix, ih, vt, otx, reporters, flags] of cases) {
+    const result = v3Verdict({ sc, ab, pc, ok, ix, ih, vt, otx, reporters, flags });
+    assert.equal(result.grade, expected);
+    assert.equal(result.accepted, true);
+    counts[result.grade] = (counts[result.grade] || 0) + n;
+  }
+  assert.deepEqual(counts, { clean: 48, moderate: 9, elevated: 10 });
 });

@@ -416,6 +416,8 @@ test('deploy-substore end-to-end: install, verify, GitHub Release upgrade, auto-
       engineScript: 'pipeline',
     });
     assert.equal(installRes.ok, true);
+    assert.match(filesStore.get('Demo-Template').content, /MATCH,漏网之鱼/);
+    assert.equal(JSON.parse(filesStore.get('Demo-Policy').content).profileId, 'demo-prof');
     assert.equal(installRes.probes.workbenchHttp, 200);
     assert.equal(installRes.probes.binding.hasEngineOperator, true);
     assert.equal(installRes.probes.binding.engineMode, 'script');
@@ -537,7 +539,22 @@ test('deploy-substore end-to-end: install, verify, GitHub Release upgrade, auto-
     assert.equal(filesStore.get('Demo-Core').content, v2.files['policy.js']);
 
     // 6. Explicit rollback restores v1 cleanly (script mode & v1 core/workbench)
+    const newFile = { ...structuredClone(filesStore.get('Demo-Inline')), name: 'Demo-New', content: 'mixed-port: 8971' };
+    filesStore.set(newFile.name, newFile);
+    companions.push(newFile);
+    const newOp = { id: 'user-later', type: 'Regex Filter', args: { regex: ['JP'] } };
+    colsStore.get('Demo-Col').process.push(newOp);
+    colsStore.get('Demo-Col').process[1].args.arguments.secretsKey = 'CHANGED_TEST_KEY';
+    const existing = filesStore.get('Demo-Nodes').process[0];
+    const originalId = existing.id;
+    existing.id = 'replacement';
+    await assert.rejects(executeRollback({ client, backupPath: upRes.backupPath }), /Demo-Nodes/);
+    assert.equal(filesStore.get('Demo-Core').content, v2.files['policy.js']);
+    existing.id = originalId;
     const rbRes = await executeRollback({ client, backupPath: upRes.backupPath });
+    assert.deepEqual(colsStore.get('Demo-Col').process.at(-1), newOp);
+    assert.equal(colsStore.get('Demo-Col').process[1].args.arguments.secretsKey, 'CHANGED_TEST_KEY');
+    assert.equal(filesStore.get(newFile.name).content, 'mixed-port: 8971');
     assert.equal(rbRes.ok, true);
     assertCompanions(v1);
     let written = false;
@@ -778,6 +795,7 @@ test('workbench verifies backup and writes, recovers a lost PATCH reply, and che
     const name = url.pathname.split('/').pop();
     const action = url.searchParams.get('pwUpgrade');
     if (action) return Response.json(action === 'backup' ? backup : bundle);
+    if (name === 'files') return Response.json({ data: Object.values(records).filter(f => f.source) });
     if (init.method === 'PATCH') {
       writes++;
       if (mode !== 'ignore') Object.assign(records[name], JSON.parse(init.body));
@@ -801,9 +819,37 @@ test('workbench verifies backup and writes, recovers a lost PATCH reply, and che
   await client.applyUpgrade(active);
   assert.equal(records[names.core].content, v2.files['policy.js']);
   const upgraded = open(v2);
-  await upgraded.rollbackUpgrade((await upgraded.load()).active);
+  const upgradedActive = (await upgraded.load()).active;
+  const count = writes;
+  const late = records.Late = { ...structuredClone(records[names.output]), name: 'Late' };
+  const params = late.process[0].args.arguments;
+  delete params.snapshotFile;
+  Object.assign(params, { mode: 'generate', inlineOverlay: true, collection: 'Other' });
+  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /附属文件/);
+  params.collection = 'Group';
+  late.content = 'proxyflow-overlay: {convert-url-test-to-smart: true, smart-groups: [JP]}';
+  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /不支持/);
+  delete records.Late;
+  const engine = records.Group.process.at(-1);
+  const oldId = engine.id;
+  engine.id = 'replacement';
+  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /引擎标识/);
+  assert.equal(writes, count, 'failed preflight must not issue a PATCH');
+  engine.id = oldId;
+  await upgraded.rollbackUpgrade(upgradedActive);
   assert.deepEqual(records, original);
   mode = 'conflict';
   await assert.rejects(client.applyUpgrade(active), /未能确认恢复 Demo-Core/);
   assert.equal(records[names.core].content, 'external edit');
+});
+
+test('CLI suppresses backend paths, file names and arbitrary server error bodies', async () => {
+  for (const body of ['<html>private-marker</html>', JSON.stringify({ error: { code: 'private-marker', message: 'private-marker' } })]) {
+    const client = createSubStoreClient({ baseUrl: 'https://example.invalid/private-marker',
+      fetchFn: async () => new Response(body, { status: 502 }) });
+    await assert.rejects(client.fetchRenderedFile('private-marker', 'k=private-marker'), error => {
+      assert.equal(error.message, 'E_SUBSTORE_HTTP_502 (GET file)');
+      return true;
+    });
+  }
 });

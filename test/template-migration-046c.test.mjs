@@ -19,7 +19,10 @@ async function fixture() {
   const nodes = await parseNodeObjects(['Manual', 'Automatic', 'Landing'].map((name, i) =>
     ({ name, type: 'socks5', server: '192.0.2.4', port: 12000 + i })), 'Example');
   const snapshot = { ...emptySnapshot(policy), nodes };
-  return (await planTemplateImport({ policy, snapshot }, template(group('Region', [auto.name]), auto))).next;
+  // Simulate an existing, already configured workspace (a fresh empty child now blocks).
+  const base = await planTemplateImport({ policy, snapshot }, template(group('Region', [auto.name]),
+    { ...auto, proxies: ['REJECT'] }));
+  return base.next;
 }
 
 test('C01: removing a template child trims fixed and order for either parent type, only in the proposed policy', async () => {
@@ -30,7 +33,8 @@ test('C01: removing a template child trims fixed and order for either parent typ
     assert.deepEqual(plan.referenceChanges, [{ parent: 'Region', child: auto.name, target: null }]);
     assert.deepEqual(plan.removedSettings, [auto.name]);
     assert.deepEqual(plan.next.policy.workbench.memberships.Region, { fixed: [], order: [] });
-    assert.deepEqual(output(plan.next, 'Region'), ['REJECT']);
+    assert.deepEqual(plan.next.policy.workbench.pendingImport, ['Region']);
+    assert.equal(compile(plan.next).ok, false);
     assert.deepEqual(project, original);
   }
 });
@@ -43,7 +47,8 @@ test('C01: child retained across a parent type change or interval edit keeps bot
   memberships.Region.order.unshift(manual.id);
   memberships[auto.name] = { rule: { field: 'name', op: 'equals', values: [automatic.name] } };
   for (const type of ['select', 'url-test']) {
-    const plan = await planTemplateImport(project, template(group('Region', [auto.name], type), { ...auto, interval: 600 }));
+    const plan = await planTemplateImport(project, template(group('Region', [auto.name], type), { ...auto, interval: 600 }),
+      { intent: 'edit', members: 'keep' });
     assert.deepEqual(plan.referenceChanges, []);
     assert.deepEqual(plan.next.policy.workbench.memberships, memberships);
     assert.deepEqual(output(plan.next, 'Region'), [manual.name, auto.name]);
@@ -65,12 +70,14 @@ test('C01: multiple parents, explicit rename and removal preserve custom groups,
   };
   workbench.memberships.Custom = { fixed: [auto.name], order: [auto.name] };
   const input = template(group('Region', ['DIRECT']), { ...auto, name: 'Next' });
-  const removed = await planTemplateImport(project, input);
+  const removed = await planTemplateImport(project, input, { members: 'keep' });
   assert.deepEqual(removed.referenceChanges.map(change => change.parent), ['Region', 'Custom']);
   assert.deepEqual(removed.next.policy.workbench.memberships.Region.order, [manual.id, 'DIRECT', 'i1-path', 'Custom']);
-  assert.deepEqual(output(removed.next, 'Region'), ['Manual', 'DIRECT', 'Route', 'Custom', 'Automatic']);
-  assert.deepEqual(output(removed.next, 'Custom'), ['REJECT']);
-  const mapped = await planTemplateImport(project, input, { groupMappings: { [auto.name]: 'Next' } });
+  assert.deepEqual(compile(removed.next).groups.find(row => row.group === 'Region').finalNames,
+    ['Manual', 'DIRECT', 'Route', 'Custom', 'Automatic']);
+  assert.deepEqual(removed.next.policy.workbench.pendingImport, ['Custom']);
+  assert.equal(compile(removed.next).ok, false);
+  const mapped = await planTemplateImport(project, input, { intent: 'edit', members: 'keep', groupMappings: { [auto.name]: 'Next' } });
   assert.deepEqual(mapped.referenceChanges, ['Region', 'Custom'].map(parent => ({ parent, child: auto.name, target: 'Next' })));
   assert.deepEqual(output(mapped.next, 'Region'), ['Manual', 'DIRECT', 'Next', 'Route', 'Custom', 'Automatic']);
   assert.deepEqual(output(mapped.next, 'Custom'), ['Next']);
@@ -81,14 +88,15 @@ test('C01: aliases belong to their base, incoming parent and child names resolve
   const alias = updateGroup(await fixture(), auto.name, group('Fast', undefined, 'url-test'));
   const project = updateGroup(alias, 'Region', group('Chosen'));
   const input = { 'proxy-groups': [group('Region', ['Next']), group('Next')], rules: ['MATCH,Chosen'] };
-  const mapped = await planTemplateImport(project, input, { groupMappings: { [auto.name]: 'Next' } });
+  const mapped = await planTemplateImport(project, input, { intent: 'edit', members: 'keep', groupMappings: { [auto.name]: 'Next' } });
   assert.deepEqual(mapped.referenceChanges, [{ parent: 'Chosen', child: 'Fast', target: 'Fast' }]);
-  assert.deepEqual(mapped.next.policy.workbench.memberships, { Chosen: { fixed: ['Fast'], order: ['Fast'] } });
+  assert.deepEqual(mapped.next.policy.workbench.memberships, { Chosen: { fixed: ['Fast'], order: ['Fast'] }, Fast: { fixed: ['REJECT'], order: ['REJECT'] } });
   assert.deepEqual(output(mapped.next, 'Chosen'), ['Fast']);
   const removed = await planTemplateImport(project, { ...input, 'proxy-groups': [group('Region')] });
   assert.deepEqual(removed.removedGroups, [auto.name]);
   assert.deepEqual(removed.referenceChanges, [{ parent: 'Chosen', child: 'Fast', target: null }]);
-  assert.deepEqual(output(removed.next, 'Chosen'), ['REJECT']);
+  assert.deepEqual(removed.next.policy.workbench.pendingImport, ['Chosen']);
+  assert.equal(compile(removed.next).ok, false);
   for (const collision of [alias, updateGroup(await fixture(), null, group('Fast'))]) {
     await assert.rejects(planTemplateImport(collision, template(group('Region'), auto, group('Fast'))), /E_TEMPLATE_GROUP_MAP_CONFLICT/);
   }
@@ -108,6 +116,9 @@ test('C01: unknown fixed references and ambiguous rank keys are retained with di
   for (const key of [project.snapshot.nodes[0].id, 'i1-path']) {
     const collision = await fixture();
     collision.template['proxy-groups'][1].name = key;
+    const specs = collision.policy.workbench.memberships;
+    specs[key] = specs[auto.name];
+    delete specs[auto.name];
     collision.policy.workbench.memberships.Region = { fixed: [key], order: [key] };
     collision.policy.groups.Region = { mode: 'manual', members: [key] };
     const result = await planTemplateImport(collision, template(group('Region')));
@@ -157,12 +168,18 @@ test('C01: explicit imports cannot discard manual exclusions or replace an indep
   const rule = { field: 'name', op: 'equals', values: [automatic.name] };
   project.policy.groups.Region = { mode: 'hybrid', match: { anyOf: [] }, include: [manual.id], exclude: [other.id] };
   project.policy.workbench.memberships.Region.rule = rule;
-  const plan = await planTemplateImport(project, template(group('Region', [automatic.name, other.name])));
-  assert.deepEqual(plan.next.policy.groups.Region.include, [manual.id, automatic.id]);
+  const input = template(group('Region', [automatic.name, other.name]));
+  const plan = await planTemplateImport(project, input);
+  assert.deepEqual(plan.next.policy.groups.Region.include, [manual.id]);
   assert.deepEqual(plan.next.policy.groups.Region.exclude, [other.id]);
   assert.deepEqual(plan.next.policy.workbench.memberships.Region.rule, rule);
-  assert.deepEqual(output(plan.next, 'Region'), ['Automatic', 'Manual']);
-  assert.ok(plan.referenceWarnings.some(warning => warning.includes(other.name)));
+  assert.equal(plan.conflicts[0].keep.excluded, 1);
+  assert.equal(compile(plan.next).ok, false);
+  const keep = await planTemplateImport(project, input, { members: 'keep' });
+  assert.deepEqual(output(keep.next, 'Region'), ['Automatic', 'Manual']);
+  const file = await planTemplateImport(project, input, { members: 'file' });
+  assert.deepEqual(output(file.next, 'Region'), ['Automatic', 'Landing']);
+  assert.equal(file.next.policy.workbench.memberships.Region.rule, undefined);
 
   const dynamic = await planTemplateImport(project, template({
     ...group('Region'), 'include-all-proxies': true, filter: 'Manual', 'empty-fallback': 'REJECT',
@@ -190,6 +207,6 @@ test('C01: a deleted child alias cannot become a same-named physical node on rei
 test('C01: editing visibility must not pin the old template type when a parent changes to url-test', async () => {
   const project = updateGroup(await fixture(), 'Region', { ...group('Region'), hidden: true });
   const parent = { ...auto, name: 'Region', proxies: [auto.name] };
-  const { next } = await planTemplateImport(project, template(parent, auto));
+  const { next } = await planTemplateImport(project, template(parent, auto), { intent: 'edit' });
   assert.deepEqual(compile(next).config['proxy-groups'][0], { ...parent, hidden: true });
 });

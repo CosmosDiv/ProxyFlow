@@ -1,6 +1,7 @@
 import { referencedPhysicalIds } from './resource-refs.mjs';
 import { digestIdentity } from './identity.mjs';
 import { describePaths } from './quality-path.mjs';
+import { resourceRole } from './workbench.mjs';
 
 export const connectionMode = 'connection-v1';
 export const effectiveNodeId = node => node.nativePathId ?? node.connectionId ?? node.id;
@@ -105,10 +106,12 @@ function sameSourceEquivalent(family) {
     JSON.stringify([row.detection ?? null, row.attributes ?? {}]) === meta);
 }
 
-function collapseSameSource(family, globalRule, customName, isAllowed = false) {
+function collapseSameSource(family, globalRule, customName, isAllowed = false, frontRule, workbench) {
   const hasCustom = typeof customName === 'string';
   const ordered = family.slice().sort(byOrigin);
-  const effectiveRule = isAllowed ? undefined : globalRule;
+  const role = workbench ? resourceRole(family[0], workbench) : 'normal';
+  const activeRule = role === 'front' ? frontRule : globalRule;
+  const effectiveRule = isAllowed ? undefined : activeRule;
   const matches = row => effectiveRule({ ...row, ...(hasCustom ? { name: customName } : {}), sourceIds: [row.sourceId] });
   const surviving = effectiveRule ? ordered.filter(matches) : ordered;
   const filteredNames = distinct(ordered.filter(row => effectiveRule && !matches(row)).map(row => row.name));
@@ -142,7 +145,7 @@ function collapseSameSource(family, globalRule, customName, isAllowed = false) {
   };
 }
 
-function collapse(rows, report, globalRule, customName, isAllowed = false) {
+function collapse(rows, report, globalRule, customName, isAllowed = false, frontRule, workbench) {
   const [first] = rows;
   const hasCustom = typeof customName === 'string';
   const rejectedSources = new Set(rows.filter(row => !row.eligibility?.accepted).map(row => row.sourceId));
@@ -162,7 +165,10 @@ function collapse(rows, report, globalRule, customName, isAllowed = false) {
   const ordinary = admittedAll.filter(row => !row.autoReason);
   const candidates = ordinary.length ? ordinary : admittedAll;
   const orderedAdmitted = candidates.slice().sort(byOrigin);
-  const effectiveRule = isAllowed ? undefined : globalRule;
+  const identity = effectiveNodeId(first);
+  const role = workbench ? resourceRole({ id: identity, observedSources }, workbench) : 'normal';
+  const activeRule = role === 'front' ? frontRule : globalRule;
+  const effectiveRule = isAllowed ? undefined : activeRule;
   const surviving = [];
   const filteredNames = [];
   if (effectiveRule && orderedAdmitted.length) {
@@ -201,13 +207,13 @@ function collapse(rows, report, globalRule, customName, isAllowed = false) {
     id: effectiveNodeId(first), resourceId: undefined, inputNames, observedNames, blockedNames,
     ...(filteredNames.length ? { filteredNames: distinct(filteredNames) } : {}),
     sourceIds, observedSources, sourceUnknown, count: rows.length,
-    ...(globalRule ? { survivingCount: surviving.length } : {}),
+    ...(activeRule ? { survivingCount: surviving.length } : {}),
     ...(preFilterReason ? { preFilterReason } : {}),
     attributes: accepted ? attributes : {}, ...(exempt ? { detection: { status: 'exempt' } } : {}),
     eligibility: { accepted } };
 }
 
-function connectionRows(nodes, report, globalRule, customNames, globalAllow) {
+function connectionRows(nodes, report, globalRule, customNames, globalAllow, frontRule, workbench) {
   const families = new Map();
   const routes = new Map();
   for (const node of nodes) {
@@ -232,12 +238,12 @@ function connectionRows(nodes, report, globalRule, customNames, globalAllow) {
       report('E_RESOURCE_PATH_CONFLICT', 'snapshot.nodes', family.slice().sort(byOrigin)[0].name);
     }
     const customName = typeof customNames?.[identity] === 'string' ? customNames[identity] : undefined;
-    output.push(collapse(family, report, globalRule, customName, Boolean(globalAllow?.has(identity))));
+    output.push(collapse(family, report, globalRule, customName, Boolean(globalAllow?.has(identity)), frontRule, workbench));
   }
   return output;
 }
 
-function legacyRows(nodes, report, globalRule, customNames, globalAllow) {
+function legacyRows(nodes, report, globalRule, customNames, globalAllow, frontRule, workbench) {
   const families = new Map();
   for (const node of nodes) {
     if (!node?.id || typeof node.name !== 'string') continue;
@@ -260,7 +266,7 @@ function legacyRows(nodes, report, globalRule, customNames, globalAllow) {
     }
     if (sameSourceEquivalent(family)) {
       const customName = typeof customNames?.[node.id] === 'string' ? customNames[node.id] : undefined;
-      output.push(collapseSameSource(family, globalRule, customName, Boolean(globalAllow?.has(node.id))));
+      output.push(collapseSameSource(family, globalRule, customName, Boolean(globalAllow?.has(node.id)), frontRule, workbench));
       continue;
     }
     // Cannot prove same-source equivalence: emit ONE consolidated diagnostic listing involved raw names,
@@ -286,7 +292,8 @@ function legacyRows(nodes, report, globalRule, customNames, globalAllow) {
   return output;
 }
 
-export function evaluateObservations(rawNodes, resources, policy, globalRule) {
+export function evaluateObservations(rawNodes, resources, policy, globalRule, ...rest) {
+  const frontRule = rest.length ? rest[0] : globalRule;
   const mode = policy?.workbench?.resourceIdentity;
   const customNames = policy?.workbench?.names;
   const restored = new Set(policy?.workbench?.restored);
@@ -351,14 +358,19 @@ export function evaluateObservations(rawNodes, resources, policy, globalRule) {
     let mergedSourceMatch = false;
     let customNameFiltered = false;
     let globalAllowed = false;
-    if (!reason && globalRule) {
-      const evalNode = { ...node, name: evalName, sourceIds: evalSourceIds, sourceUnknown: evalSourceUnknown };
-      const passed = Boolean(globalRule(evalNode));
+    let frontTransitKept = false;
+    const obsRole = rep?.role ?? (policy?.workbench
+      ? resourceRole(mode === connectionMode && effectiveId ? { id: effectiveId, observedSources: evalSourceIds } : (node ?? {}), policy.workbench)
+      : 'normal');
+    const activeRule = obsRole === 'front' ? frontRule : globalRule;
+    const evalNode = { ...node, name: evalName, sourceIds: evalSourceIds, sourceUnknown: evalSourceUnknown };
+    if (!reason && activeRule) {
+      const passed = Boolean(activeRule(evalNode));
       const isAllowed = Boolean(effectiveId && globalAllow.has(effectiveId));
       const provenanceMerged = mode === connectionMode &&
         (evalSourceIds.length > rawSourceIds.length || evalSourceUnknown !== rawSourceUnknown);
       const passedSingleSource = provenanceMerged
-        ? Boolean(globalRule({ ...node, name: evalName, sourceIds: rawSourceIds, sourceUnknown: rawSourceUnknown }))
+        ? Boolean(activeRule({ ...node, name: evalName, sourceIds: rawSourceIds, sourceUnknown: rawSourceUnknown }))
         : passed;
       if (isAllowed) {
         if (!passed) globalAllowed = true;
@@ -367,7 +379,7 @@ export function evaluateObservations(rawNodes, resources, policy, globalRule) {
         if (provenanceMerged && passedSingleSource) {
           connectionFiltered = true;
         } else if (customName !== undefined &&
-            globalRule({ ...node, name: node?.name ?? '', sourceIds: evalSourceIds, sourceUnknown: evalSourceUnknown })) {
+            activeRule({ ...node, name: node?.name ?? '', sourceIds: evalSourceIds, sourceUnknown: evalSourceUnknown })) {
           customNameFiltered = true;
         }
       } else if (rep?.reason === 'GLOBAL_FILTER') {
@@ -376,6 +388,9 @@ export function evaluateObservations(rawNodes, resources, policy, globalRule) {
       } else if (provenanceMerged && evalSourceIds.length > 1 && !passedSingleSource) {
         mergedSourceMatch = true;
       }
+    }
+    if (!reason && !globalAllowed && obsRole === 'front' && globalRule && activeRule !== globalRule && !globalRule(evalNode)) {
+      frontTransitKept = true;
     }
     return {
       index,
@@ -390,20 +405,22 @@ export function evaluateObservations(rawNodes, resources, policy, globalRule) {
       accepted,
       reason,
       ...(globalAllowed ? { globalAllowed: true } : {}),
+      ...(frontTransitKept ? { frontTransitKept: true } : {}),
       ...(connectionFiltered ? { connectionFiltered: true } : {}),
       ...(mergedSourceMatch ? { mergedSourceMatch: true } : {}),
       ...(customNameFiltered ? { customNameFiltered: true } : {}),
-      role: rep?.role ?? 'normal',
+      role: obsRole,
       representativeName: rep?.name ?? rep?.originalName ?? evalName,
     };
   });
 }
 
-export function resourceInputs(nodes, policy, report = () => {}, globalRule = undefined) {
+export function resourceInputs(nodes, policy, report = () => {}, globalRule = undefined, ...rest) {
+  const frontRule = rest.length ? rest[0] : globalRule;
   const mode = policy?.workbench?.resourceIdentity;
   const customNames = policy?.workbench?.names;
   const globalAllow = policy?.workbench?.globalAllow?.length ? new Set(policy.workbench.globalAllow) : undefined;
   if (mode === 'source-v1') return disambiguateNames(scopedRows(nodes, policy, report), report);
-  if (mode === connectionMode) return disambiguateNames(connectionRows(nodes, report, globalRule, customNames, globalAllow), report);
-  return legacyRows(nodes, report, globalRule, customNames, globalAllow);
+  if (mode === connectionMode) return disambiguateNames(connectionRows(nodes, report, globalRule, customNames, globalAllow, frontRule, policy?.workbench), report);
+  return legacyRows(nodes, report, globalRule, customNames, globalAllow, frontRule, policy?.workbench);
 }

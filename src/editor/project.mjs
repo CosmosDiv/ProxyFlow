@@ -1,6 +1,7 @@
+import { effectiveGlobalRule, frontGlobalRule } from '../quality-filter.mjs';
 import validateSnapshot from '../../node_modules/.cache/proxy-workflow/validate-snapshot.cjs';
 import { compile } from '../compile.mjs';
-import { isRecord, parsePolicy, parseTemplate } from '../data.mjs';
+import { isRecord, parseSnapshot, parseTemplate } from '../data.mjs';
 import { isNotice, readQuality } from '../quality.mjs';
 import { previewNodeForm } from '../nodeform/engine.mjs';
 import { readPolicyEngineConfig } from './engine-studio.mjs';
@@ -30,17 +31,18 @@ export const emptySnapshot = policy => ({
 });
 
 export function readSnapshot(text, active) {
-  const data = parsePolicy(text);
-  if (!validateSnapshot(data) || !Number.isFinite(Date.parse(data.capturedAt)) || (active && (
+  const data = parseSnapshot(text);
+  if (!validateSnapshot(data) || !Number.isFinite(Date.parse(data.capturedAt))) throw new Error('E_ONLINE_SNAPSHOT_FORMAT');
+  if (active && (
     data.profileId !== active.profileId || !data.generation ||
     ['collection', 'policyFile', 'templateFile'].some(key => data.generation[key] !== active[key]) ||
-    data.generation.fileName !== active.outputFile))) throw new Error('E_ONLINE_SNAPSHOT_BINDING');
+    data.generation.fileName !== active.outputFile)) throw new Error('E_ONLINE_SNAPSHOT_BINDING');
   return data;
 }
 
 export function readInspectionSnapshot(text, active) {
-  const data = parsePolicy(text);
-  if (!validateSnapshot(data) || data.kind !== 'preview' || data.profileId !== active?.profileId ||
+  const data = readSnapshot(text);
+  if (data.profileId !== active?.profileId ||
       data.admission !== (active.admission ?? 'upstream') || data.completeness !== 'complete' ||
       data.generation !== undefined || data.revision !== undefined) {
     throw new Error('E_ONLINE_INSPECT_BINDING');
@@ -137,16 +139,48 @@ export function projectLiveSnapshot(project) {
   };
 }
 
+const NO_SNAPSHOT_DIAGNOSTICS = new Set([
+  'E_NO_ACCEPTED_NODES',
+  'E_EMPTY_GROUP',
+  'E_SOURCE_ROLE_MISSING',
+  'E_DERIVED_SOURCE',
+  'E_CHAIN_BINDING_OWNER',
+  'W_ROLE_OWNER_MISSING',
+  'W_LINE_PAUSED',
+  'W_NODE_MISSING',
+  'W_NODE_REJECTED',
+  'W_CHAIN_NODE_MISSING',
+  'W_INSTANCE_SOURCE',
+  'W_DEFAULT_SELECTED_MISSING',
+  'I_EMPTY_GROUP_REJECT_FALLBACK',
+  'I_EMPTY_FRONT_GROUP_REJECT_FALLBACK',
+]);
+
 export function evaluate(project) {
-  if (!project.template || !project.snapshot) return { ok: false, groups: [], diagnostics: [], resources: [] };
+  if (!project.template) return { ok: false, groups: [], diagnostics: [], resources: [] };
+  if (!project.snapshot) {
+    const result = compile({ ...project, snapshot: emptySnapshot(project.policy) });
+    const hasNativeBindings = Object.keys(project.policy?.workbench?.nativeBindings ?? {}).length > 0;
+    const diagnostics = result.diagnostics.filter(d =>
+      !NO_SNAPSHOT_DIAGNOSTICS.has(d.code) && (!hasNativeBindings || d.code !== 'E_RULE_TARGET'));
+    const { config: _omit, ...rest } = result;
+    return { ...rest, ok: false, diagnostics, resources: [], observations: [], pausedLines: [] };
+  }
   const live = projectLiveSnapshot(project);
-  return compile(live.namingPreviewChanged ? { ...project, snapshot: live.snapshot } : project);
+  const result = compile(live.namingPreviewChanged ? { ...project, snapshot: live.snapshot } : project);
+  // The same pending group can also be reported empty by both compiler passes.
+  const pending = new Set(result.diagnostics.filter(d => d.code === 'E_STANDARD_IMPORT_PENDING').map(d => d.detail));
+  if (pending.size) result.diagnostics = result.diagnostics.filter(d =>
+    d.code !== 'E_EMPTY_GROUP' || !pending.has(d.path.replace(/^(?:proxy-)?groups\./, '')));
+  return result;
 }
 
 export function effectiveSnapshot(project) {
   const live = projectLiveSnapshot(project);
-  const globalRule = workbenchRule(project.policy?.workbench?.globalRule, () => {}, 'workbench.globalRule');
-  return { ...live.snapshot, nodes: resourceInputs(live.snapshot.nodes, project.policy, () => {}, globalRule) };
+  const wb = project.policy?.workbench;
+  const globalRule = workbenchRule(effectiveGlobalRule(wb), () => {}, 'workbench.globalRule');
+  const frontRule = workbenchRule(frontGlobalRule(wb), () => {}, 'workbench.globalRule');
+  return { ...live.snapshot, nodes: resourceInputs(live.snapshot.nodes, project.policy, () => {}, globalRule, frontRule) };
 }
 
 // Notices sharing an accepted connection remain individual source observations.
@@ -166,9 +200,10 @@ export function resourceView(project, evaluated) {
   const live = projectLiveSnapshot(project);
   const snapshot = live.snapshot;
   const settings = policy.workbench ?? {};
-  const globalRule = workbenchRule(settings.globalRule, () => {}, 'workbench.globalRule');
+  const globalRule = workbenchRule(effectiveGlobalRule(settings), () => {}, 'workbench.globalRule');
+  const frontRule = workbenchRule(frontGlobalRule(settings), () => {}, 'workbench.globalRule');
   const resources = new Map((evaluated.resources ?? []).map(node => [node.id ?? 'name:' + node.name, node]));
-  const nodes = resourceInputs(snapshot?.nodes ?? [], policy, () => {}, globalRule).map(node => {
+  const nodes = resourceInputs(snapshot?.nodes ?? [], policy, () => {}, globalRule, frontRule).map(node => {
     const key = node.id ?? 'name:' + node.name;
     const res = resources.get(key);
     return {
@@ -177,6 +212,7 @@ export function resourceView(project, evaluated) {
       currentName: res?.name ?? settings.names?.[node.id] ?? node.name,
       reason: res?.reason ?? (!node.eligibility.accepted ? 'UPSTREAM_REJECTED' : null),
       globalAllowed: Boolean(res?.globalAllowed),
+      frontTransitKept: Boolean(res?.frontTransitKept),
       role: resourceRole(node, settings),
       kind: 'node',
     };
@@ -187,13 +223,23 @@ export function resourceView(project, evaluated) {
   const groups = layout.map(edit => {
     const base = original.find(group => group.name === edit.base);
     const templateMembers = Array.isArray(base?.proxies) ? base.proxies.filter(member => typeof member === 'string') : [];
+    const membership = Object.hasOwn(settings.memberships ?? {}, edit.name) ? settings.memberships[edit.name] : undefined;
+    const fixedMembers = membership?.fixed ?? templateMembers;
+    const orderedFixedMembers = membership?.order?.length
+      ? [...fixedMembers].sort((a, b) => {
+          const ra = membership.order.indexOf(a);
+          const rb = membership.order.indexOf(b);
+          return (ra === -1 ? Infinity : ra) - (rb === -1 ? Infinity : rb);
+        })
+      : fixedMembers;
     const resolved = evaluated.groups.find(group => group.group === edit.name);
     const emptyFallback = resolved?.emptyFallback;
+    const emptyReason = resolved?.emptyReason;
     const frontEmptyFallback = Boolean(resolved?.frontEmptyFallback);
-    const outputMembers = resolved?.finalNames ?? templateMembers;
+    const outputMembers = resolved?.finalNames ?? orderedFixedMembers;
     const members = resolved
       ? (emptyFallback ? resolved.finalNames.filter(name => name !== emptyFallback) : resolved.finalNames)
-      : templateMembers;
+      : orderedFixedMembers;
     const resolvedIcon = edit.icon !== undefined
       ? (typeof edit.icon === 'string' && edit.icon.trim() ? edit.icon.trim() : undefined)
       : (typeof base?.icon === 'string' && base.icon.trim() ? base.icon.trim() : undefined);
@@ -201,11 +247,11 @@ export function resourceView(project, evaluated) {
     const iconOverride = edit.icon !== undefined;
     const { icon: _ignoredIcon, ...baseAndEdit } = { ...base, ...edit };
     return { ...baseAndEdit, ...(resolvedIcon ? { icon: resolvedIcon } : {}), templateIcon, iconOverride, key: 'group:' + edit.name, kind: 'group', role: settings.groupRoles?.includes(edit.name) ? 'front' : 'normal',
-      fixed: resolved?.fixedReferences ?? templateMembers, members, outputMembers, emptyFallback, frontEmptyFallback,
+      fixed: resolved?.fixedReferences ?? fixedMembers, members, outputMembers, emptyFallback, emptyReason, frontEmptyFallback,
       resolved: !!resolved, automatic: resolved?.autoIds ?? [], included: resolved?.includedIds ?? [], finalIds: resolved?.finalIds ?? [],
       dynamic: dynamicFields.some(key => Object.hasOwn(base ?? {}, key)),
       setting: Object.hasOwn(policy.groups ?? {}, edit.name) ? policy.groups[edit.name] : undefined,
-      membership: Object.hasOwn(settings.memberships ?? {}, edit.name) ? settings.memberships[edit.name] : undefined };
+      membership };
   });
   const entries = policy.chains?.overrides ?? {};
   const lineNames = new Map(evaluated.lineNames ?? []);
@@ -216,5 +262,47 @@ export function resourceView(project, evaluated) {
     paused: pausedMap.has(id), pauseReason: pausedMap.get(id)?.reason ?? null,
     active: !pausedMap.has(id) && lineNames.has(id),
   }));
-  return { nodes, observations: evaluated.observations ?? [], groups, lines, pausedLines: evaluated.pausedLines ?? [], namingPreviewChanged: live.namingPreviewChanged };
+  const declaredDependencies = new Map();
+  const vertexLabels = new Map();
+  for (const [k, list] of evaluated.dependencies ?? []) declaredDependencies.set(k, [...list]);
+  const nodesById = new Map(nodes.filter(n => n.id).map(n => [n.id, n]));
+  const linesById = new Map(lines.map(l => [l.id, l]));
+  for (const node of nodesById.values()) {
+    const v = 'node:' + node.id;
+    vertexLabels.set(v, node.currentName ?? node.name);
+    const t = entries[node.id];
+    if (t?.kind === 'group') declaredDependencies.set(v, [t.name]);
+    else if (t?.kind === 'node') declaredDependencies.set(v, ['node:' + t.id]);
+  }
+  for (const line of lines) {
+    const v = 'line:' + line.id;
+    vertexLabels.set(v, line.currentName ?? line.name);
+    const t = line.target;
+    if (t?.kind === 'group') declaredDependencies.set(v, [t.name]);
+    else if (t?.kind === 'node') {
+      const fn = nodesById.get(t.id);
+      const targets = ['node:' + t.id];
+      if (fn && !fn.reason) targets.push(fn.currentName ?? fn.name);
+      declaredDependencies.set(v, targets);
+    }
+  }
+  for (const g of groups) {
+    const edges = new Set([...(declaredDependencies.get(g.name) ?? []), ...(g.fixed ?? []), ...(g.members ?? [])]);
+    const inc = policy.groups?.[g.name]?.include ?? policy.groups?.[g.name]?.members ?? [];
+    for (const id of Array.isArray(inc) ? inc : []) {
+      if (linesById.has(id)) edges.add('line:' + id);
+      else if (nodesById.has(id) && entries[id]) edges.add('node:' + id);
+    }
+    declaredDependencies.set(g.name, [...edges]);
+  }
+  return {
+    nodes,
+    observations: evaluated.observations ?? [],
+    groups,
+    lines,
+    pausedLines: evaluated.pausedLines ?? [],
+    namingPreviewChanged: live.namingPreviewChanged,
+    declaredDependencies,
+    vertexLabels,
+  };
 }

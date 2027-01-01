@@ -15,7 +15,7 @@ export const refreshScopeParameter = 'pwRefresh';
 export const refreshTargetParameter = 'pwTarget';
 export const generationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const refreshScopePattern = /^(?:node|eip|full)$/;
-export const refreshTargetPattern = /^[A-Za-z0-9_.:-]{4,128}$/;
+export const refreshTargetPattern = /^(?:[A-Za-z0-9_.:-]{4,128}|n1-[a-f0-9]{64}(?:,n1-[a-f0-9]{64}){1,49})$/;
 export const upgradeActionPattern = /^(?:status|check|fetch|backup)$/;
 
 export function persistentSnapshots(store, key) {

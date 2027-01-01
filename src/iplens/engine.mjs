@@ -9,6 +9,7 @@ import {
   EIP_ENDPOINTS,
   classifyTransportError,
   createSecretScrubber,
+  createSubStoreTransport,
   extractPlainIp,
   fetchChannelJson,
   httpCircuitReason,
@@ -19,7 +20,7 @@ import { EVIDENCE_STALE_GRACE_HOURS, createLayeredCache } from './cache.mjs';
 import { IPLENS_CONTRACT } from './contract.mjs';
 import { buildEvidenceProfile, canonicalIP, parseProviderResponse } from './parser.mjs';
 import { evaluateProfileVerdict, exemptSubscription } from './policy.mjs';
-import { CHANNEL_QUOTA_PROFILES, IPLENS_VERSION, parseIPLensConfig } from './schema.mjs';
+import { CHANNEL_QUOTA_PROFILES, IPLENS_VERSION, RISK_MODEL, parseIPLensConfig } from './schema.mjs';
 
 const DEAD_ENV_MIN_LIVE = 8;
 const DEAD_ENV_HEALTHY_RATE = 0.75;
@@ -228,24 +229,6 @@ function synchronizeReferences(inputProxies, outputProxies, keptProxies) {
     }
   }
   return rewritten;
-}
-
-function createSubStoreTransport($) {
-  return async req => {
-    const method = String(req.method || 'GET').toLowerCase();
-    const opt = {
-      url: req.url,
-      headers: req.headers || {},
-      timeout: req.timeoutMs || 10000,
-      ...(req.proxy ? { proxy: req.proxy } : {}),
-      ...(req.body !== undefined ? { body: req.body } : {}),
-    };
-    const r = await $.http[method](opt);
-    return {
-      status: Number(r?.statusCode ?? r?.status ?? r?.response?.statusCode ?? 0),
-      body: String(r?.body ?? ''),
-    };
-  };
 }
 
 function createSubStoreMetaController($, httpMeta) {
@@ -501,9 +484,10 @@ export async function runIPLens(proxies = [], runtime = {}) {
 
   const refreshTargets = new Set(config.refreshTargetNodeIds || []);
   const targetedOnly = refreshTargets.size > 0 && !config.forceEipRefresh && !config.forceProviderRefresh;
-  const forceEipFor = item => config.forceEipRefresh || refreshTargets.has(item.nodeId);
-  const forceProviderForItem = item => config.forceProviderRefresh || refreshTargets.has(item.nodeId);
-  const allowStaleForItem = item => targetedOnly && !refreshTargets.has(item.nodeId);
+  const targeted = item => refreshTargets.has(item.path.kind === 'chain' ? 'n1-' + item.path.id : item.nodeId);
+  const forceEipFor = item => config.forceEipRefresh || targeted(item);
+  const forceProviderForItem = item => config.forceProviderRefresh || targeted(item);
+  const allowStaleForItem = item => targetedOnly && !targeted(item);
 
   try {
     // Step 3: EIP Cache Lookup + Deduplicated Live Probe
@@ -991,7 +975,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
       summary.providerRequests++;
       const response = await transport(req);
       // Stop siblings before the adapter processes a second step or the slot is released.
-      const reason = httpCircuitReason(Number(response?.status ?? response?.statusCode));
+      const reason = httpCircuitReason(Number(response?.status ?? response?.statusCode), req.channel, response?.body);
       if (reason) cache.tripChannel(req.channel, reason);
       return response;
     };
@@ -1012,7 +996,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
           return sendProviderRequest(req);
         });
       };
-      if (!interval) return dispatch();
+      if (!interval && ch !== 'ipqs_api') return dispatch();
       const next = (tails.get(ch) || Promise.resolve()).then(dispatch);
       tails.set(ch, next.catch(() => {}));
       return next;
@@ -1025,7 +1009,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
     const firstPaced = stage1Channels.findIndex(paced);
     const initial = firstPaced < 0 ? stage1Channels : stage1Channels.slice(0, firstPaced);
     const remaining = stage1Channels.slice(initial.length);
-    const forcedTargetIps = new Set(items.filter(it => it.primaryIp && refreshTargets.has(it.nodeId)).map(it => it.primaryIp));
+    const forcedTargetIps = new Set(items.filter(it => it.primaryIp && targeted(it)).map(it => it.primaryIp));
     let intelDone = 0;
     if (uniqueIps.length) reportProgress({ phase: 'intel', done: 0, total: uniqueIps.length });
     const ipQueryTasks = uniqueIps.map(ip => async () => {
@@ -1110,7 +1094,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
               http: err?.http ?? null, transportStatus: code, auth: 'UNVERIFIED',
               identity: 'UNVERIFIED', state: 'rejected', reason: code, evidence: [], fieldChecks: [],
             };
-            cache.writeEvidence(ch, 'target', ip, rep.nodeId, rep.path.id, failed);
+            if (code !== 'CREDITS_EXHAUSTED') cache.writeEvidence(ch, 'target', ip, rep.nodeId, rep.path.id, failed);
             return failed;
           }
         });
@@ -1135,6 +1119,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
 
         if (uncachedStage2.length) {
           let shouldSkipStage2 = false;
+          let needIpqs = false;
           if (parsedList.some(r => r.state === 'parsed')) {
             const midAgg = aggregateEvidenceProfile(buildEvidenceProfile(ip, parsedList, contract), contract, {
               asOf: now(),
@@ -1143,21 +1128,20 @@ export async function runIPLens(proxies = [], runtime = {}) {
             });
             const midVerdict = evaluateProfileVerdict(midAgg, config, null);
             const geoSatisfied = config.geoMode === 'off' || Boolean(midVerdict.geoConsensus?.country);
-            if (midVerdict.qualityVerdict === 'Risk' || (midVerdict.qualityVerdict === 'Trust' && geoSatisfied)) {
-              shouldSkipStage2 = true;
-            }
+            shouldSkipStage2 = midVerdict.grade === 'high_risk' || (midVerdict.grade === 'clean' && geoSatisfied);
+            needIpqs = midVerdict.riskGroups === 1;
           }
-          if (shouldSkipStage2) {
-            cache.recordWaterfallSkip(uncachedStage2.length);
-            for (const ch of uncachedStage2) {
+          for (const ch of uncachedStage2) {
+            if (shouldSkipStage2 || (ch === 'ipqs_api' && !needIpqs)) {
+              cache.recordWaterfallSkip();
               parsedList.push({
                 source: ch, target: ip, observedAt: null, http: null,
                 transportStatus: 'WATERFALL_EARLY_STOP', auth: 'UNVERIFIED', identity: 'UNVERIFIED',
                 state: 'skipped', reason: 'WATERFALL_EARLY_STOP', evidence: [], fieldChecks: [],
               });
+            } else {
+              await queryOneChannel(ch);
             }
-          } else {
-            for (const ch of uncachedStage2) await queryOneChannel(ch);
           }
         }
       }
@@ -1194,6 +1178,8 @@ export async function runIPLens(proxies = [], runtime = {}) {
 
     // Step 6: Finish the first uncached route before scheduling more, so an
     // exhausted source can stop the entire queue. Keep both HTTP steps on the same proxy.
+    let selfDone = 0;
+    const selfProgress = () => reportProgress({ phase: 'self', done: selfDone, total: selfTotal });
     const buildSelfTask = ({ item, evidence, pending }) => async () => {
       for (const ch of pending) {
         const tripped = cache.isChannelTripped(ch);
@@ -1269,12 +1255,16 @@ export async function runIPLens(proxies = [], runtime = {}) {
           evidence.push(failed);
         }
       }
+      selfDone++;
+      selfProgress();
     };
 
     const readySelfTasks = [];
     for (const entry of selfRoutes.values()) {
       if (entry.pending.length && entry.item.localProxy) readySelfTasks.push(buildSelfTask(entry));
     }
+    const selfTotal = readySelfTasks.length + needSelfProxyRoutes.length;
+    if (selfTotal) selfProgress();
     if (readySelfTasks.length) {
       await readySelfTasks[0]();
       await runConcurrent(readySelfTasks.slice(1), Math.min(2, config.dataConcurrency));
@@ -1303,6 +1293,10 @@ export async function runIPLens(proxies = [], runtime = {}) {
           }
           if (stillOpen.length) runnable.push({ ...entry, pending: stillOpen });
         }
+        if (runnable.length < batch.length) {
+          selfDone += batch.length - runnable.length;
+          selfProgress();
+        }
         if (!runnable.length) continue;
         let batchSession = null;
         try {
@@ -1326,6 +1320,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
         const autoDead = failed && config.filterDead && Boolean(runtime.combined);
         const accepted = !item.priorRejected && (autoDead || !(failed && config.filterDead));
         const errorReason = normalizeProbeErrorReason(item.eip4Reason || item.eip6Reason);
+        const familyError = reason => reason === 'SourceUnreachable' ? 'deferred' : normalizeProbeErrorReason(reason);
         output[item.index]._pw = {
           ...item.priorPw,
           schemaVersion: 1,
@@ -1335,6 +1330,8 @@ export async function runIPLens(proxies = [], runtime = {}) {
           simulated: false,
           status: 'failed',
           ...(errorReason ? { errorReason } : {}),
+          ipv4Error: familyError(item.eip4Reason),
+          ipv6Error: familyError(item.eip6Reason),
           autoDead,
           checkedAt: new Date(checkedAt).toISOString(),
           expiresAt: new Date(checkedAt + Math.max(1, config.eipFailMinutes) * 60 * 1000).toISOString(),
@@ -1435,7 +1432,7 @@ export async function runIPLens(proxies = [], runtime = {}) {
         status: hasAnyParsed ? 'ok' : 'unknown',
         checkedAt: new Date(checkedAtMs).toISOString(),
         expiresAt: new Date(expiresAtMs).toISOString(),
-        riskModel: 'iplens.v2',
+        riskModel: RISK_MODEL,
         identity: { version: 'native-sha256-v1', nodeId: item.nodeId, pathId: item.path.id, identityDrift },
         attributes: verdict.attributes,
         accepted,
@@ -1560,6 +1557,12 @@ export async function runIPLens(proxies = [], runtime = {}) {
   summary.removedDead = config.admissionMode === 'drop' && config.filterDead ? deadIndices.size : 0;
   summary.durationMs = now() - startedAt;
 
+  if (config.minTrustSources > 3) {
+    log('warn', `判为纯净所需的核心证据组数当前设为 ${config.minTrustSources}，可支持纯净评级的证据最多 3 组。已保留设置，节点将无法评为纯净。`);
+  }
+  if (cache.stats.readErrors || cache.stats.writeErrors) {
+    log('warn', `检测缓存读取失败 ${cache.stats.readErrors} 次，写入失败 ${cache.stats.writeErrors} 次。下次检测可能重复查询。`);
+  }
   const probeFailed = items.filter(it => !it.primaryIp).length;
   log(
     'info',

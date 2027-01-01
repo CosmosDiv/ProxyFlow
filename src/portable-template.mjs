@@ -122,7 +122,7 @@ function translateLeaf(term, { nodeform, groupName, downgrades }) {
     }
     if (mode === 'regex') {
       const body = values.map(v => `(?:${v})`).join('|');
-      return { negative, pattern: values.length > 1 ? `(?:${body})` : values[0] };
+      return { negative, pattern: values.length > 1 ? `(?:${body})` : `(?:${values[0]})` };
     }
   }
   noteDowngrade(`条件「${FIELD_ZH[field] ?? field}」不显示在节点名中，Provider 端无法用正则精确筛选`);
@@ -180,12 +180,9 @@ function translateRuleToFilters(rule, { nodeform, groupName, downgrades }) {
   let filter = '';
   if (positives.length === 1) {
     filter = `(?i)${positives[0]}`;
-  } else if (positives.length === 2) {
-    // Pure RE2 order-independent conjunction (no lookaheads required)
-    filter = `(?i)(?:${positives[0]}.*${positives[1]}|${positives[1]}.*${positives[0]})`;
-  } else if (positives.length > 2) {
-    downgrades.push({ group: groupName, reason: '三项以上联合筛选需要支持正向预查的内核，不兼容仅支持 RE2 的客户端' });
-    filter = `(?i)${positives.map(p => `(?=.*${p})`).join('')}.+`;
+  } else if (positives.length > 1) {
+    // Mihomo supports lookahead. Wrap each branch so alternations/anchors stay isolated.
+    filter = `(?i)${positives.map(p => `(?=.*(?:${p}))`).join('')}.+`;
   }
   const exclude = negatives.length
     ? `(?i)${negatives.length > 1 ? `(?:${negatives.join('|')})` : negatives[0]}`
@@ -262,8 +259,7 @@ function rewriteProviders(providers, renames) {
 /**
  * Bake current ProxyFlow workbench structural group edits (layout, group additions/deletions/renames,
  * type/hidden overrides, and group/builtin fixed memberships) onto the base template, producing a
- * 100% node-free, credential-free portable Mihomo YAML template suitable for other frontends,
- * sharing, or flattening back into ProxyFlow as a fresh base template.
+ * portable template without the static proxy list. Other template fields may contain credentials.
  */
 export function buildPortableTemplate({ template, policy }) {
   if (!isRecord(template)) throw new Error('E_TEMPLATE_OBJECT');
@@ -353,8 +349,8 @@ export function buildPortableTemplate({ template, policy }) {
   }
 
   const header = [
-    '# ProxyFlow 便携纯净模板 YAML（已合并当前策略组结构与引用）',
-    '# 仅保留通用配置、策略组骨架与分流规则；不含任何私人节点、凭据或订阅地址。',
+    '# ProxyFlow 结构模板 YAML（已合并当前策略组结构与引用）',
+    '# 已移除节点列表。原模板可能含密钥、认证信息和地址，分享前请检查。',
     '',
   ].join('\n');
 
@@ -507,12 +503,28 @@ export function buildProviderTemplate({
     if (pinnedList.length) {
       downgrades.push({ group: name, reason: `组内置顶了 ${pinnedList.length} 个节点（Provider 端统一按 IP 质量顺序排列）` });
     }
+    if (hasNormalManual && !hasRule && !hasDerivedManual && !isFrontGroup) {
+      // Dynamic providers cannot select a stable node ID. Never silently widen a manual allowlist.
+      downgrades.push({ group: name, reason: '无法按节点 ID 保留手选成员，仅保留固定成员，空组使用 REJECT' });
+      if (!hasStructural) next.proxies = ['REJECT'];
+      return next;
+    }
     if (hasNormalManual && !isFrontGroup) {
-      downgrades.push({ group: name, reason: `包含 ${manualIncludes.filter(id => !derivedIds.has(id)).length} 个单点手动加入节点（仅完整 YAML 端精确生效）` });
+      downgrades.push({ group: name, reason: `包含 ${manualIncludes.filter(id => !derivedIds.has(id)).length} 个单点手动加入节点（配套配置仅保留筛选规则匹配的成员，仅完整 YAML 端精确保留）` });
     }
 
     // Pure composite group (only fixed child groups/builtins, no auto-rule, no manual nodes/lines)
     if (!hasRule && !hasDerivedManual && !hasNormalManual && !isFrontGroup && hasStructural) {
+      return next;
+    }
+
+    // Intentionally empty group (no auto-rule, no manual nodes/lines, no structural fixed members):
+    // emit explicit REJECT to stay consistent with Full YAML instead of pulling all provider nodes unfiltered.
+    if (!hasRule && !hasDerivedManual && !hasNormalManual && !hasStructural) {
+      next.proxies = ['REJECT'];
+      if (setting?.critical || setting?.emptyAction === 'fail') {
+        downgrades.push({ group: name, reason: '动态节点池无法阻止客户端更新，空组将使用 REJECT 拒绝连接' });
+      }
       return next;
     }
 
@@ -524,6 +536,7 @@ export function buildProviderTemplate({
 
     // Chain group (holds derived chain lines without auto-rule)
     if (hasDerivedManual && !hasRule && !isFrontGroup) {
+      downgrades.push({ group: name, reason: '配套配置会匹配全部链式线路，无法只保留手选线路' });
       next.use = [providerName];
       next.filter = PROVIDER_CHAIN_REGEX;
       providerGroupCount++;
@@ -533,6 +546,9 @@ export function buildProviderTemplate({
 
     // Front-only group
     if (isFrontGroup) {
+      if (hasNormalManual) downgrades.push({ group: name, reason: hasRule
+        ? '前置组只按名称筛选，无法保留手选成员'
+        : '配套配置会匹配全部前置专用节点，无法只保留手选成员' });
       next.use = [providerName];
       const translated = hasRule ? translateRuleToFilters(rule, { nodeform, groupName: name, downgrades }) : { filter: '', exclude: '' };
       next.filter = translated.filter || PROVIDER_FRONT_REGEX;
@@ -560,6 +576,12 @@ export function buildProviderTemplate({
         }
       }
     }
+    if (hasRule && !translated.filter && !translated.exclude && rule.items?.length !== 0) {
+      delete next.use;
+      if (!hasStructural) next.proxies = ['REJECT'];
+      downgrades.push({ group: name, reason: '无法转换筛选条件，已停用该组的动态节点，空组使用 REJECT' });
+      return next;
+    }
     if (translated.filter) next.filter = translated.filter;
     next['exclude-filter'] = combineOrRegex([PROVIDER_CHAIN_AND_FRONT_REGEX, translated.exclude]);
     providerGroupCount++;
@@ -569,7 +591,8 @@ export function buildProviderTemplate({
   const headerLines = [
     '# ProxyFlow Provider 离线模板 YAML（适用于 Surfing Magisk 等固定配置拉取节点客户端）',
     '# 使用方法：将下方 proxy-providers.proxy1.url 替换为你的 ProxyFlow Provider（mode=provider）Gist 订阅链接。',
-    '# 本文件不含任何私人节点、凭据或订阅地址；链式线路通过末尾 【链】 隔离，普通组自动排除末尾 【链】 与 【前】 防止循环且不与 [简称] 冲突。',
+    '# 已移除节点列表。原模板可能含密钥、认证信息和地址，分享前请检查。',
+    '# 链式线路通过末尾 【链】 隔离，普通组自动排除末尾 【链】 与 【前】 防止循环且不与 [简称] 冲突。',
   ];
   if (downgrades.length) {
     headerLines.push('#');

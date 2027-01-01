@@ -151,7 +151,11 @@ try {
   const backup = JSON.parse(await getDownload('save-direct'));
   assert.equal(backup.kind, 'proxy-workflow-backup');
   assert.equal(backup.policy.schemaVersion, 2);
-  await contains(page.locator('.foot'), '正式方案已保存');
+  await contains(page.locator('.foot'), '已发起下载');
+  assert.ok(await action('undo').isEnabled());
+  assert.ok(await action('save-direct').isEnabled());
+  await click('backup-confirm');
+  assert.ok(await action('save-direct').isDisabled());
   await click('view', 'matrix');
   assert.equal(await page.locator('.pendingadd').count(), 0);
   console.log('PASS complete YAML preview/download, Mihomo check when configured, real local backup and saved state');
@@ -172,8 +176,11 @@ try {
   await restored.locator('[data-file="template"]').setInputFiles({
     name: 'replacement.yaml', mimeType: 'text/plain', buffer: Buffer.from(base),
   });
-  await restored.locator('button[data-act="template-apply"]').click();
-  await restored.getByRole('status').getByText('已应用基础 YAML').waitFor();
+  const apply = restored.locator('button[data-act="template-apply"]');
+  assert.ok(await apply.isDisabled());
+  await restored.locator('button[data-act="template-members"][data-id="keep"]').click();
+  await apply.click();
+  await restored.getByRole('status').getByText('已应用模板，包含').waitFor();
   await restored.locator('button[data-act="view"][data-id="output"]').click();
   await restored.locator('button[data-act="preview-mode"][data-id="yaml"]').click();
   const replacement = parse(await restored.locator('.code-preview').innerText());
@@ -210,7 +217,7 @@ try {
   await uploadSource('A', twin);
   await contains(page.getByRole('status'), '节点来源 · A');
   await uploadSource('B', { ...twin, name: '源 B' });
-  await contains(main(), '2 条来源记录 · 1 个去重节点');
+  await contains(main(), '2 条记录 · 去重后 1 个节点');
   await click('browse-source', 'B');
   await contains(main(), 'A、B');
   assert.equal(await page.locator('.sidelist [data-act="navnode"]').count(), 1);
