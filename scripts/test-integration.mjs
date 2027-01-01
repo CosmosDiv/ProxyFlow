@@ -259,10 +259,10 @@ async function checkMihomo(text) {
   execFileSync(resolve(PW_MIHOMO), ['-t', '-d', work, '-f', target], { stdio: 'pipe' });
 }
 
-async function runStandardization() {
+async function runStandardization(dataDir) {
     await checkStandardization({
       expect, local, save, readProject, checkMihomo, waitFor, published: name => files.get(name)?.content,
-      restart: async () => { await stopBackend(); backend = startBackend(PW_MIHOMO); await ready(); },
+      restart: async () => { await stopBackend(); backend = startBackend(PW_MIHOMO, { dataDir }); await ready(); },
       fixture: {
         base: stubApi + '/standard',
         counts: () => ({ probes: standardProbes, attributes: standardAttributes }),
@@ -1369,12 +1369,17 @@ async function operator(proxies) {
 }
 try {
   await ready();
-  if (process.argv.includes('--standard-only')) {
-    await expect(200, '/api/settings', 'PATCH', { githubApiUrl: stubApi, gistToken: 'fixture-only', githubUser: 'fixture-only' });
-  } else {
+  let scaleDir = work;
+  if (!process.argv.includes('--standard-only')) {
     await checkWorkflow();
+    // Keep the 128 cold cache writes independent of the preceding workflow's accumulated files.
+    await stopBackend();
+    scaleDir = await mkdtemp(join(work, 'scale-'));
+    backend = startBackend(PW_MIHOMO, { dataDir: scaleDir });
+    await ready();
   }
-  await runStandardization();
+  await expect(200, '/api/settings', 'PATCH', { githubApiUrl: stubApi, gistToken: 'fixture-only', githubUser: 'fixture-only' });
+  await runStandardization(scaleDir);
 } catch (error) {
   console.error(logs);
   throw error;
