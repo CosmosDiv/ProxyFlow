@@ -40,8 +40,8 @@ npm audit --package-lock-only --include=dev
 npm ci --include=dev --no-audit
 npm run package
 
-# Use the actual 0.5.0 sources when history is available. Never relabel a new build as old.
-previous_commit=d15d0f64caa405522d15e17f14c0edad4c6e7b07
+# Use the actual 0.5.1 sources when history is available. Never relabel a new build as old.
+previous_commit=a10ace04ed8e85485b9cb2bf20ddc258b976f04b
 if [[ -z ${PW_PREVIOUS_DIST:-} ]] && git cat-file -e "$previous_commit^{commit}" 2>/dev/null; then
   mkdir "$pw_work/previous"
   git archive "$previous_commit" | tar -xf - -C "$pw_work/previous"

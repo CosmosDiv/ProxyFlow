@@ -1,3 +1,4 @@
+import { encryptedKind, exportWorkspace, readWorkspace, workspaceKind } from './workspace-backup.mjs';
 import { runPhaseText } from '../run-progress.mjs';
 import { effectiveGlobalRule } from '../quality-filter.mjs';
 import { collectTemplateRules } from '../references.mjs';
@@ -1112,6 +1113,7 @@ function pendingGenerationCardHTML(data = null) {
         <span class="badge error">${esc(pg.errorCode || '执行失败')}</span>
       </div>
       <p class="small">${esc(pg.message || (pg.errorCode ? feedbackText(pg.errorCode) : 'Sub-Store 后台执行中止，请核对订阅来源与配置检查。'))}</p>
+      <p class="small muted">${pg.platform ? '下载完成前请保持页面打开。' : '切到后台时暂停显示进度，返回后自动核对。请保留此标签页。'}</p>
       ${runHistory}
       <div class="row wrap">
         ${pg.errorCode === '工作区已更新' ? '' : pg.kind === 'refresh-nodes'
@@ -2701,6 +2703,9 @@ function outputPage(data) {
 
   const backupCard = card('导出留档与迁移', `<div class="pad stack-sm" data-testid="backup-export-card">
     <p class="small muted">这里只备份 ProxyFlow 工作区。重置前，请另存 Sub-Store 整库备份，并在配置相同的空白实例中试恢复。</p>
+    ${current ? `<div class="item"><div class="grow"><strong>工作区备份 JSON</strong>
+      <div class="small muted">一起备份当前 YAML 模板和编排方案。可选加密带走 API 密钥和 Bark 通知设置。不含订阅来源、节点和缓存。</div></div>
+      ${b('备份工作区', 'workspace-export', '', 'primary sm', !project.template || busy)}</div>` : ''}
     <details class="panelbox">
       <summary>检查 Sub-Store 整库恢复请求大小</summary>
       <p class="small">手动恢复时，上传请求可能超过默认的 1 MiB 限制。请核对后端和反向代理的上限。这里只在本机估算大小，不上传或恢复文件。</p>
@@ -2709,7 +2714,7 @@ function outputPage(data) {
     ${data.ok ? installationSize() : ''}
     <div class="item">
       <div class="grow"><strong>结构模板 YAML</strong><div class="small muted">保留组结构与分流规则。单独导入后可能需重新分配成员。${esc(TEMPLATE_EXPORT_PRIVACY_NOTE)}</div></div>
-      ${b('导出结构模板', 'export-portable-template', '', 'primary sm', !project.template)}
+      ${b('导出结构模板', 'export-portable-template', '', current ? 'sm' : 'primary sm', !project.template)}
     </div>
     <div class="item">
       <div class="grow"><strong>编排方案 JSON</strong><div class="small muted">${data.ok
@@ -2741,9 +2746,9 @@ function outputPage(data) {
     <p class="small muted">${esc(privateFiles)}</p>
   </div>`);
 
-  const onlinePolicyImportCard = online && current ? card('从本地恢复编排方案', `<div class="pad stack-sm" data-testid="online-policy-import-card">
-    <p class="small muted">选择「编排方案 JSON」或旧版「未验证草稿 JSON」，先预览变化。确认后只应用到本页，可撤销。<strong>保存后才会写入 Sub-Store</strong>。</p>
-    ${fileInput('online-policy', '选择编排方案 JSON', '.json')}
+  const onlinePolicyImportCard = online && current ? card('从本地恢复工作区或编排方案', `<div class="pad stack-sm" data-testid="online-policy-import-card">
+    <p class="small muted">工作区备份会同时恢复模板和方案。旧版草稿和编排方案只恢复方案。可先预览、载入和撤销。<strong>保存后才会写入 Sub-Store</strong>。</p>
+    ${fileInput('online-policy', '选择备份或编排方案 JSON', '.json')}
   </div>`) : '';
 
   const tabBody = outputTab === 'multi'
@@ -3339,26 +3344,43 @@ function drawPanel(draft, data) {
         <div class="card">${rowsHtml}</div>
       </div>`, footerBtns];
     }
+    case 'workspace-export':
+    case 'workspace-unlock': {
+      const unlock = draft.type === 'workspace-unlock';
+      const title = unlock ? '解锁工作区备份' : '备份工作区';
+      return [title, `<div class="stack-sm">
+        ${unlock ? esc(draft.fileName) : `<p>备份当前编辑的模板和方案。模板可能含认证信息，请妥善保管。</p>
+          <label><input type="checkbox" id="workspace-private" ${draft.include ? 'checked' : ''}> 加密备份并包含已保存的 API 密钥与 Bark 通知设置</label>`}
+        ${unlock || draft.include ? `<label>备份密码<input type="password" id="workspace-password" autocomplete="${unlock ? 'current-password' : 'new-password'}"></label>
+          ${unlock ? '' : '<label>再次输入密码<input type="password" id="workspace-repeat" autocomplete="new-password"></label><p class="small muted">至少 10 个字符。整个文件都会加密，忘记密码将无法恢复。</p>'}` : ''}
+        ${draft.error ? `<p role="alert" class="path error-banner">${esc(draft.error)}</p>` : ''}
+      </div>`, busy ? '正在处理，请稍候…' : cancel + b(unlock ? '解锁并预览' : '下载备份', 'workspace-submit', '', 'primary')];
+    }
+    case 'workspace-private': return ['补齐私密设置？', `<p>备份中有 ${Object.keys(draft.privateData.providers).length} 个 API 来源${draft.privateData.notify.bark ? '和 Bark 通知' : ''}。只补齐尚未配置的来源和通知，已有设置保持不变。</p>
+      <p class="small muted">确认后立即写入当前 Sub-Store，撤销方案不会撤销密钥。模板和方案仍需单独保存。</p>
+      ${draft.error ? `<p role="alert" class="path error-banner">${esc(draft.error)}</p>` : ''}`,
+      busy ? '正在写入并核对，请保持页面打开…' : b('跳过', 'close') + b('确认写入', 'workspace-fill', '', 'primary')];
     case 'policy-import-review': {
       const blocking = (draft.diagnostics ?? []).filter(issue => issue.severity === 'error');
-      const kindLabel = draft.sourceKind === 'draft'
+      const kindLabel = draft.sourceKind === 'workspace' ? '工作区备份 · 模板和方案' : draft.sourceKind === 'draft'
         ? '历史草稿 JSON（已提取编排方案）'
         : draft.sourceKind === 'backup'
           ? '备份文件 JSON（已提取编排方案）'
           : '标准编排方案 JSON';
-      const hasChanges = Array.isArray(draft.changes) && draft.changes.length > 0;
-      return ['核对导入的编排方案', `<div class="stack-sm" data-testid="policy-import-review-modal">
+      const hasChanges = draft.changes.length > 0;
+      return [draft.sourceKind === 'workspace' ? '核对工作区备份' : '核对导入的编排方案', `<div class="stack-sm" data-testid="policy-import-review-modal">
         <div class="row between wrap">
           <strong>${esc(draft.fileName)}</strong>
           <span class="badge">${esc(kindLabel)}</span>
         </div>
+        ${draft.privateData ? '<p class="small">载入后可另行选择是否补齐 API 密钥和 Bark 通知。</p>' : ''}
         ${draft.hasDifferentTemplate ? '<div class="path warn-banner small">该编排方案对应的模板与当前线上模板不一致；在线导入仅恢复编排方案，不会覆盖当前线上模板。如需更换模板，请先前往「YAML 模板」导入对应模板。</div>' : ''}
         ${hasChanges
           ? `<div class="small muted">以下变更将载入到当前编辑态（共 ${draft.changes.length} 项）：</div>${changesHTML(draft.changes)}`
           : '<div class="path good-banner small">导入的编排方案与当前编辑完全一致，无需变更。</div>'}
         ${blocking.length ? `<div class="path warn-banner small">检测到 ${blocking.length} 项配置检查问题（例如引用了当前模板中不存在的策略组）。载入后可在「配置检查」逐项修复，修复前不会允许保存到 Sub-Store。</div>${diagnosticList(blocking, picture(draft.proposed))}` : ''}
         <p class="small muted">「载入到当前编辑」只更新本页。可点底部「撤销」还原。确认无误后，点「保存方案」写入 Sub-Store。</p>
-      </div>`, cancel + b('载入到当前编辑', 'policy-import-apply', '', 'primary', !hasChanges)];
+      </div>`, cancel + b(!hasChanges && draft.privateData ? '继续核对私密设置' : '载入到当前编辑', 'policy-import-apply', '', 'primary', !hasChanges && !draft.privateData)];
     }
     case 'confirm': return [draft.title, `<div class="stack-sm">
       ${draft.subject ? `<div class="item">${entityMark(draft.subject)}</div>` : ''}
@@ -3795,14 +3817,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     concealApiSecrets();
     if (autoDraftTimer) void persistAutoLocalDraft();
-  } else if (pendingGeneration && pendingGeneration.autoPoll && !pendingGeneration.completed && !pendingGeneration.failed) {
-    void checkBackgroundGeneration({ silent: true });
-  }
+  } else syncVisibleRun();
 });
+function syncVisibleRun() {
+  if (!document.hidden && pendingGeneration?.autoPoll) void checkBackgroundGeneration({ silent: true });
+}
+window.addEventListener('online', syncVisibleRun);
+window.addEventListener('pageshow', syncVisibleRun);
 window.addEventListener('pagehide', concealApiSecrets);
 
 function close() {
-  if (panel?.type === 'api-secrets' && panel.saving) return;
+  if ((busy && panel?.type.startsWith('workspace-')) || (panel?.type === 'api-secrets' && panel.saving)) return;
   historyRollbackTarget = null;
   if (panel?.type === 'api-secrets') {
     hideApiProvider(panel);
@@ -3939,7 +3964,8 @@ async function connect(replace = true) {
       try { await restoreLocalDraft(undefined, loaded); }
       catch (error) { setNotice([userFailure(error)]); }
     }
-    if (loaded.snapshotError || mismatch || pairRecovery) {
+    if (!replace && !mismatch && !pairRecovery) resumeRun();
+    if ((loaded.snapshotError && !pendingGeneration) || mismatch || pairRecovery) {
       view = 'settings';
     }
     panel = null;
@@ -3992,7 +4018,44 @@ async function refresh() {
   }
 }
 
+// Keep only the ticket in this tab. A reload may read the result but must never start another job.
+function rememberRun(pg) {
+  if (!localDraftKey) return;
+  try {
+    const key = 'pf-run:' + localDraftKey;
+    if (!pg || pg.platform) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify({
+      kind: pg.kind, requestId: pg.requestId, startedAt: pg.startedAt, revision: saved.policy.revision,
+    }));
+  } catch { /* Storage can be disabled. In-page tracking still works. */ }
+}
+
+function resumeRun() {
+  if (!localDraftKey || pendingGeneration) return;
+  let ticket;
+  try { ticket = JSON.parse(sessionStorage.getItem('pf-run:' + localDraftKey)); }
+  catch { return; }
+  if (!ticket) return;
+  rememberRun(null);
+  const { kind, requestId, startedAt, revision } = ticket;
+  if (!['refresh-nodes', 'generate'].includes(kind) || revision !== saved.policy.revision ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(requestId) ||
+      !Number.isSafeInteger(startedAt) || startedAt > Date.now() || Date.now() - startedAt > 86400000) return;
+  pendingGeneration = { kind, requestId, startedAt, resumed: true, logs: [], inFlight: false };
+  if (kind === 'refresh-nodes') {
+    view = 'node';
+    nodeSub = 'sources';
+    nodeOperation = { state: 'background', type: 'refresh' };
+  } else {
+    view = 'output';
+    outputTab = 'main';
+  }
+  startLiveRunPoll();
+  setTimeout(syncVisibleRun, 0);
+}
+
 function stopPendingPoll() {
+  if (pendingGeneration) rememberRun(null);
   if (pendingGeneration?.pollTimer) {
     clearTimeout(pendingGeneration.pollTimer);
     pendingGeneration.pollTimer = null;
@@ -4049,6 +4112,7 @@ function startLiveRunPoll(intervalMs = 4000) {
   stopPendingPoll();
   const pg = pendingGeneration;
   pg.autoPoll = true;
+  rememberRun(pg);
   pg.pollCount = 0;
   pg.basePollIntervalMs = intervalMs;
   pg.pollIntervalMs = intervalMs;
@@ -4074,12 +4138,12 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
   try {
     const startedCheckingAt = Date.now();
     const bind = await online.readRunStatus(current.active, pg.requestId);
-    if (pendingGeneration !== pg) return;
+    if (pendingGeneration !== pg || pg.completed || pg.failed) return;
     pg.trackingUnavailable = false;
     const st = bind?.runState || bind?.inspectState || null;
     const expectedKind = pg.kind === 'refresh-nodes' ? 'inspect' : 'generate';
     const matchesRun = Boolean(st && (!st.kind || st.kind === expectedKind) && (
-      st.requestId ? st.requestId === pg.requestId : Math.abs(st.startedAt - pg.startedAt) <= 10_000
+      st.requestId ? st.requestId === pg.requestId : !pg.resumed && Math.abs(st.startedAt - pg.startedAt) <= 10_000
     ));
 
     if (matchesRun && st) {
@@ -4087,7 +4151,14 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       if (st.phase) pg.phase = st.phase;
       if (Number.isInteger(st.done)) pg.done = st.done;
       if (Number.isInteger(st.total)) pg.total = st.total;
-      if (Array.isArray(st.logs) && st.logs.length) pg.logs = st.logs;
+      // The server keeps milestones. Rebuild one live tail from the same sample as the heading.
+      if (Array.isArray(st.logs) && st.logs.length) pg.logs = [...st.logs];
+      else if (pg.logs.at(-1)?.live) pg.logs.pop();
+      if (st.running) {
+        const text = runPhaseText(st.phase, st.done, st.total);
+        if (pg.logs.at(-1)?.text === text) pg.logs.pop();
+        pg.logs.push({ t: st.updatedAt, text, live: true });
+      }
     }
 
     if (matchesRun && st.running) {
@@ -4116,6 +4187,10 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
         stopWithFailure('结果不可用', '后台已处理完成，当前已无法取回本次结果。可重新发起任务。');
         return;
       }
+      if (pg.resumed && !matchesRun && Date.now() - pg.startedAt > 600000) {
+        stopWithFailure('未找到任务', '后台已查不到上次任务。请先核对最近结果，再决定是否重试。');
+        return;
+      }
       pg.idleSince ||= Date.now();
       pg.message = pg.kind === 'refresh-nodes'
         ? '正在确认 Sub-Store 后台刷新状态，完成后将自动同步到本页…'
@@ -4132,6 +4207,7 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       nodeOperation = { state: 'success', type: 'refresh', capturedAt: snapshot.capturedAt, count: snapshot.nodes.length };
       pg.completed = true;
       pg.nodesReady = true;
+      if (!pg.logs.length) pg.logs.push({ t: Date.now(), text: '节点已更新到本页' });
       pg.completedAt = Date.now();
       pg.message = `本页已更新 ${snapshot.nodes.length} 条节点记录。未保存的修改已保留，本次未生成 YAML。`;
       setNotice(`已更新本页的 ${snapshot.nodes.length} 条节点记录。`, 'good');
@@ -4180,6 +4256,7 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       pg.completed = true;
       pg.completedAt = capturedMs;
       pg.yamlReady = true;
+      if (!pg.logs.length) pg.logs.push({ t: Date.now(), text: '正式订阅已生成' });
       generated = { state: 'verified', yaml: verifiedYaml };
       pg.message = `正式订阅已生成（${snapshot.nodes.length} 条记录，修订 ${snapshot.revision ?? saved.policy.revision}）。完整 YAML 已同步到本页，可直接下载。`;
       setNotice('后台正式生成已完成，完整 YAML 已自动就绪！', 'good', 10000);
@@ -4216,6 +4293,15 @@ function togglePendingPoll() {
   }
   startLiveRunPoll(5000);
   void checkBackgroundGeneration({ silent: false });
+}
+
+async function syncFinalLogs(pg) {
+  try {
+    const { runState } = await online.readRunStatus(current.active, pg.requestId);
+    if (pendingGeneration !== pg || runState?.requestId !== pg.requestId || !runState.logs?.length) return;
+    pg.logs = [...runState.logs, pg.logs.at(-1)];
+    render();
+  } catch { /* The verified result is usable even if its history expired. */ }
 }
 
 async function refreshNodes(refreshOpts = {}) {
@@ -4289,7 +4375,10 @@ async function refreshNodes(refreshOpts = {}) {
       return;
     }
     const changed = acceptSnapshot(snapshot);
-    clearPendingGeneration();
+    stopPendingPoll();
+    pendingGeneration = { ...pendingGeneration, completed: true, nodesReady: true, inFlight: false,
+      completedAt: Date.now(), message: '', logs: [...pendingGeneration.logs, { t: Date.now(), text: '节点已更新到本页' }] };
+    syncFinalLogs(pendingGeneration);
     nodeOperation = { state: 'success', type: 'refresh', capturedAt: snapshot.capturedAt, count: snapshot.nodes.length };
     setNotice(scope === 'node'
       ? `已完成${targetLabel}的重新检测（其余节点已复用缓存）· 仅保留在本页会话。`
@@ -4637,6 +4726,7 @@ async function save({ quiet = false } = {}) {
     return false;
   }
   busy = true;
+  if (current) setNotice('正在保存并核对方案，请保持页面打开。', 'progress');
   render();
   try {
     const original = project;
@@ -4787,6 +4877,7 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
         logs: [...(pendingGeneration?.logs || []), { t: Date.now(), text: `生成完成（${full.proxies.length} 个节点、${full['proxy-groups'].length} 个策略组），完整 YAML 已就绪` }],
         message: '已生成完整 YAML 并核对结果。可以在下方预览，或点「下载完整 YAML」。',
       };
+      syncFinalLogs(pendingGeneration);
       generated = { state: 'verified', yaml };
       setNotice('已生成完整 YAML 并核对结果。使用 Gist 等同步服务时，还需在 Sub-Store 中同步。', 'good', 10000);
     } catch (error) {
@@ -4825,6 +4916,56 @@ async function generate({ skipConfirm = false, platform = '' } = {}) {
   }
 }
 
+async function reviewImport(parsed, fileName, password) {
+  const workspace = [workspaceKind, encryptedKind].includes(parsed?.kind) ? await readWorkspace(parsed, password) : null;
+  let sourceKind = workspace ? 'workspace' : 'policy';
+  let rawPolicy = workspace?.policy ?? parsed;
+  let hasDifferentTemplate = false;
+  if (parsed && typeof parsed === 'object' && (parsed.kind === 'proxy-workflow-standard-draft' || parsed.kind === 'proxy-workflow-backup') && parsed.policy) {
+    sourceKind = parsed.kind === 'proxy-workflow-standard-draft' ? 'draft' : 'backup';
+    rawPolicy = parsed.policy;
+    hasDifferentTemplate = typeof parsed.baseText === 'string' && parsed.baseText.trim() !== project.baseText.trim();
+  }
+  const candidate = asWorkbench(rawPolicy);
+  requirePolicy(candidate);
+  const liveTemplateId = await digestIdentity(workspace?.template ?? project.template);
+  if (candidate.workbench?.templateId && candidate.workbench.templateId !== liveTemplateId) hasDifferentTemplate = true;
+  const aligned = {
+    ...candidate,
+    profileId: project.policy.profileId,
+    revision: saved.policy.revision,
+    workbench: {
+      ...(candidate.workbench ?? {}),
+      ...(project.policy.workbench?.contract ? { contract: project.policy.workbench.contract } : {}),
+      ...(project.policy.workbench?.resourceIdentity ? { resourceIdentity: project.policy.workbench.resourceIdentity } : {}),
+      templateId: liveTemplateId,
+    },
+  };
+  requirePolicy(aligned);
+  const proposed = { ...project, policy: aligned };
+  if (workspace) {
+    proposed.template = workspace.template;
+    proposed.baseText = workspace.baseText;
+    proposed.templateLabel = fileName;
+    delete proposed.importDetails;
+    delete proposed.importSummary;
+    proposed.importBaseline = baselineOf(proposed);
+  }
+  const evalRes = evaluate(proposed);
+  const changes = changeSummary(project, proposed);
+  panel = {
+    type: 'policy-import-review',
+    center: true,
+    fileName,
+    privateData: workspace?.privateData,
+    sourceKind,
+    hasDifferentTemplate,
+    proposed,
+    changes,
+    diagnostics: evalRes.diagnostics,
+  };
+}
+
 async function loadLocal(action, file) {
   if (action === 'measure-restore') {
     // Mirror the native POST body without retaining a second copy of a private database.
@@ -4839,8 +4980,9 @@ async function loadLocal(action, file) {
     return;
   }
   if (current && ['nodes', 'snapshot'].includes(action)) throw new Error('E_RESTRICTED');
-  if (file.size > (action === 'backup' ? maxBackupBytes : maxInputBytes)) {
-    throw new Error(action === 'backup' ? 'E_BACKUP_SIZE' : 'E_IMPORT_SIZE');
+  const acceptsBackup = action === 'backup' || action === 'online-policy';
+  if (file.size > (acceptsBackup ? maxBackupBytes : maxInputBytes)) {
+    throw new Error(acceptsBackup ? 'E_BACKUP_SIZE' : 'E_IMPORT_SIZE');
   }
   const text = await file.text();
   if (action === 'draft-template') return restoreLocalDraft({ text, label: file.name });
@@ -4911,44 +5053,11 @@ async function loadLocal(action, file) {
     let parsed;
     try { parsed = parseBackup(text); }
     catch { parsed = parsePolicy(text); }
-    let sourceKind = 'policy';
-    let rawPolicy = parsed;
-    let hasDifferentTemplate = false;
-    if (parsed && typeof parsed === 'object' && (parsed.kind === 'proxy-workflow-standard-draft' || parsed.kind === 'proxy-workflow-backup') && parsed.policy) {
-      sourceKind = parsed.kind === 'proxy-workflow-standard-draft' ? 'draft' : 'backup';
-      rawPolicy = parsed.policy;
-      hasDifferentTemplate = typeof parsed.baseText === 'string' && parsed.baseText.trim() !== project.baseText.trim();
+    if (parsed?.kind === encryptedKind) {
+      panel = { type: 'workspace-unlock', center: true, parsed, fileName: file.name };
+      return;
     }
-    const candidate = asWorkbench(rawPolicy);
-    requirePolicy(candidate);
-    const liveTemplateId = await digestIdentity(project.template);
-    if (candidate.workbench?.templateId && candidate.workbench.templateId !== liveTemplateId) hasDifferentTemplate = true;
-    const aligned = {
-      ...candidate,
-      profileId: project.policy.profileId,
-      revision: saved.policy.revision,
-      workbench: {
-        ...(candidate.workbench ?? {}),
-        ...(project.policy.workbench?.contract ? { contract: project.policy.workbench.contract } : {}),
-        ...(project.policy.workbench?.resourceIdentity ? { resourceIdentity: project.policy.workbench.resourceIdentity } : {}),
-        templateId: liveTemplateId,
-      },
-    };
-    requirePolicy(aligned);
-    const proposed = { ...project, policy: aligned };
-    const evalRes = evaluate(proposed);
-    const changes = changeSummary(project, proposed);
-    panel = {
-      type: 'policy-import-review',
-      center: true,
-      fileName: file.name,
-      sourceKind,
-      hasDifferentTemplate,
-      proposed,
-      changes,
-      diagnostics: evalRes.diagnostics,
-    };
-    return;
+    return reviewImport(parsed, file.name);
   }
   if (action === 'policy') {
     if (current) throw new Error('E_RESTRICTED');
@@ -6829,11 +6938,52 @@ async function runAction(action, id) {
         : '已导出当前编排方案 JSON（含待修复项，后续可通过导入继续编辑）。', data.ok ? 'good' : 'warn');
       break;
     }
+    case 'workspace-export':
+      panel = { type: 'workspace-export', center: true, include: false };
+      break;
+    case 'workspace-submit':
+    case 'workspace-fill': {
+      if (!current || !draft?.type.startsWith('workspace-') || busy) break;
+      const password = root.querySelector('#workspace-password')?.value;
+      const repeat = root.querySelector('#workspace-repeat')?.value;
+      busy = true;
+      draft.error = '';
+      render();
+      try {
+        if (draft.type === 'workspace-private') {
+          const result = await online.saveApiSecrets(current.active, { restoreMissing: draft.privateData });
+          if (result.binding) engineStudio.binding = result.binding;
+          panel = null;
+          setNotice(result.skipped ? '已有对应私密设置，未写入。' : '私密设置已补齐。模板和方案如有更改，请另行保存。', 'good');
+        } else if (draft.type === 'workspace-unlock') {
+          await reviewImport(draft.parsed, draft.fileName, password);
+        } else {
+          if (draft.include && (!password || password.trim().length < 10)) throw new Error('E_BACKUP_WEAK_PASSWORD');
+          if (draft.include && password !== repeat) { draft.error = '两次输入的密码不一致，请重新输入。'; break; }
+          const secrets = draft.include ? await online.readBackupSecrets(current.active) : undefined;
+          const text = await exportWorkspace(project, secrets, password);
+          download(draft.include ? 'ProxyFlow-Workspace-encrypted.json' : 'ProxyFlow-Workspace.json', text);
+          panel = null;
+          setNotice('已发起工作区备份下载，请确认文件已保存。', 'good');
+        }
+      } catch (error) {
+        draft.error = feedbackText(userFailure(error));
+      } finally {
+        busy = false;
+      }
+      break;
+    }
     case 'policy-import-apply': {
       if (panel?.type !== 'policy-import-review' || !panel.proposed) break;
-      const { proposed, fileName } = panel;
-      panel = null;
+      const { proposed, fileName, privateData, sourceKind } = panel;
+      panel = privateData ? { type: 'workspace-private', center: true, privateData } : null;
       resetStagedInputs();
+      if (sourceKind === 'workspace') {
+        templateText = null;
+        focusedRuleId = '';
+        commitEdit(proposed, { title: '载入工作区备份', target: fileName }, '已载入模板和方案。请核对后保存，可撤销。', 'warn');
+        break;
+      }
       commitEdit(proposed, { title: '导入编排方案 JSON', target: fileName }, '已将编排方案载入当前编辑（尚未保存到 Sub-Store，可随时撤销）', 'warn');
       break;
     }
@@ -7058,6 +7208,12 @@ root.addEventListener('change', event => {
       commitEngineUpdate(res);
       return;
     }
+  }
+  if (control.id === 'workspace-private' && panel?.type === 'workspace-export') {
+    panel.include = control.checked;
+    render();
+    root.querySelector('#workspace-password')?.focus();
+    return;
   }
   if (fieldName === 'pairBackupSaved') {
     pairDownloadConfirmed = pairDownloadIssued && control.checked;
@@ -7583,8 +7739,8 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('beforeunload', event => {
   if (autoDraftTimer) void persistAutoLocalDraft();
-  const opActive = Boolean((panel?.type === 'api-secrets' && panel.saving) || activeOpsDraft()?.saving || activeOpsDraft()?.upgradeApplying);
-  if (dirty() || stagedReasons().length || needsPair() || opActive) {
+  const opActive = Boolean((panel?.type === 'api-secrets' && panel.saving) || activeOpsDraft()?.saving || activeOpsDraft()?.upgradeApplying || activeOpsDraft()?.upgradeRollingBack);
+  if (busy || dirty() || stagedReasons().length || needsPair() || opActive) {
     event.preventDefault();
     event.returnValue = '';
   }

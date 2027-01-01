@@ -163,3 +163,24 @@ test('failed rollback is reported as an unknown pair, preserving the journal dec
     assert.deepEqual(h.patches, ['base', 'plan', 'base']);
   } finally { h.restore(); }
 });
+
+test('workspace backup pairs the template and policy, excludes runtime state and seals private data', async () => {
+  const { exportWorkspace, readWorkspace } = await import('../src/editor/workspace-backup.mjs');
+  const policy = freshPolicy('pair-test');
+  policy.workbench.contract = 'explicit-members-v1';
+  const project = { template: baseTemplate, baseText: JSON.stringify(baseTemplate), policy,
+    sources: { url: 'omit-me' }, snapshot: { nodes: ['omit-me'] } };
+  const plain = JSON.parse(await exportWorkspace(project));
+  assert.deepEqual(Object.keys(plain).sort(), ['baseText', 'kind', 'policy', 'schemaVersion']);
+  assert.deepEqual((await readWorkspace(plain)).template, baseTemplate);
+  await assert.rejects(readWorkspace({ ...plain, baseText: JSON.stringify(nextTemplate) }), /E_POLICY_TEMPLATE/);
+  const privateData = { providers: { abuseipdb: { api_key: 'example-key' } },
+    notify: { bark: { url: 'https://api.day.app/example12345', mode: 'alerts' } } };
+  await assert.rejects(exportWorkspace(project, privateData), /E_BACKUP_PASSWORD/);
+  const password = 'backup practice';
+  const sealed = await exportWorkspace(project, privateData, password);
+  assert.doesNotMatch(sealed, /example-key|example12345|pair-test|omit-me|backup practice/);
+  const envelope = JSON.parse(sealed);
+  await assert.rejects(readWorkspace(envelope, 'wrong-password'), /E_BACKUP_PASSWORD/);
+  assert.deepEqual((await readWorkspace(envelope, password)).privateData, privateData);
+});

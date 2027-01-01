@@ -830,6 +830,15 @@ test('Secrets sealed envelope, direct save to Sub-Store private file, auto-bind 
     const res3 = await ws.saveApiSecrets(active, { clearIds: ['abuseipdb'], sealed: true });
     assert.equal(res3.configuredApiCount, 1);
     assert.deepEqual(res3.binding.configuredApis, ['proxycheck']);
+    const restoreMissing = { providers: { abuseipdb: { api_key: 'restore-key' }, proxycheck: { api_key: 'ignored' } }, notify: {} };
+    const before = await ws.readBackupSecrets(active);
+    await ws.saveApiSecrets(active, { restoreMissing });
+    const after = await ws.readBackupSecrets(active);
+    assert.deepEqual(after.providers.proxycheck, before.providers.proxycheck);
+    assert.equal(after.providers.abuseipdb.api_key, 'restore-key');
+    const sealed = files.get('pw-secrets').content;
+    assert.ok((await ws.saveApiSecrets(active, { restoreMissing })).skipped);
+    assert.equal(files.get('pw-secrets').content, sealed);
   } finally {
     globalThis.fetch = origFetch;
   }

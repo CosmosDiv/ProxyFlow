@@ -323,6 +323,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
           </details>
         `}
 
+        ${draft.upgradeApplying || draft.upgradeRollingBack ? '<p class="small" role="status">正在逐项写入并核对程序。请保持页面在前台，暂时不要刷新或关闭。</p>' : ''}
         ${draft.upgradeStage ? `<div class="path info-banner small" role="status">${esc(draft.upgradeStage)}</div>` : ''}
         ${draft.upgradeError ? `<div class="path error-banner small" role="alert">${esc(draft.upgradeError)}</div>` : ''}
 

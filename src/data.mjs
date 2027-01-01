@@ -49,7 +49,7 @@ export function parseBackup(text) {
   const size = byteSize(text);
   if (size > maxBackupBytes) throw new Error('E_BACKUP_SIZE');
   const backup = parseJSON(text);
-  if (size > maxInputBytes && backup?.kind !== 'proxy-workflow-backup') throw new Error('E_IMPORT_SIZE');
+  if (size > maxInputBytes && !['proxy-workflow-backup', 'proxyflow-workspace', 'proxyflow-workspace-encrypted'].includes(backup?.kind)) throw new Error('E_IMPORT_SIZE');
   return backup;
 }
 

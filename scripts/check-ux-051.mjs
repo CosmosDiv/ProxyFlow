@@ -1195,6 +1195,11 @@ try {
 
     await p2.locator('[data-act="check-bg-generation"]').click();
     await bgNodeCard.getByText(/当前进度.*正在探测节点出口 IP（12\/241）/).waitFor();
+    const beforeReload = inspectQueries.length;
+    await p2.reload();
+    await p2.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
+    await bgNodeCard.getByText(/当前进度.*正在探测节点出口 IP（12\/241）/).waitFor();
+    assert.equal(inspectQueries.length, beforeReload, 'reload resumes the same task without starting another probe');
     // Transient binding 502 while backend is running must keep polling (never falsely mark completed!)
     failNextBindingOnce = true;
     await p2.locator('[data-act="check-bg-generation"]').click();
@@ -1218,6 +1223,11 @@ try {
     assert.equal(inspectFetchHits, 0, 'a missing task does not trigger result downloads after 45 seconds');
     inspectRunState = originalRun;
 
+    Object.assign(inspectRunState, { done: 85, total: 97, updatedAt: Date.now() });
+    inspectRunState.logs.push({ t: Date.now() - 4000, text: '正在探测节点出口 IP（73/97）' });
+    await p2.locator('[data-act="check-bg-generation"]').click();
+    await bgNodeCard.getByText(/当前进度.*85\/97/).waitFor();
+    assert.match(await bgNodeCard.locator('.run-log-item').last().innerText(), /85\/97/);
     inspectRunState.logs.push(...Array.from({ length: 14 }, (_, i) => ({ t: Date.now() + i, text: '测试日志 ' + i })));
     await p2.locator('[data-act="check-bg-generation"]').click();
     const runLogList = bgNodeCard.getByTestId('run-log-list');
@@ -1247,7 +1257,7 @@ try {
       ],
     };
     await p2.locator('[data-act="check-bg-generation"]').click();
-    await bgNodeCard.getByText('更新到本页').waitFor();
+    await bgNodeCard.locator('strong').filter({ hasText: '更新到本页' }).waitFor();
     assert.equal(inspectFetchHits, 1, 'must auto-fetch completed inspect result via pwInspectFetch');
     assert.equal(inspectQueries.length, preInspectCount + 1, 'auto-sync must NOT trigger a second inspect run');
     assert.equal(await p2.locator('[data-act="refresh-nodes-fast"]').count(), 0, 'completed auto-sync must NOT show manual pull button');
@@ -1274,7 +1284,7 @@ try {
     const beforeRetry = inspectQueries.length;
     statusUptimeMs = 600_000;
     await bgNodeCard.getByText('重新刷新节点', { exact: true }).click();
-    await bgNodeCard.waitFor({ state: 'detached' });
+    await bgNodeCard.locator('strong').filter({ hasText: '更新到本页' }).waitFor();
     assert.equal(inspectQueries.length, beforeRetry + 1);
     assert.equal(inspectQueries.at(-1).scope, '', 'manual retry uses the ordinary refresh and cache policy');
 
@@ -1463,6 +1473,16 @@ try {
     assert.equal(await p2.locator('[data-act="export-backup"]').count(), 0, 'online mode must hide permanently disabled 完整项目备份');
     assert.equal(await p2.locator('[data-act="export-draft"]').count(), 0, 'online mode must hide split 未验证草稿 button');
     await p2.locator('[data-testid="online-policy-import-card"]').waitFor();
+    await p2.locator('[data-act="workspace-export"]').click();
+    const [workspaceDl] = await Promise.all([
+      p2.waitForEvent('download'),
+      p2.locator('[data-act="workspace-submit"]').click(),
+    ]);
+    const workspacePath = join(work, 'workspace.json');
+    await workspaceDl.saveAs(workspacePath);
+    await p2.locator('input[data-file="online-policy"]').setInputFiles(workspacePath);
+    await p2.getByRole('dialog', { name: '核对工作区备份' }).waitFor();
+    await p2.locator('.drawerfoot [data-act="close"]').click();
     const [policyDl] = await Promise.all([
       p2.waitForEvent('download'),
       p2.locator('[data-act="export-policy"]').click(),

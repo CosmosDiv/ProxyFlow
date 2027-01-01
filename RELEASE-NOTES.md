@@ -1,3 +1,10 @@
+# ProxyFlow 0.5.2
+
+- 已安装 0.5.1 的用户请先备份 Sub-Store、暂停同步，再从「系统设置 → 版本与升级」检查并升级。首次安装请使用 [ProxyFlow-Install.json](https://github.com/CosmosDiv/ProxyFlow/releases/download/v0.5.2/ProxyFlow-Install.json)。
+- 「订阅输出 → 备份与迁移」可一并导出模板和方案。可选加密带上 API 密钥与 Bark 通知设置。恢复前可预览，已有密钥不会被覆盖。请妥善保管文件和密码，工作区备份不能替代整库备份。
+- 刷新节点和生成主订阅时，进度与日志末行同步。回到前台、恢复联网或同一标签页刷新后尝试继续核对原任务，不重复发起检测。后台重启或结果过期后请核对再重试。
+- 保存、升级和回退期间增加离开提醒。请保持页面在前台直至完成。
+
 # ProxyFlow 0.5.1
 
 - 首次安装请下载 [ProxyFlow-Install.json](https://github.com/CosmosDiv/ProxyFlow/releases/download/v0.5.1/ProxyFlow-Install.json)，在 Sub-Store「文件 → ＋ → 导入」中选择它。已有工作区请先备份，再从「系统设置 → 版本与升级」检查更新。

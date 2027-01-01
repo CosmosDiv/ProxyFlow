@@ -41,7 +41,7 @@ const sources = [
   'src/iplens/secrets.mjs', 'src/iplens/contract.mjs', 'src/iplens/schema.mjs', 'src/iplens/parser.mjs', 'src/iplens/aggregate.mjs', 'src/iplens/policy.mjs', 'src/iplens/cache.mjs', 'src/iplens/adapters.mjs', 'src/iplens/api-check.mjs', 'src/iplens/engine.mjs', 'src/iplens/substore-entry.mjs',
   'src/run-progress.mjs', 'src/pipeline/index.mjs', 'src/pipeline/substore-entry.mjs',
   'src/editor/substore.mjs', 'src/editor/host.js', 'src/editor/editor.mjs', 'src/editor/engine-studio.mjs', 'src/editor/ops-center.mjs', 'src/editor/index.html', 'src/editor/migrate.mjs', 'src/editor/rebind.mjs', 'src/editor/style.css',
-  'src/editor/actions.mjs', 'src/editor/draw.mjs', 'src/editor/filter.mjs', 'src/editor/persistence.mjs', 'src/editor/project.mjs',
+  'src/editor/actions.mjs', 'src/editor/draw.mjs', 'src/editor/filter.mjs', 'src/editor/persistence.mjs', 'src/editor/workspace-backup.mjs', 'src/editor/project.mjs',
   'src/editor/changes.mjs', 'src/editor/feedback.mjs', 'src/editor/history.mjs', 'src/editor/local-state.mjs', 'src/editor/output.mjs', 'src/editor/standard-import.mjs', 'src/editor/template-review.mjs', 'src/editor/terms.mjs', 'src/editor/usage.mjs',
   'test/audit-021.test.mjs', 'test/core.test.mjs', 'test/empty-group-contract.test.mjs', 'test/experience.test.mjs', 'test/history-and-ui-045c.test.mjs', 'test/maturity.test.mjs', 'test/quality.test.mjs',
   'test/substore.test.mjs', 'test/workbench.test.mjs', 'test/standard.test.mjs', 'test/reliability.test.mjs',

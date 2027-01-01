@@ -695,7 +695,13 @@ export function nativeWorkspace(location, config, entrySource) {
       if (!notify?.bark?.url) throw new Error('E_SECRETS_UNREADABLE');
       return notify.bark.url;
     },
-    async saveApiSecrets(active, { patchProviders = {}, clearIds = [], targetFileName = '' } = {}, { onStage } = {}) {
+    async readBackupSecrets(active) {
+      const { existingBound, key, readPrivate } = await privateApiFile(active, '');
+      if (!existingBound) return {};
+      const { providers, notify } = await parseSecretsFileContent(await readPrivate(), key);
+      return { providers, notify };
+    },
+    async saveApiSecrets(active, { restoreMissing, patchProviders = {}, clearIds = [], targetFileName = '' } = {}, { onStage } = {}) {
       onStage?.('正在读取组合绑定与现有密钥文件…');
       const { colRecord, isEngineOp, existingBound, fileName, key = newSecretsKey(), readPrivate } =
         await privateApiFile(active, targetFileName);
@@ -707,6 +713,13 @@ export function nativeWorkspace(location, config, entrySource) {
       if (previous !== undefined && !existingBound) throw new Error('E_SECRETS_FILE_EXISTS_OTHER');
       onStage?.('正在本地加密密钥（AES-GCM）…');
       const parsedPrev = previous ? await parseSecretsFileContent(previous, key) : { providers: {}, notify: {} };
+      if (restoreMissing) {
+        patchProviders = Object.fromEntries(Object.entries(restoreMissing.providers)
+          .filter(([id]) => !Object.hasOwn(parsedPrev.providers, id)));
+        const addBark = !parsedPrev.notify?.bark && restoreMissing.notify?.bark;
+        if (!Object.keys(patchProviders).length && !addBark) return { skipped: true };
+        if (addBark) parsedPrev.notify = restoreMissing.notify;
+      }
       const nextProviders = mergeSecretsProviders(parsedPrev.providers, patchProviders, clearIds);
       const expectedStatus = inspectSecretsStatus(nextProviders);
       if (Object.keys(patchProviders).some(id => !expectedStatus.configuredApis.includes(id))) {
