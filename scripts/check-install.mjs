@@ -228,6 +228,7 @@ async function manual() {
     await reopened.getByText('正式订阅已在 Sub-Store 生成').waitFor({ timeout: 20000 });
     assert.equal(submissions, 1);
     await reopened.reload();
+    await reopened.getByText('已连接', { exact: true }).first().waitFor({ timeout: 12000 });
     await reopened.locator('[data-act="view"][data-id="output"]').click();
     await reopened.getByText(/上次工作台生成成功/).waitFor({ timeout: 6000 });
     assert.equal(submissions, 1);
