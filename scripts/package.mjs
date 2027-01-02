@@ -19,8 +19,8 @@ const artifacts = ['dist/install.html', 'dist/ProxyFlow-Install.json', 'dist/Pro
   'dist/nodeform.js', 'dist/iplens.js', 'dist/proxyflow-pipeline.js', 'dist/release-manifest.json'];
 const sources = [
   '.github/workflows/verify.yml', '.github/workflows/release.yml', '.gitignore',
-  'README.md', 'CHANGELOG.md', 'NOTICE.md', 'package.json', 'package-lock.json',
-  'docs/images/workbench-groups.png', 'docs/images/workbench-nodes.png',
+  'AGENTS.md', 'README.md', 'CHANGELOG.md', 'NOTICE.md', 'package.json', 'package-lock.json',
+  'docs/images/install-substore-guide.png', 'docs/images/workbench-groups.png', 'docs/images/workbench-nodes.png',
   'src/install/index.html', 'src/install/initial.mjs', 'src/install/mini.yaml', 'src/install/mini.policy.json', 'src/install/YYDS-LICENSE.txt',
   'src/install/quick.html', 'src/install/quick.mjs', 'src/install/host.js',
   'scripts/check-install.mjs', 'scripts/check-quick-install.mjs',
