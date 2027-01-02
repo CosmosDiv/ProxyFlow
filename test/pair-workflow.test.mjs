@@ -184,3 +184,13 @@ test('workspace backup pairs the template and policy, excludes runtime state and
   await assert.rejects(readWorkspace(envelope, 'wrong-password'), /E_BACKUP_PASSWORD/);
   assert.deepEqual((await readWorkspace(envelope, password)).privateData, privateData);
 });
+
+test('already applied layout restores only unambiguous renamed groups', async () => {
+  const { alignAppliedLayout, datedDownload } = await import('../src/editor/workspace-backup.mjs');
+  const policy = { workbench: { layout: [{ base: 'Old', name: 'New' }, { base: 'Other', name: 'Other' }] } };
+  const template = { 'proxy-groups': [{ name: 'New' }, { name: 'Other' }] };
+  assert.equal(alignAppliedLayout(policy, template).workbench.layout[0].base, 'New');
+  assert.equal(policy.workbench.layout[0].base, 'Old');
+  assert.equal(alignAppliedLayout(policy, baseTemplate), policy);
+  assert.equal(datedDownload('home.test.yaml', new Date(2027, 0, 2, 3, 4, 5)), 'home.test-20270102-030405.yaml');
+});

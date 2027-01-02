@@ -52,7 +52,7 @@ if (!query.length) {
         (args.mode ?? 'generate') !== 'generate' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(args.collection) ||
         links.outputFile !== prefix + '-Output' || links.snapshotFile !== prefix + '-Snapshot' ||
         args.snapshotFile !== links.snapshotFile || snap.outputFile !== links.outputFile || snap.mode !== 'snapshot' ||
-        args.profileId !== prefix.toLowerCase() || snap.profileId !== args.profileId ||
+        args.profileId !== prefix.toLowerCase() || snap.profileId !== args.profileId || snap.snapshotId !== args.snapshotId ||
         args.bundleFile !== prefix + '-Core' || snap.bundleFile !== args.bundleFile ||
         args.templateFile !== prefix + '-Template' || args.policyFile !== prefix + '-Policy' ||
         !groups.some(group => group.name === args.collection) ||

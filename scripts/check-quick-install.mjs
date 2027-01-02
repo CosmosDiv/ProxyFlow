@@ -124,6 +124,9 @@ export async function checkQuickInstall({ context, page, req, api, origin, versi
   await page.getByText(display, { exact: true }).first().waitFor({ timeout: 5000 });
   assert.ok((await el('cleanup').innerText()).includes('「' + title + '」'));
   assert.deepEqual((await read('collection/ProxyFlow-Collection')).subscriptions, ['Source1', 'Source3']);
+  const snapshotId = name => after[1].find(file => file.name === name).process[0].args.arguments.snapshotId;
+  assert.ok(snapshotId('ProxyFlow-Output'));
+  assert.equal(snapshotId('ProxyFlow-Output'), snapshotId('ProxyFlow-Snapshot'));
   const yaml = await req('file/ProxyFlow-Output');
   const config = parse(yaml);
   assert.deepEqual([config.port, config['socks-port'], config['redir-port'], config['mixed-port'], config['tproxy-port']],

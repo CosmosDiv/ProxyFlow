@@ -1,4 +1,4 @@
-const boundFields = ['profileId', 'templateFile', 'policyFile', 'collection', 'bundleFile', 'snapshotFile', 'admission', 'validation'];
+const boundFields = ['profileId', 'templateFile', 'policyFile', 'collection', 'bundleFile', 'snapshotFile', 'snapshotId', 'admission', 'validation'];
 export const snapshotHeader = 'X-ProxyFlow-Snapshot';
 export const generationParameter = 'pwGeneration';
 export const platformDownloadParameter = 'pwPlatform';
@@ -18,11 +18,12 @@ export const refreshScopePattern = /^(?:node|eip|full)$/;
 export const refreshTargetPattern = /^(?:[A-Za-z0-9_.:-]{4,128}|n1-[a-f0-9]{64}(?:,n1-[a-f0-9]{64}){1,49})$/;
 export const upgradeActionPattern = /^(?:status|check|fetch|backup)$/;
 
-export function persistentSnapshots(store, key) {
+export function persistentSnapshots(store, key, snapshotId) {
   if (typeof store?.read !== 'function' || typeof store?.write !== 'function') return undefined;
   return {
     read() {
-      return store.read(key)?.snapshot;
+      const record = store.read(key);
+      return record?.snapshotId === snapshotId ? record?.snapshot : undefined;
     },
     remember(snapshot, startedAt, args, templateText, policyText) {
       const files = store.read('files');
@@ -39,9 +40,9 @@ export function persistentSnapshots(store, key) {
           byName(args.policyFile)?.content?.trim() !== policyText.trim()) return false;
       if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 1_900_000) return false;
       const previous = store.read(key);
-      if (previous && previous.startedAt >= startedAt) return false;
+      if (previous && previous.snapshotId === snapshotId && previous.startedAt >= startedAt) return false;
       // HTTP-META returns undefined on a normal write. Some stores report false.
-      if (store.write({ startedAt, snapshot }, key) === false) throw new Error('W_SNAPSHOT_CACHE_WRITE');
+      if (store.write({ startedAt, snapshot, snapshotId }, key) === false) throw new Error('W_SNAPSHOT_CACHE_WRITE');
       return true;
     },
   };

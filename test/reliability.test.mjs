@@ -208,6 +208,14 @@ test('R04: equal and older starts never report success or replace the durable ch
   assert.equal(remember(1, 100), false);
   assert.equal(remember(3, 200), false);
   assert.deepEqual(persistentSnapshots(store, 'test').read(), checkpoint(2));
+  const fresh = persistentSnapshots(store, 'test', 'new-install');
+  assert.equal(fresh.read(), undefined);
+  const installed = { ...args, snapshotId: 'new-install' };
+  records.get('files')[0].process[0].args.arguments = installed;
+  assert.equal(remember(3, 300), false);
+  assert.equal(fresh.remember(checkpoint(1), 301, installed, '{}', '{}'), true);
+  assert.deepEqual(fresh.read(), checkpoint(1));
+  assert.equal(persistentSnapshots(store, 'test').read(), undefined);
 });
 
 test('snapshot validation separates invalid probe data from workspace mismatches', () => {

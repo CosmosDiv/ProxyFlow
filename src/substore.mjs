@@ -118,7 +118,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     throw new Error('E_OVERLAY_FORMAT');
   }
   const cacheKey = namedSnapshot ? `proxy-workflow:v2:${profileId}:${output}:${snapshotName}` : `proxy-workflow:v1:${profileId}`;
-  const retained = namedSnapshot ? persistentSnapshots(store, `pw.snapshot.v3:${profileId}:${output}:${snapshotName}`) : undefined;
+  const retained = namedSnapshot ? persistentSnapshots(store, `pw.snapshot.v3:${profileId}:${output}:${snapshotName}`, args.snapshotId) : undefined;
   if (mode === 'snapshot') {
     const snapshot = retained ? retained.read() : cache?.get(cacheKey);
     if (!snapshot && namedSnapshot) return JSON.stringify({ code: 'E_NO_SNAPSHOT' });

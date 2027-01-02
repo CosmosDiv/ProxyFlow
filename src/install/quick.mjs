@@ -73,7 +73,7 @@ async function programs() {
   return JSON.parse(JSON.stringify(plan), (key, value) => key === 'content' && parts.has(value) ? parts.get(value) : value);
 }
 
-function bind(entries, sources) {
+function bind(entries, sources, snapshotId) {
   for (const entry of entries) {
     entry.name = rename(entry.name);
     if (entry.name === prefix() + '-Policy') {
@@ -83,6 +83,7 @@ function bind(entries, sources) {
     }
     for (const op of entry.process) {
       const args = op.args?.arguments ?? {};
+      if (args.mode === 'snapshot' || (args.snapshotFile && args.policyFile)) args.snapshotId = snapshotId;
       for (const [key, value] of Object.entries(args)) {
         if (typeof value === 'string') args[key] = key === 'profileId' ? prefix().toLowerCase() : rename(value);
       }
@@ -278,7 +279,8 @@ async function install() {
     const selection = await digest(JSON.stringify(names));
     if (saved && selection !== saved.selection) throw new Error('继续安装时，请勾选上次选择的订阅。要改用其他订阅，请更换工作区前缀。');
     const entries = await programs();
-    bind(entries, names);
+    const snapshotId = saved?.snapshotId ?? crypto.randomUUID();
+    bind(entries, names, snapshotId);
     inventory = await list();
     const expected = confirmedOrPending(inventory);
     const problem = issue(inventory, names, expected);
@@ -292,7 +294,7 @@ async function install() {
     while (done < entries.length) {
       const entry = entries[done];
       say('正在创建并核对 ' + entry.name + '（' + (done + 1) + ' / ' + entries.length + '）');
-      resume = { prefix: prefix(), selection, indices, count: done, pending: entry.name };
+      resume = { prefix: prefix(), selection, indices, snapshotId, count: done, pending: entry.name };
       writeProgress(resume);
       await create(entry);
       $('progress').value = ++done;

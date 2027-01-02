@@ -1,4 +1,4 @@
-import { encryptedKind, exportWorkspace, readWorkspace, workspaceKind } from './workspace-backup.mjs';
+import { alignAppliedLayout, datedDownload, encryptedKind, exportWorkspace, readWorkspace, workspaceKind } from './workspace-backup.mjs';
 import { runPhaseText } from '../run-progress.mjs';
 import { effectiveGlobalRule } from '../quality-filter.mjs';
 import { collectTemplateRules } from '../references.mjs';
@@ -3314,6 +3314,9 @@ function drawPanel(draft, data) {
       </div>`, cancel + b('应用', 'line-assign-apply', '', 'primary', applyDisabled)];
     }
     case 'api-secrets':
+      if (draft.loading) return ['管理 API', '<p role="status">正在读取已保存的 API 设置…</p>', cancel];
+      if (draft.loadFailed) return ['管理 API', '<p role="alert">未能读取 API 设置，请检查连接后重试。</p>',
+        cancel + b('重试', 'engine-secrets-open', '', 'primary')];
       return renderApiSecretsModal(draft, engineStudio.binding, { online: Boolean(online && current), busy, nodes: data.nodes });
     case 'ops-center':
       return renderOpsCenterModal(draft, engineStudio.binding, {
@@ -3351,6 +3354,7 @@ function drawPanel(draft, data) {
       return [title, `<div class="stack-sm">
         ${unlock ? esc(draft.fileName) : `<p>备份当前编辑的模板和方案。模板可能含认证信息，请妥善保管。</p>
           <label><input type="checkbox" id="workspace-private" ${draft.include ? 'checked' : ''}> 加密备份并包含已保存的 API 密钥与 Bark 通知设置</label>`}
+        ${!unlock && data.diagnostics.some(item => item.code === 'E_TEMPLATE_GROUP_BINDING') ? '<p class="path warn-banner">当前策略组与模板不匹配。仍可下载备份留存，恢复时请核对组名和成员。</p>' : ''}
         ${unlock || draft.include ? `<label>备份密码<input type="password" id="workspace-password" autocomplete="${unlock ? 'current-password' : 'new-password'}"></label>
           ${unlock ? '' : '<label>再次输入密码<input type="password" id="workspace-repeat" autocomplete="new-password"></label><p class="small muted">至少 10 个字符。整个文件都会加密，忘记密码将无法恢复。</p>'}` : ''}
         ${draft.error ? `<p role="alert" class="path error-banner">${esc(draft.error)}</p>` : ''}
@@ -3374,13 +3378,14 @@ function drawPanel(draft, data) {
           <span class="badge">${esc(kindLabel)}</span>
         </div>
         ${draft.privateData ? '<p class="small">载入后可另行选择是否补齐 API 密钥和 Bark 通知。</p>' : ''}
+        ${draft.realigned ? '<p class="path info-banner">模板已包含改名后的策略组。载入时将按当前组名重新关联，请核对组成员。</p>' : ''}
         ${draft.hasDifferentTemplate ? '<div class="path warn-banner small">该编排方案对应的模板与当前线上模板不一致；在线导入仅恢复编排方案，不会覆盖当前线上模板。如需更换模板，请先前往「YAML 模板」导入对应模板。</div>' : ''}
         ${hasChanges
           ? `<div class="small muted">以下变更将载入到当前编辑态（共 ${draft.changes.length} 项）：</div>${changesHTML(draft.changes)}`
-          : '<div class="path good-banner small">导入的编排方案与当前编辑完全一致，无需变更。</div>'}
+          : draft.realigned ? '' : '<div class="path good-banner small">导入的编排方案与当前编辑完全一致，无需变更。</div>'}
         ${blocking.length ? `<div class="path warn-banner small">检测到 ${blocking.length} 项配置检查问题（例如引用了当前模板中不存在的策略组）。载入后可在「配置检查」逐项修复，修复前不会允许保存到 Sub-Store。</div>${diagnosticList(blocking, picture(draft.proposed))}` : ''}
         <p class="small muted">「载入到当前编辑」只更新本页。可点底部「撤销」还原。确认无误后，点「保存方案」写入 Sub-Store。</p>
-      </div>`, cancel + b(!hasChanges && draft.privateData ? '继续核对私密设置' : '载入到当前编辑', 'policy-import-apply', '', 'primary', !hasChanges && !draft.privateData)];
+      </div>`, cancel + b(!hasChanges && draft.privateData ? '继续核对私密设置' : '载入到当前编辑', 'policy-import-apply', '', 'primary', !hasChanges && !draft.realigned && !draft.privateData)];
     }
     case 'confirm': return [draft.title, `<div class="stack-sm">
       ${draft.subject ? `<div class="item">${entityMark(draft.subject)}</div>` : ''}
@@ -3850,7 +3855,7 @@ function download(name, text, type = 'application/json') {
   const url = URL.createObjectURL(new Blob([text], { type }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = name;
+  link.download = datedDownload(name);
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -4926,8 +4931,9 @@ async function reviewImport(parsed, fileName, password) {
     rawPolicy = parsed.policy;
     hasDifferentTemplate = typeof parsed.baseText === 'string' && parsed.baseText.trim() !== project.baseText.trim();
   }
-  const candidate = asWorkbench(rawPolicy);
-  requirePolicy(candidate);
+  const original = asWorkbench(rawPolicy);
+  requirePolicy(original);
+  const candidate = alignAppliedLayout(original, workspace?.template ?? project.template);
   const liveTemplateId = await digestIdentity(workspace?.template ?? project.template);
   if (candidate.workbench?.templateId && candidate.workbench.templateId !== liveTemplateId) hasDifferentTemplate = true;
   const aligned = {
@@ -4960,6 +4966,7 @@ async function reviewImport(parsed, fileName, password) {
     privateData: workspace?.privateData,
     sourceKind,
     hasDifferentTemplate,
+    realigned: original !== candidate && JSON.stringify(project.policy.workbench?.layout) !== JSON.stringify(aligned.workbench.layout),
     proposed,
     changes,
     diagnostics: evalRes.diagnostics,
@@ -5189,9 +5196,18 @@ async function runAction(action, id) {
   }
   if (action === 'engine-secrets-open') {
     if (online && current) {
+      const pending = panel = { type: 'api-secrets', loading: true };
+      render();
       try {
-        engineStudio.binding = await online.readEngineBinding(current.active);
-      } catch { /* keep cached binding status if transient read fails */ }
+        const binding = await online.readEngineBinding(current.active);
+        if (panel !== pending) return;
+        engineStudio.binding = binding;
+      } catch {
+        if (panel !== pending) return;
+        panel = { type: 'api-secrets', loadFailed: true };
+        render();
+        return;
+      }
     }
     panel = createApiSecretsDraft(engineStudio.binding, current?.active);
     render();

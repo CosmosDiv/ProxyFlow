@@ -6,6 +6,27 @@ import { policyForExport, prepareProject } from './persistence.mjs';
 export const workspaceKind = 'proxyflow-workspace';
 export const encryptedKind = 'proxyflow-workspace-encrypted';
 
+export function datedDownload(name, date = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  const day = date.getFullYear() + pad(date.getMonth() + 1) + pad(date.getDate());
+  const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join('');
+  return name.replace(/(\.[^.]+)$/, '-' + day + '-' + time + '$1');
+}
+
+// Only rebind a fully materialized layout. Partial matches may refer to another template.
+export function alignAppliedLayout(policy, template) {
+  const layout = policy.workbench?.layout;
+  const groups = template['proxy-groups'];
+  if (!layout || layout.length !== groups.length ||
+      layout.some((row, i) => row.name !== groups[i].name || (row.type && row.type !== groups[i].type))) return policy;
+  const names = new Set(groups.map(group => group.name));
+  const renamed = layout.filter(row => row.base !== undefined && row.base !== row.name);
+  if (!renamed.length || names.size !== groups.length || renamed.some(row => names.has(row.base)) ||
+      new Set(renamed.map(row => row.base)).size !== renamed.length) return policy;
+  return { ...policy, workbench: { ...policy.workbench,
+    layout: layout.map(row => row.base === undefined ? row : { ...row, base: row.name }) } };
+}
+
 async function passwordKey(password, salt) {
   if (!globalThis.crypto?.subtle) throw new Error('E_BACKUP_CRYPTO');
   const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);

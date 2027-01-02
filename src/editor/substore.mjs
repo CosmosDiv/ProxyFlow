@@ -254,7 +254,7 @@ export function nativeWorkspace(location, config, entrySource) {
   async function snapshot(current, { allowEmpty = false } = {}) {
     const args = shortcut(await rawFile(snapshotFile));
     const output = shortcut(current.output);
-    if (args?.mode !== 'snapshot' || args.profileId !== current.profileId || args.bundleFile !== current.bundleFile ||
+    if (args?.mode !== 'snapshot' || args.snapshotId !== output.snapshotId || args.profileId !== current.profileId || args.bundleFile !== current.bundleFile ||
         (output.snapshotFile === snapshotFile ? args.outputFile !== outputFile : args.outputFile !== undefined)) {
       throw new Error('E_ONLINE_SNAPSHOT_BINDING');
     }

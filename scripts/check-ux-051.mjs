@@ -1060,6 +1060,13 @@ try {
     await p2.locator('[data-act="view"][data-id="engine"]').click();
     await p2.locator('[data-act="engine-tab"][data-id="detection"]').click();
     await p2.locator('[data-act="engine-secrets-open"]').click();
+    await p2.getByText('正在读取已保存的 API 设置…').waitFor();
+    await p2.locator('.modal-close-btn').click();
+    await p2.waitForTimeout(500);
+    assert.equal(await p2.locator('.secrets-dialog').count(), 0);
+    failNextBindingOnce = true;
+    await p2.locator('[data-act="engine-secrets-open"]').click();
+    await p2.getByRole('button', { name: '重试', exact: true }).click();
     const apiCard = p2.locator('[data-sec-provider="abuseipdb"]');
     await apiCard.getByText('今日调用 1 / 800').waitFor();
     assert.equal(apiTests, 0);
@@ -1352,7 +1359,7 @@ try {
       p2.waitForEvent('download'),
       p2.getByRole('button', { name: '下载本地配置（YAML）', exact: true }).click(),
     ]);
-    assert.equal(managedDownload.suggestedFilename(), 'openclash.yaml');
+    assert.match(managedDownload.suggestedFilename(), /^openclash-\d{8}-\d{6}\.yaml$/);
     assert.equal(dynamicFiles.size, 1, 'one-off downloads create no server file');
     interruptPlatform = true;
     await p2.getByRole('button', { name: '下载本地配置（YAML）', exact: true }).click();
@@ -1363,7 +1370,7 @@ try {
       p2.waitForEvent('download'),
       platformCard.getByRole('button', { name: '立即刷新进度' }).click(),
     ]);
-    assert.equal(resumedDownload.suggestedFilename(), 'openclash.yaml');
+    assert.match(resumedDownload.suggestedFilename(), /^openclash-\d{8}-\d{6}\.yaml$/);
     assert.equal(dynamicFiles.size, 1);
     await p2.locator('[data-act="overlay-mode"][data-id="custom"]').click();
     assert.equal(await p2.getByRole('textbox', { name: '订阅文件名', exact: true }).count(), 0);
@@ -1479,6 +1486,7 @@ try {
       p2.locator('[data-act="workspace-submit"]').click(),
     ]);
     const workspacePath = join(work, 'workspace.json');
+    assert.match(workspaceDl.suggestedFilename(), /^ProxyFlow-Workspace-\d{8}-\d{6}\.json$/);
     await workspaceDl.saveAs(workspacePath);
     await p2.locator('input[data-file="online-policy"]').setInputFiles(workspacePath);
     await p2.getByRole('dialog', { name: '核对工作区备份' }).waitFor();
