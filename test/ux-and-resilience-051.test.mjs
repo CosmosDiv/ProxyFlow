@@ -1398,7 +1398,7 @@ test('ux083: host.js auto-snapshots healthy engine operator and repairs wiped/di
   backing.set('collections', [
     {
       name: 'Demo-Col',
-      subscriptions: ['SubA', 'SubB', 'TAG'],
+      subscriptions: ['SubA', 'SubB', 'SubC'],
       process: [{ type: 'Quick Setting Operator', args: {} }, intactOp],
     },
   ]);
@@ -1450,7 +1450,7 @@ test('ux083: host.js auto-snapshots healthy engine operator and repairs wiped/di
   assert.equal(missing.resultReady, false);
   assert.throws(() => status('invalid'), /E_EDITOR_HOST_ROUTE/);
 
-  // 2. Simulate stale Sub-Store frontend removing TAG (leaving 2 subs) AND wiping Script Operator to empty
+  // 2. Simulate stale Sub-Store frontend removing SubC (leaving 2 subs) AND wiping Script Operator to empty
   backing.set('collections', [
     {
       name: 'Demo-Col',

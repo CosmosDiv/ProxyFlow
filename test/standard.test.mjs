@@ -401,7 +401,7 @@ test('Sub-Store preflights incompatible pairs and pending imports without fetchi
 
 test('standard example is bound and large imports keep every unsupported group visible without changing rule order', async () => {
   const { readFile } = await import('node:fs/promises');
-  const read = file => readFile(new URL('../examples/' + file, import.meta.url), 'utf8');
+  const read = file => readFile(new URL('./fixtures/' + file, import.meta.url), 'utf8');
   const template = parseTemplate(await read('standard-base.yaml'));
   const policy = JSON.parse(await read('standard-policy.json'));
   await verifyTemplate(policy, template);

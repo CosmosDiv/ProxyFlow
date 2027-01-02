@@ -90,7 +90,7 @@ function printHelp() {
 其他选项:
   --profile <id>          install 必选：工作区 profileId（如 my-proxy）
   --template <path>       install 可选：初始 YAML 模板路径（均省略时使用 YYDS Mini 适配模板）
-  --policy <path>         install 可选：配套 Policy JSON 路径（仅指定其中一项时另一项沿用 examples/standard-*）
+  --policy <path>         install 可选：配套 Policy JSON 路径（省略时使用内置初始方案）
   --backup-dir <dir>      备份输出目录（默认 ~/.local/state/proxyflow-upgrades）
   --backup <path>         rollback 必选：备份 JSON 文件路径
   --dry-run               预演模式：完成拉取、SHA-256 校验与计划输出，但不向 Sub-Store 写入任何变更
@@ -686,12 +686,12 @@ export async function executeInstall({
   engineUrl = '',
   dryRun = false,
 } = {}) {
-  const defaults = !templatePath && !policyPath ? await initialWorkspace() : null;
+  const defaults = !templatePath || !policyPath ? await initialWorkspace() : null;
   const [allFiles, allCollections, rawTemplate, rawPolicy] = await Promise.all([
     client.listFiles(),
     client.listCollections(),
-    defaults?.templateContent ?? readFile(resolve(templatePath ?? join(REPO_ROOT, 'examples/standard-base.yaml')), 'utf8'),
-    defaults?.policyContent ?? readFile(resolve(policyPath ?? join(REPO_ROOT, 'examples/standard-policy.json')), 'utf8'),
+    templatePath ? readFile(resolve(templatePath), 'utf8') : defaults.templateContent,
+    policyPath ? readFile(resolve(policyPath), 'utf8') : defaults.policyContent,
   ]);
 
   let policyContent = rawPolicy;

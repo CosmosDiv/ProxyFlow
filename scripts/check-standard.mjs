@@ -50,8 +50,8 @@ try {
   };
 
   const example = await open();
-  const exampleBase = await readFile(new URL('../examples/standard-base.yaml', import.meta.url), 'utf8');
-  const examplePolicy = JSON.parse(await readFile(new URL('../examples/standard-policy.json', import.meta.url), 'utf8'));
+  const exampleBase = await readFile(new URL('../test/fixtures/standard-base.yaml', import.meta.url), 'utf8');
+  const examplePolicy = JSON.parse(await readFile(new URL('../test/fixtures/standard-policy.json', import.meta.url), 'utf8'));
   examplePolicy.workbench.globalRule = { field: 'source', op: 'not-equals', values: ['Temporarily absent'] };
   const exampleBackup = { kind: 'proxy-workflow-backup', schemaVersion: 1,
     policy: examplePolicy, baseText: exampleBase,

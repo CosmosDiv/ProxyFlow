@@ -7,7 +7,7 @@ const asOperator = (content, args) => ({ type: 'Script Operator', args: { mode: 
 export async function checkStandardization({ expect, local, save, readProject, restart, checkMihomo, fixture, waitFor, published }) {
   const [script, entry, rename, detector, base, examplePolicy] = await Promise.all([
     'dist/policy.js', 'dist/entry.js', 'dist/rename.js', 'dist/quality-reference.js',
-    'examples/base.yaml', 'examples/policy.json',
+    'test/fixtures/base.yaml', 'test/fixtures/policy.json',
   ].map(readProject));
   // Every outbound request goes to the test fixture, independent of node addresses.
   const instrumented = detector

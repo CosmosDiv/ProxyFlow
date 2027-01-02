@@ -19,20 +19,20 @@ const artifacts = ['dist/install.html', 'dist/ProxyFlow-Install.json', 'dist/Pro
   'dist/nodeform.js', 'dist/iplens.js', 'dist/proxyflow-pipeline.js', 'dist/release-manifest.json'];
 const sources = [
   '.github/workflows/verify.yml', '.github/workflows/release.yml', '.gitignore',
-  'README.md', 'PUBLISH.md', 'RELEASE-NOTES.md', 'NOTICE.md', 'package.json', 'package-lock.json',
+  'README.md', 'CHANGELOG.md', 'NOTICE.md', 'package.json', 'package-lock.json',
+  'docs/images/workbench-groups.png', 'docs/images/workbench-nodes.png',
   'src/install/index.html', 'src/install/initial.mjs', 'src/install/mini.yaml', 'src/install/mini.policy.json', 'src/install/YYDS-LICENSE.txt',
   'src/install/quick.html', 'src/install/quick.mjs', 'src/install/host.js',
   'scripts/check-install.mjs', 'scripts/check-quick-install.mjs',
-  'examples/base.yaml', 'examples/native.yaml', 'examples/policy.json', 'examples/workbench-policy.json',
-  'examples/standard-base.yaml', 'examples/standard-policy.json',
-  'examples/practice-a.yaml', 'examples/practice-b.yaml', 'examples/practice-c.yaml',
-  'examples/practice-quality.js', 'examples/quality-practice-policy.json',
+  'test/fixtures/base.yaml', 'test/fixtures/policy.json',
+  'test/fixtures/standard-base.yaml', 'test/fixtures/standard-policy.json',
+  'test/fixtures/practice-a.yaml', 'test/fixtures/practice-quality.js',
   'schemas/policy.v1.schema.json', 'schemas/policy.v2.schema.json', 'schemas/snapshot.v1.schema.json',
-  'scripts/build.mjs', 'scripts/check-browser.mjs', 'scripts/check-workbench.mjs', 'scripts/check-maturity.mjs', 'scripts/check-experience.mjs',
+  'scripts/build.mjs', 'scripts/check-browser.mjs', 'scripts/check-workbench.mjs', 'scripts/check-experience.mjs',
   'scripts/check-standard.mjs', 'scripts/check-reliability.mjs', 'scripts/check-capacity.mjs', 'scripts/check-ux-045c.mjs', 'scripts/check-lifecycle-046a.mjs', 'scripts/check-usage-046b.mjs', 'scripts/check-membership-046c.mjs', 'scripts/check-engine-studio.mjs', 'scripts/check-ux-051.mjs', 'scripts/bench-pipeline.mjs',
   'scripts/deploy-substore.mjs', 'scripts/generate-validator.mjs', 'scripts/package.mjs',
   'scripts/test-chain.mjs', 'scripts/test-front-empty-reject.mjs', 'scripts/test-integration.mjs', 'scripts/test-standardization.mjs', 'scripts/test-protocol-chain.mjs',
-  'scripts/test-iplens-recovery.mjs', 'scripts/test-validation-kernel.mjs', 'scripts/verify-ci.sh', 'scripts/verify-raw-keys-045d.mjs',
+  'scripts/test-iplens-recovery.mjs', 'scripts/test-validation-kernel.mjs', 'scripts/verify-ci.sh',
   'src/compile.mjs', 'src/conditions.mjs', 'src/quality-filter.mjs', 'src/data.mjs', 'src/engine-operator.mjs', 'src/identity.mjs', 'src/mihomo.mjs', 'src/notify.mjs', 'src/outbounds.mjs', 'src/references.mjs', 'src/release.mjs',
   'src/selectors.mjs', 'src/sort.mjs', 'src/substore.mjs', 'src/upgrade.mjs', 'src/rollback.mjs', 'src/workbench.mjs', 'src/resources.mjs', 'src/resource-refs.mjs', 'src/snapshots.mjs',
   'src/standard.mjs', 'src/platform-overlay.mjs', 'src/portable-template.mjs',
@@ -85,7 +85,7 @@ try {
   await rename(join(stage, archive), join(destination, archive));
   await rename(join(stage, archive + '.sha256'), join(destination, archive + '.sha256'));
   // Keep local history, development records and all unlisted dist entries out of both ZIPs.
-  const common = ['README.md', 'NOTICE.md', 'PUBLISH.md', 'RELEASE-NOTES.md', ...(license ? ['LICENSE'] : [])];
+  const common = ['README.md', 'CHANGELOG.md', 'NOTICE.md', ...(license ? ['LICENSE'] : [])];
   const install = Object.fromEntries(common.map(name => [name, name]));
   install['YYDS-LICENSE.txt'] = 'src/install/YYDS-LICENSE.txt';
   install['ProxyFlow-Offline.pfpack'] = 'dist/ProxyFlow-Offline.pfpack';

@@ -273,9 +273,9 @@ async function runStandardization(dataDir) {
 }
 
 async function checkWorkflow() {
-  const policy = JSON.parse(await readProject('examples/policy.json'));
+  const policy = JSON.parse(await readProject('test/fixtures/policy.json'));
   const script = await readProject('dist/policy.js');
-  const baseTemplate = await readProject('examples/base.yaml');
+  const baseTemplate = await readProject('test/fixtures/base.yaml');
   const settings = { githubApiUrl: stubApi, gistToken: 'fixture-only', githubUser: 'fixture-only' };
   await expect(200, '/api/settings', 'PATCH', settings);
   const configured = JSON.parse(await expect(200, '/api/settings')).data;
@@ -308,7 +308,7 @@ async function checkWorkflow() {
   await local('output', 'generate', operator('generate'));
   await local('snapshot', 'latest snapshot', operator('snapshot'));
   await local('inspect', 'recover snapshot', operator('inspect'));
-  const verifiedPolicy = { ...JSON.parse(await readProject('examples/policy.json')), profileId: 'verified-workflow' };
+  const verifiedPolicy = { ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: 'verified-workflow' };
   const verifiedOptions = { profileId: verifiedPolicy.profileId, policyFile: 'verified-policy', validation: 'mihomo' };
   const validatedOperator = operator('generate', verifiedOptions);
   await local('verified-policy', JSON.stringify(verifiedPolicy));
@@ -919,7 +919,7 @@ async function operator(proxies) {
   console.log('M2 Mihomo timeout: cron skipped overlap, terminated the stalled check, kept old bytes and resumed automatically');
 
   const qualityOptions = { profileId: 'quality', collection: 'quality-sources', policyFile: 'quality-policy', admission: 'quality' };
-  const qualityPolicy = { ...JSON.parse(await readProject('examples/policy.json')), profileId: 'quality' };
+  const qualityPolicy = { ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: 'quality' };
   await local('quality-policy', JSON.stringify(qualityPolicy));
   await local('quality-output', 'generate', operator('generate', qualityOptions));
   await local('quality-snapshot', 'snapshot', operator('snapshot', qualityOptions));
@@ -984,7 +984,7 @@ async function operator(proxies) {
   const qualityGood = files.get('quality-generated').content;
   const qualityUploads = uploads;
   const lastGoodPreview = await expect(200, '/api/file/quality-snapshot');
-  const legacySample = await readProject('examples/practice-quality.js');
+  const legacySample = await readProject('test/fixtures/practice-quality.js');
   for (const [tag, process] of [
     ['legacy', qualityProcess('test-quality-original', '', 9000).map(operation => ({
       ...operation, args: { ...operation.args, content: operation.args.content.replace('schemaVersion: 1', 'schemaVersion: undefined') },
@@ -993,7 +993,7 @@ async function operator(proxies) {
     ['reference', [{ type: 'Script Operator', args: { mode: 'script', content: await readProject('dist/quality-reference.js') } }]],
   ]) {
     if (tag !== 'legacy') {
-      if (tag === 'old-practice') await expect(201, '/api/subs', 'POST', { name: 'audit-practice', source: 'local', content: await readProject('examples/practice-a.yaml') });
+      if (tag === 'old-practice') await expect(201, '/api/subs', 'POST', { name: 'audit-practice', source: 'local', content: await readProject('test/fixtures/practice-a.yaml') });
     }
     await expect(200, '/api/collection/quality-sources', 'PATCH', { subscriptions: tag === 'legacy' ? ['first'] : ['audit-practice'], process });
     assert.match(await expect(500, '/api/sync/artifact/quality-generated'), /E_QUALITY_EVIDENCE/);
@@ -1100,7 +1100,7 @@ async function operator(proxies) {
   ]);
   extraSourceNodes = [...baseNodes, ...alternatives];
   await save('template', baseTemplate);
-  const identityPolicy = JSON.parse(await readProject('examples/policy.json'));
+  const identityPolicy = JSON.parse(await readProject('test/fixtures/policy.json'));
   await save('policy', JSON.stringify(identityPolicy));
   const variants = await config();
   for (const protocol of ['Fixture VLESS', 'Fixture VMess']) {
@@ -1141,7 +1141,7 @@ async function operator(proxies) {
   console.log('M1 VLESS, VMess and Hysteria2: authentication and transport have separate IDs, and saved grouping and dialers survive disappearance and rename');
 
   sourceIssue = 'hysteria-hopping';
-  const freshPolicy = JSON.parse(await readProject('examples/policy.json'));
+  const freshPolicy = JSON.parse(await readProject('test/fixtures/policy.json'));
   await save('policy', JSON.stringify(freshPolicy));
   const firstHop = (await config()).proxies.find(proxy => proxy.name === 'Fixture Hopping');
   assert.equal(firstHop.ports, '19440-19469');
@@ -1169,7 +1169,7 @@ async function operator(proxies) {
   for (const name of batchProfiles) {
     const templateFile = `${name}-template`;
     const policyFile = `${name}-policy`;
-    const batchPolicy = { ...JSON.parse(await readProject('examples/policy.json')), profileId: name };
+    const batchPolicy = { ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: name };
     await local(templateFile, baseTemplate);
     await local(policyFile, JSON.stringify(batchPolicy));
     await local(name, 'generate', operator('generate', { profileId: name, templateFile, policyFile, validation: 'mihomo' }));
@@ -1214,7 +1214,7 @@ async function operator(proxies) {
   const inputProfile = 'input-check';
   const remoteNames = { templateFile: 'input-remote-template', policyFile: 'input-remote-policy' };
   Object.assign(inputContents, { templateFile: baseTemplate,
-    policyFile: JSON.stringify({ ...JSON.parse(await readProject('examples/policy.json')), profileId: inputProfile }) });
+    policyFile: JSON.stringify({ ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: inputProfile }) });
   for (const [role, name] of Object.entries(remoteNames)) {
     await expect(201, '/api/files', 'POST', { name, source: 'remote', url: stubApi + inputPaths[role], noCache: true });
   }
@@ -1268,7 +1268,7 @@ async function operator(proxies) {
   remoteScripts.set(nextPath, nextScript);
   const fromLink = (path, suffix = '') => `${stubApi}${path}#${new URLSearchParams(scriptArgs)}${suffix}`;
   const remoteOperator = content => [{ type: 'Script Operator', args: { mode: 'link', content } }];
-  await local('release-policy', JSON.stringify({ ...JSON.parse(await readProject('examples/policy.json')), profileId: scriptName }));
+  await local('release-policy', JSON.stringify({ ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: scriptName }));
   await local(scriptName, 'generate', remoteOperator(fromLink(priorPath)));
   await local('release-snapshot', 'last successful snapshot', operator('snapshot', scriptArgs));
   await expect(201, '/api/artifacts', 'POST', { name: scriptName, source: scriptName, type: 'file', platform: 'ClashMeta',
@@ -1322,7 +1322,7 @@ async function operator(proxies) {
   console.log('M2 remote script: a new fixed URL was isolated from the old cache; its outage preserved the old bytes, cron recovered, and rollback restored the exact baseline');
 
   const overlapName = 'sync-overlap';
-  const overlapPolicy = { ...JSON.parse(await readProject('examples/policy.json')), profileId: overlapName };
+  const overlapPolicy = { ...JSON.parse(await readProject('test/fixtures/policy.json')), profileId: overlapName };
   const overlapOptions = { profileId: overlapName, templateFile: 'overlap-template', policyFile: 'overlap-policy', validation: 'mihomo' };
   await local('overlap-template', baseTemplate);
   await local('overlap-policy', JSON.stringify(overlapPolicy));

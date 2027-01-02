@@ -23,7 +23,7 @@ const versions = PW_SUBSTORE_24446_BUNDLE && PW_SUBSTORE_24446_BUNDLE !== PW_SUB
 const asset = name => readFile(new URL('../' + name, import.meta.url), 'utf8');
 const [core, entry, html, host, templateText, example] = await Promise.all([
   'dist/policy.js', 'dist/entry.js', 'dist/editor.html', 'dist/host-editor.js',
-  'examples/standard-base.yaml', 'examples/standard-policy.json',
+  'test/fixtures/standard-base.yaml', 'test/fixtures/standard-policy.json',
 ].map(asset));
 const bytes = Buffer.byteLength;
 const MiB = 1024 * 1024;

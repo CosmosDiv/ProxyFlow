@@ -9,8 +9,8 @@ import { parseNodeObjects } from '../src/editor/project.mjs';
 const browser = process.env.PW_WEBKIT ? await webkit.launch() : await chromium.launch({
   executablePath: process.env.PW_CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true,
 });
-const standardPolicy = JSON.parse(await readFile(new URL('../examples/standard-policy.json', import.meta.url)));
-const standardBase = await readFile(new URL('../examples/standard-base.yaml', import.meta.url), 'utf8');
+const standardPolicy = JSON.parse(await readFile(new URL('../test/fixtures/standard-policy.json', import.meta.url)));
+const standardBase = await readFile(new URL('../test/fixtures/standard-base.yaml', import.meta.url), 'utf8');
 const wrap = (policy, baseText, sources) => ({ kind: 'proxy-workflow-backup', schemaVersion: 1, policy, baseText, sources });
 const resource = (name, i, type = 'socks5') => ({ name, type, server: '192.0.2.10', port: 1100 + i });
 const source = proxies => JSON.stringify({ proxies });
