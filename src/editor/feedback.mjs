@@ -273,6 +273,7 @@ export const messages = Object.freeze({
   W_PROXYFLOW_GROUP_TYPE_UNVERIFIED: '该非托管策略组类型由目标内核解释。ProxyFlow 保留原组；其内部路由语义无法完整验证。',
   W_TARGET_MODE_UNVERIFIED: 'ProxyFlow 不识别此运行模式。配置已保留，兼容性及行为由目标客户端内核验证。',
   W_STANDARD_PROTECTED_GLOBAL: '按已声明的仅前置用途生成 GLOBAL，移除前置专用组与节点作为普通出口的选项。',
+  W_RUN_SUMMARY_WRITE: '任务记录未保存。请在本页查看执行结果，并检查 Sub-Store 存储。',
   W_SNAPSHOT_CACHE_WRITE: 'YAML 已生成，最近成功节点数据写入失败。请检查原生存储后重试。',
   W_SNAPSHOT_NOT_ADVANCED: 'YAML 已生成，最近成功节点数据未更新。输入变动、快照超限或生成起始时间相同及更早时会跳过。已有快照会保留。',
   W_NODEFORM_EXCLUDE_ALL_CANCELLED: 'NodeForm 排除规则会删空全部节点，已自动取消本次排除并保留全部节点。',

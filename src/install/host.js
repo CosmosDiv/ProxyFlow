@@ -18,7 +18,7 @@ if (!query.length) {
   headers['Content-Type'] = 'text/html; charset=utf-8';
   headers['Content-Disposition'] = 'inline';
 } else if (query[0][0] === 'pfAsset' && typeof query[0][1] === 'string' && Object.hasOwn(pins, query[0][1])) {
-  const response = await fetch('https://github.com/CosmosDiv/ProxyFlow/releases/download/v__VERSION__/' + query[0][1],
+  const response = await fetch('https://github.com/__OFFICIAL_REPO__/releases/download/v__VERSION__/' + query[0][1],
     { signal: AbortSignal.timeout(25000) });
   if (!response.ok) throw new Error('E_INSTALL_DOWNLOAD');
   const bytes = await response.arrayBuffer();

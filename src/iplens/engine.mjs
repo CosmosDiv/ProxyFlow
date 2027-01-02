@@ -295,7 +295,9 @@ export async function runIPLens(proxies = [], runtime = {}) {
   };
 
   const cache = createLayeredCache(runtime.cache, {
-    scope: config.scope,
+    // Reinstalling clears node evidence without resetting the provider's daily limit.
+    scope: /^[a-f0-9-]{36}$/i.test(runtime.args?.snapshotId) ? config.scope + ':' + runtime.args.snapshotId : config.scope,
+    quotaScope: config.scope,
     now,
     eipSuccessMinutes: config.eipSuccessMinutes,
     eipFailMinutes: config.eipFailMinutes,

@@ -2156,3 +2156,14 @@ test('v3 reproduces the 67 cached exit ratings without retaining IPs or node met
   }
   assert.deepEqual(counts, { clean: 48, moderate: 9, elevated: 10 });
 });
+
+test('reinstall separates exit observations while preserving daily provider usage', () => {
+  const backing = createMemoryCache();
+  const first = createLayeredCache(backing, { scope: 'lab:first', quotaScope: 'lab' });
+  const next = createLayeredCache(backing, { scope: 'lab:next', quotaScope: 'lab' });
+  first.writeEipFamily('node', 'direct', 4, { ok: true, ip: '192.0.2.1' });
+  assert.equal(first.readEipFamily('node', 'direct', 4).hit, true);
+  assert.equal(next.readEipFamily('node', 'direct', 4).hit, false);
+  first.checkAndConsumeDailyQuota('dbip_web');
+  assert.equal(next.checkAndConsumeDailyQuota('dbip_web', { checkOnly: true }).used, 1);
+});

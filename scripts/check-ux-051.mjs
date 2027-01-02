@@ -893,15 +893,11 @@ try {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, status: 200, host: 'bark.example.invalid' }));
       }
-      if (u.searchParams.get('pwUpgrade') === 'status') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, rollback: { available: true, version: '0.5.0-beta.3', savedAt: '2026-12-22T01:00:00Z' } }));
-      }
       if (u.searchParams.get('pwUpgrade') === 'check') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({
           ok: true,
-          repo: u.searchParams.get('pwRepo') || 'acme/Proxy-Workflow',
+          repo: 'CosmosDiv/ProxyFlow',
           currentVersion: '0.5.0-beta.4',
           latestVersion: '0.5.1',
           latestTag: 'v0.5.1',
@@ -909,7 +905,6 @@ try {
           notes: '• 优化设计系统与一键升级体验',
           hasUpdate: true,
           outdatedLabels: ['核心引擎 (Core)', '工作台页面 (Workbench)'],
-          rollback: { available: true, version: '0.5.0-beta.3', savedAt: '2026-12-22T01:00:00Z' },
         }));
       }
       if (u.searchParams.has('pwGenFetch')) {
@@ -1046,8 +1041,8 @@ try {
     assert.ok(Date.now() - tOps < 350, `Unified settings schedule tab must open instantly without waiting for remote binding (took ${Date.now() - tOps}ms)`);
     await p2.locator('[data-act="settings-tab"][data-id="upgrade"]').click();
     await p2.locator('[data-testid="ops-tab-upgrade"]').waitFor();
-    await p2.locator('[data-testid="ops-rollback-bar"]').waitFor();
-    await p2.locator('input[data-field="ops-upgrade-repo"]').fill('acme/Proxy-Workflow');
+    assert.equal(await p2.locator('[data-testid="ops-rollback-bar"]').count(), 0);
+    assert.equal(await p2.locator('[data-field=ops-upgrade-repo]').count(), 0);
     await p2.locator('[data-act="ops-upgrade-check"]').click();
     await p2.locator('[data-testid="ops-upgrade-available"]').waitFor();
     assert.match(await p2.locator('[data-testid="ops-upgrade-available"]').innerText(), /发现新版本：v0\.5\.1/);
@@ -1203,6 +1198,11 @@ try {
     await p2.locator('[data-act="check-bg-generation"]').click();
     await bgNodeCard.getByText(/当前进度.*正在探测节点出口 IP（12\/241）/).waitFor();
     const beforeReload = inspectQueries.length;
+    const otherTab = await ctx2.newPage();
+    await otherTab.goto(p2.url());
+    await otherTab.getByTestId('bg-generation-card').getByText(/可关闭此页/).waitFor({ timeout: 8000 });
+    await otherTab.close();
+    assert.equal(inspectQueries.length, beforeReload, 'a new tab must only look up the original task');
     await p2.reload();
     await p2.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
     await bgNodeCard.getByText(/当前进度.*正在探测节点出口 IP（12\/241）/).waitFor();

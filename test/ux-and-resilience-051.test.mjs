@@ -1445,6 +1445,31 @@ test('ux083: host.js auto-snapshots healthy engine operator and repairs wiped/di
   assert.equal(completed.resultReady, true);
   assert.ok(completed.uptimeMs >= 0);
   assert.doesNotMatch(JSON.stringify(completed), /secret-base64|configuredApis|192\.0\.2\.1/);
+  const instance = 'cccccccc-1111-4222-8333-444444444444';
+  const args = backing.get('files')[0].process[0].args.arguments;
+  args.snapshotId = instance;
+  const runId = 'dddddddd-1111-4222-8333-444444444444';
+  const messages = [];
+  const inspect = (requestId, produceArtifact) => generate({
+    requestId, fileName: 'Demo-Output', store: $substore, info: text => messages.push(text),
+    args: { ...args, snapshotFile: 'Demo-Snapshot', mode: 'inspect' }, produceArtifact,
+  });
+  let release;
+  const slow = inspect(firstRequest, () => new Promise(resolve => { release = resolve; }));
+  await inspect(runId, async () => ({ result: [{ type: 'socks5', name: 'private-source', server: '192.0.2.1', port: 1080 }], raw: { S: ['ok'] } }));
+  release({ result: [{ type: 'socks5', name: 'earlier', server: '192.0.2.2', port: 1080 }], raw: { S: ['ok'] } });
+  await slow;
+  const key = 'pw.run.v1:' + instance + ':Demo-Output:inspect';
+  assert.equal(backing.get(key).requestId, runId);
+  assert.equal(backing.get(key).nodeCount, 1);
+  assert.doesNotMatch(JSON.stringify([backing.get(key), messages]), /private-source|192\.0\.2\.1|secret-base64/);
+  assert.ok(messages.some(text => text.includes(runId) && text.includes('result=completed')));
+  globalThis.__pwRunsByRequest.delete(JSON.stringify(['Demo-Col', 'Demo-Output', runId]));
+  globalThis.__pwLastInspectResult.delete('test:Demo-Output:' + runId);
+  assert.equal(status(runId).runState.ok, true);
+  assert.equal(status(runId).resultReady, false);
+  delete args.snapshotId;
+  assert.equal(status(runId).runState, null);
   const missing = status('cccccccc-1111-4222-8333-444444444444');
   assert.equal(missing.runState, null);
   assert.equal(missing.resultReady, false);

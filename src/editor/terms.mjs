@@ -62,10 +62,6 @@ export const UI_TERMS = Object.freeze({
     label: '保存模板和方案',
     help: '依次保存并核对 YAML 模板和编排方案。可在保存前下载恢复备份。',
   },
-  sessionHistory: {
-    label: '编辑历史',
-    help: '只记录本页最近 30 次编辑。回退不会恢复旧节点，也不会改动已保存的方案或已生成的订阅。',
-  },
   nodeRefresh: {
     label: '刷新订阅节点',
     help: '按照 Sub-Store 的缓存设置获取节点，可能使用已有缓存。',

@@ -1,38 +1,22 @@
-// In-Workbench Upgrade & Rollback Engine (Plan B: Local Runtime + Web One-Click Upgrade)
+// Workbench upgrade and interrupted-write recovery.
 // Runs inside Sub-Store's policy.js runtime (WebCrypto-only, zero Node builtin imports so esbuild IIFE stays universal).
 //
 // Security boundaries:
-// - Strictly validates GitHub repo (`owner/repo`), release tag, and optional mirror URL.
+// - Only the official repository and validated release tags are used.
 // - Downloads release-manifest.json and all required artifacts server-side (preserving strict browser CSP connect-src 'self').
 // - Independently verifies every artifact's exact SHA-256, trimmed SHA-256, byte length, AND internal cross-file pairings
 //   (host-editor.js <-> editor.html, entry.js <-> policy.js) BEFORE returning any upgrade payload or touching backups.
 // - Never reads, includes, or modifies Policy, Template, or Secrets files.
 
 import { classifyEngineOperator } from './engine-operator.mjs';
-
-const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$/;
+import { officialRepo as repo } from './snapshots.mjs';
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
-const UPGRADE_BACKUP_SCHEMA = 1;
 const ENGINE_FILE_BY_KIND = Object.freeze({
   pipeline: 'proxyflow-pipeline.js',
   iplens: 'iplens.js',
   nodeform: 'nodeform.js',
 });
 const CORE_ARTIFACTS = Object.freeze(['policy.js', 'entry.js', 'editor.html', 'host-editor.js']);
-
-export function isValidRepoInput(repo) {
-  if (typeof repo !== 'string') return false;
-  const t = repo.trim();
-  return REPO_RE.test(t) && !t.includes('..');
-}
-
-export function normalizeRepoInput(raw) {
-  if (typeof raw !== 'string') return '';
-  return raw.trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/^\/+|\/+$/g, '');
-}
 
 // Compare numeric segments without rounding long version numbers.
 export function releaseOrder(target, current) {
@@ -59,20 +43,6 @@ export function isValidTagInput(tag) {
   return TAG_RE.test(t) && !t.includes('..');
 }
 
-export function normalizeMirrorInput(raw) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed.length > 256 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
-  try {
-    const u = new URL(trimmed);
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-    return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
-  } catch {
-    return null;
-  }
-}
-
 export async function sha256Text(text) {
   const bytes = new TextEncoder().encode(String(text ?? ''));
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -87,29 +57,8 @@ function utf8Bytes(text) {
   return new TextEncoder().encode(String(text ?? '')).byteLength;
 }
 
-export function buildReleaseAssetUrl({ repo, tag, file, mirror = '' }) {
-  const direct = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(file)}`;
-  return mirror ? `${mirror}${direct}` : direct;
-}
-
-export function upgradeBackupStoreKey(profileId, outputFile) {
-  return `pw.upgrade.backup.v1:${profileId}:${outputFile}`;
-}
-
-export function readUpgradeBackupSummary(store, profileId, outputFile) {
-  try {
-    const rec = store?.read?.(upgradeBackupStoreKey(profileId, outputFile));
-    if (!rec || rec.schemaVersion !== UPGRADE_BACKUP_SCHEMA || !rec.records) {
-      return { available: false, version: '', savedAt: '' };
-    }
-    return {
-      available: true,
-      version: typeof rec.fromVersion === 'string' ? rec.fromVersion : '',
-      savedAt: typeof rec.savedAt === 'string' ? rec.savedAt : '',
-    };
-  } catch {
-    return { available: false, version: '', savedAt: '' };
-  }
+function buildReleaseAssetUrl({ tag, file }) {
+  return `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(file)}`;
 }
 
 async function fetchTextWithTimeout(url, options = {}, timeoutMs = 20000, fetchFn = fetch) {
@@ -158,7 +107,7 @@ function resolveInstalledRecords(store, { outputFile, snapshotFile, bundleFile, 
       const op = f.process?.[0];
       const opArgs = op?.args?.arguments;
       if (op?.type !== 'Script Operator' || op.args?.mode !== 'script' || !opArgs) return false;
-      if (opArgs.bundleFile !== coreName) return false;
+      if (opArgs.snapshotId !== outRec?.process?.[0]?.args?.arguments?.snapshotId || opArgs.bundleFile !== coreName) return false;
       if (policyFile && opArgs.policyFile !== policyFile) return false;
       return ['provider', 'generate'].includes(opArgs.mode ?? 'generate');
     })
@@ -270,8 +219,6 @@ function summarizeReleaseNotes(body) {
  * Read-only check against GitHub Releases + installed local files.
  */
 export async function checkForWorkbenchUpgrade({
-  repo: rawRepo,
-  mirror: rawMirror = '',
   store,
   profileId,
   outputFile,
@@ -282,15 +229,6 @@ export async function checkForWorkbenchUpgrade({
   fetchFn = fetch,
   apiBase = 'https://api.github.com',
 } = {}) {
-  const repo = normalizeRepoInput(rawRepo);
-  if (!isValidRepoInput(repo)) {
-    return { ok: false, error: '请输入正确的 GitHub 仓库地址（格式：用户名/仓库名，例如 owner/ProxyFlow）。' };
-  }
-  const mirror = normalizeMirrorInput(rawMirror);
-  if (mirror === null) {
-    return { ok: false, error: '加速镜像地址格式无效，请填写 http:// 或 https:// 开头的前缀地址（或留空直连）。' };
-  }
-
   const lookup = await resolveLatestReleaseMeta(repo, { fetchFn, apiBase });
   if (!lookup.ok) return lookup;
 
@@ -300,7 +238,7 @@ export async function checkForWorkbenchUpgrade({
     return { ok: false, error: '未能从 GitHub Release 中读取有效的版本标签。' };
   }
 
-  const manifestUrl = buildReleaseAssetUrl({ repo, tag, file: 'release-manifest.json', mirror });
+  const manifestUrl = buildReleaseAssetUrl({ repo, tag, file: 'release-manifest.json' });
   const manifestRes = await fetchTextWithTimeout(manifestUrl, { headers: { 'User-Agent': 'ProxyFlow-Workbench/1' } }, 15000, fetchFn);
   if (!manifestRes.ok) {
     return {
@@ -362,19 +300,16 @@ export async function checkForWorkbenchUpgrade({
     unknownOrder: order === null,
     repair: order === 0 && outdated.length > 0,
     outdatedLabels: outdated,
-    rollback: readUpgradeBackupSummary(store, profileId, outputFile),
   };
 }
 
 /**
  * Download all required release files server-side, verify SHA-256 + internal pairings,
- * save a clean pre-upgrade rollback snapshot into `$substore`, and return the verified bundle
+ * save a temporary journal of changed program fields into `$substore`, and return the verified bundle
  * so the Workbench can apply it through official Sub-Store REST PATCH endpoints.
  */
 export async function fetchVerifiedWorkbenchUpgrade({
-  repo: rawRepo,
   tag: rawTag,
-  mirror: rawMirror = '',
   store,
   profileId,
   outputFile,
@@ -385,12 +320,8 @@ export async function fetchVerifiedWorkbenchUpgrade({
   fetchFn = fetch,
   now = Date.now,
 } = {}) {
-  const repo = normalizeRepoInput(rawRepo);
-  if (!isValidRepoInput(repo)) return { ok: false, error: 'GitHub 仓库名无效。' };
   const tag = String(rawTag || '').trim();
   if (!isValidTagInput(tag)) return { ok: false, error: '目标 Release 标签无效。' };
-  const mirror = normalizeMirrorInput(rawMirror);
-  if (mirror === null) return { ok: false, error: '加速镜像地址无效。' };
 
   const installed = resolveInstalledRecords(store, { outputFile, snapshotFile, bundleFile, collection, policyFile });
   if (!installed.coreRec || !installed.outRec || !installed.snapRec || !installed.wbRec) {
@@ -408,7 +339,7 @@ export async function fetchVerifiedWorkbenchUpgrade({
     requiredArtifacts.push('proxyflow-pipeline.js');
   }
 
-  const manifestUrl = buildReleaseAssetUrl({ repo, tag, file: 'release-manifest.json', mirror });
+  const manifestUrl = buildReleaseAssetUrl({ repo, tag, file: 'release-manifest.json' });
   const manifestRes = await fetchTextWithTimeout(manifestUrl, { headers: { 'User-Agent': 'ProxyFlow-Workbench/1' } }, 20000, fetchFn);
   if (!manifestRes.ok) {
     return { ok: false, error: `下载 release-manifest.json 失败（HTTP ${manifestRes.status}）。` };
@@ -421,10 +352,10 @@ export async function fetchVerifiedWorkbenchUpgrade({
     return { ok: false, error: '发行标签与清单版本不一致，已停止升级。' };
   }
   const order = releaseOrder(manifest.version, installed.installedVersion);
-  if (order === null || order < 0) return { ok: false, error: '目标版本较旧或版本无法识别，已停止升级。需要恢复旧版时请使用回退功能。' };
+  if (order === null || order < 0) return { ok: false, error: '目标版本较旧或版本无法识别，已停止升级。如需旧版，请从历史版本另行安装。' };
   const downloaded = {};
   for (const name of requiredArtifacts) {
-    const url = buildReleaseAssetUrl({ repo, tag, file: name, mirror });
+    const url = buildReleaseAssetUrl({ repo, tag, file: name });
     const res = await fetchTextWithTimeout(url, { headers: { 'User-Agent': 'ProxyFlow-Workbench/1' } }, 30000, fetchFn);
     if (!res.ok) {
       return { ok: false, error: `下载 ${name} 失败（HTTP ${res.status}），已取消升级，现有配置未受影响。` };
@@ -440,71 +371,36 @@ export async function fetchVerifiedWorkbenchUpgrade({
     };
   }
 
-  // Save pre-upgrade rollback snapshot (ONLY code/process records; NEVER Policy, Template, or Secrets).
-  const savedAt = new Date(now()).toISOString();
-  const extraNames = (installed.extraOutputs ?? []).map(f => f.name);
-  const extraRecords = Object.fromEntries((installed.extraOutputs ?? []).map(f => [f.name, { process: f.process }]));
-  const backupObj = {
-    schemaVersion: UPGRADE_BACKUP_SCHEMA,
-    fromVersion: installed.installedVersion || 'unknown',
-    toVersion: manifest.version,
-    savedAt,
-    names: {
-      core: installed.coreName,
-      output: outputFile,
-      snapshot: installed.snapName,
-      workbench: installed.workbenchName,
-      collection: collection || '',
-      ...(extraNames.length ? { extraOutputs: extraNames } : {}),
-    },
-    records: {
-      core: { content: installed.coreRec.content },
-      output: { process: installed.outRec.process },
-      snapshot: { process: installed.snapRec.process },
-      workbench: { content: installed.wbRec.content, process: installed.wbRec.process },
-      ...(installed.colRec ? { collection: { process: installed.colRec.process } } : {}),
-      ...(extraNames.length ? { extraOutputs: extraRecords } : {}),
-    },
+  // Journal only the program fields being replaced, never operator arguments or credentials.
+  const id = installed.outRec.process?.[0]?.args?.arguments?.snapshotId;
+  const key = `pw.updating.v1:${id || profileId}:${outputFile}`;
+  const changes = [];
+  const track = (record, asset, index = null, kind = 'files') => {
+    const old = index === null ? record.content : record.process[index].args.content;
+    if (old !== downloaded[asset]) changes.push({ kind, name: record.name, index, old, next: manifest.artifacts[asset].sha256 });
   };
-  const key = upgradeBackupStoreKey(profileId, outputFile);
-  const expected = JSON.stringify(backupObj);
+  track(installed.coreRec, 'policy.js');
+  for (const file of [installed.outRec, installed.snapRec, ...installed.extraOutputs]) track(file, 'entry.js', 0);
+  for (const { index, info } of installed.engineOps) {
+    if (info.mode === 'script') track(installed.colRec, ENGINE_FILE_BY_KIND[info.kind], index, 'collections');
+  }
+  track(installed.wbRec, 'editor.html');
+  track(installed.wbRec, 'host-editor.js', 0);
+  const journal = { savedAt: new Date(now()).toISOString(), changes };
   try {
-    if (store.write(backupObj, key) === false || JSON.stringify(store.read(key)) !== expected) {
-      return { ok: false, error: '旧版本备份未通过读回校验，已停止升级。' };
+    const current = resolveInstalledRecords(store, { outputFile, snapshotFile, bundleFile, collection, policyFile });
+    if (JSON.stringify(current) !== JSON.stringify(installed)) return { ok: false, error: '工作区已变更，请重新检查更新。' };
+    if (store.read(key)?.changes) return { ok: false, error: '上次升级尚未核对，请重新打开工作台。' };
+    if (store.write(journal, key) === false || JSON.stringify(store.read(key)) !== JSON.stringify(journal)) {
+      return { ok: false, error: '升级前临时备份未通过读回校验，已停止升级。' };
     }
   } catch {
-    return { ok: false, error: '旧版本备份保存或读取失败，已停止升级。' };
+    return { ok: false, error: '无法保存升级前临时备份，已停止升级。' };
   }
-
   return {
-    ok: true,
-    version: manifest.version,
-    tag,
-    repo,
-    backupSaved: true,
-    rollback: { available: true, version: backupObj.fromVersion, savedAt },
-    names: backupObj.names,
+    ok: true, version: manifest.version, tag, repo, backupSaved: true, savedAt: journal.savedAt,
+    names: { core: installed.coreName, output: outputFile, snapshot: installed.snapName,
+      workbench: installed.workbenchName, collection, extraOutputs: installed.extraOutputs.map(f => f.name) },
     files: downloaded,
   };
-}
-
-/**
- * Read saved pre-upgrade rollback backup for one-click restore via Sub-Store REST API.
- */
-export function readWorkbenchUpgradeBackup({ store, profileId, outputFile }) {
-  try {
-    const rec = store?.read?.(upgradeBackupStoreKey(profileId, outputFile));
-    if (!rec || rec.schemaVersion !== UPGRADE_BACKUP_SCHEMA || !rec.records || !rec.names) {
-      return { ok: false, error: '当前没有可回退的旧版本备份。' };
-    }
-    return {
-      ok: true,
-      fromVersion: rec.fromVersion || 'unknown',
-      savedAt: rec.savedAt || '',
-      names: rec.names,
-      records: rec.records,
-    };
-  } catch {
-    return { ok: false, error: '读取旧版本备份失败。' };
-  }
 }

@@ -136,13 +136,14 @@ function show() {
     const p = document.createElement('p');
     p.textContent = '点「展开参数」和「添加参数」，左侧名称填入 key，右侧复制的值填入 value。逐项添加后保存。';
     $('rows').append(p);
-    if (op.args.arguments.mode === 'snapshot' || (op.args.arguments.snapshotFile && op.args.arguments.policyFile)) row('snapshotId', snapshotId);
+    if (!isFile || op.args.arguments.mode === 'snapshot' || (op.args.arguments.snapshotFile && op.args.arguments.policyFile)) row('snapshotId', snapshotId);
     for (const [key, value] of Object.entries(op.args.arguments)) {
       row(key, key === 'collection' ? collection : key === 'profileId' ? prefix.toLowerCase() : value.replace(/^ProxyFlow-/, prefix + '-'));
     }
   }
 }
-const snapshotId = crypto.randomUUID();
+let snapshotId;
+let installation;
 $('start').onclick = () => {
   prefix = $('prefix').value.trim();
   collection = $('collection').value.trim();
@@ -155,6 +156,9 @@ $('start').onclick = () => {
     $('notice').textContent = '请检查组合名称，最多 64 个字符。';
     return;
   }
+  const identity = prefix + ':' + collection;
+  if (installation !== identity) snapshotId = crypto.randomUUID();
+  installation = identity;
   index = 0;
   show();
 };

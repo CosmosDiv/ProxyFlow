@@ -1,3 +1,4 @@
+import { officialRepo } from '../snapshots.mjs';
 import { button as b, esc } from './draw.mjs';
 import { NOTIFY_MODES, isValidBarkUrl, notifyModeLabel } from '../notify.mjs';
 
@@ -7,35 +8,9 @@ const BUILD_VERSIONS = Object.freeze({
   iplens: typeof PW_IPLENS_VERSION === 'string' ? PW_IPLENS_VERSION : '2.3.8',
 });
 
-const UPGRADE_PREF_KEY = 'pw.ops.upgradePref.v1';
-
-export function loadSavedUpgradePref() {
-  try {
-    const raw = localStorage.getItem(UPGRADE_PREF_KEY);
-    if (!raw) return { repo: '', mirror: '' };
-    const parsed = JSON.parse(raw);
-    return {
-      repo: typeof parsed?.repo === 'string' ? parsed.repo : '',
-      mirror: typeof parsed?.mirror === 'string' ? parsed.mirror : '',
-    };
-  } catch {
-    return { repo: '', mirror: '' };
-  }
-}
-
-export function saveUpgradePref({ repo = '', mirror = '' } = {}) {
-  try {
-    localStorage.setItem(UPGRADE_PREF_KEY, JSON.stringify({
-      repo: String(repo || '').trim(),
-      mirror: String(mirror || '').trim(),
-    }));
-  } catch { /* ignore private browsing storage quota errors */ }
-}
-
 export function createOpsCenterDraft(tab = 'schedule', binding = {}, active = null) {
   const notify = binding?.notify ?? { barkConfigured: false, barkMode: 'alerts', barkHost: '' };
   const prefix = String(active?.policyFile || active?.collection || 'ProxyFlow').replace(/-Policy$/i, '').replace(/-Collection$/i, '');
-  const pref = loadSavedUpgradePref();
   return {
     type: 'ops-center',
     center: true,
@@ -52,17 +27,12 @@ export function createOpsCenterDraft(tab = 'schedule', binding = {}, active = nu
     feedback: null, // { ok: boolean, text: string }
     copiedCron: '',
     copiedCmd: '',
-    // Plan B in-workbench one-click upgrade & rollback state
-    upgradeRepo: pref.repo,
-    upgradeMirror: pref.mirror,
     upgradeChecking: false,
     upgradeApplying: false,
-    upgradeRollingBack: false,
     upgradeStage: '',
     upgradeResult: null, // result from checkUpgrade
-    upgradeDone: null, // { kind: 'upgraded' | 'rolled-back', version }
+    upgradeDone: null,
     upgradeError: '',
-    rollbackInfo: null, // { available, version, savedAt }
   };
 }
 
@@ -113,9 +83,7 @@ function formatShortTime(iso) {
 }
 
 export function buildOpsUpgradeCopyText(kind, draft, { workbenchName = '' } = {}) {
-  const cleanRepo = String(draft?.upgradeRepo || '').trim()
-    .replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
-  const repoArg = cleanRepo || 'OWNER/ProxyFlow';
+  const repoArg = officialRepo;
   const wsFlag = workbenchName ? `--workbench-file ${workbenchName}` : '--prefix ProxyFlow';
   if (kind === 'upgrade') {
     return `SUB_STORE_BASE_URL="http://127.0.0.1:3001/你的后端路径" \\\n  node scripts/deploy-substore.mjs upgrade ${wsFlag} --repo ${repoArg} --version latest`;
@@ -260,7 +228,6 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
       ${renderSubStoreCacheGuideListHTML()}
     </div>`;
   } else {
-    // Plan B: Zero-CLI in-workbench check -> one-click upgrade -> one-click rollback
     const engineMode = binding?.engineMode || (binding?.hasEngineOperator ? 'script' : 'none');
     const linkPinned = binding?.engineLinkPinned;
     let engineBadge = '<span class="badge">离线模式</span>';
@@ -273,10 +240,8 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
       else engineBadge = '<span class="badge warn">未检测到引擎脚本</span>';
     }
 
-    const working = Boolean(draft.upgradeChecking || draft.upgradeApplying || draft.upgradeRollingBack || busy);
-    const repoClean = String(draft.upgradeRepo || '').trim();
+    const working = Boolean(draft.upgradeChecking || draft.upgradeApplying || busy);
     const res = draft.upgradeResult;
-    const rb = draft.rollbackInfo || res?.rollback || null;
     const cliUpgradeCmd = buildOpsUpgradeCopyText('upgrade', draft, { workbenchName });
     const remoteEngineUrl = buildOpsUpgradeCopyText('link', draft, { workbenchName });
 
@@ -303,34 +268,22 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
       <div class="ops-upgrade-card stack-sm">
         <div>
           <strong>在线检查与一键升级</strong>
-          <div class="small muted mt1">升级或回退前，先单独备份 Sub-Store，暂停定时同步并等待进行中的任务结束。完成后验证主订阅和附属订阅，再恢复同步。</div>
+          <div class="small muted mt1">升级前，先单独备份 Sub-Store，暂停定时同步并等待进行中的任务结束。完成后验证主订阅和附属订阅，再恢复同步。</div>
         </div>
 
-        ${!online ? `<div class="path warn-banner small">当前为离线打开模式。通过 Sub-Store 在线链接打开工作台后，即可在此直接检查更新、一键升级或回退旧版。</div>` : `
+        ${!online ? `<div class="path warn-banner small">当前为离线打开模式。通过 Sub-Store 在线链接打开工作台后，即可在此直接检查更新、一键升级。</div>` : `
           <div class="ops-upgrade-bar">
-            <input type="text" data-field="ops-upgrade-repo" value="${esc(draft.upgradeRepo)}"
-              placeholder="填入你的 GitHub 仓库（如 owner/ProxyFlow）"
-              autocomplete="off" spellcheck="false" ${working ? 'disabled' : ''}>
-            ${b(draft.upgradeChecking ? '检查中…' : '检查新版本', 'ops-upgrade-check', '', 'primary', working || !repoClean)}
+            ${b(draft.upgradeChecking ? '检查中…' : '检查新版本', 'ops-upgrade-check', '', 'primary', working)}
+            <a href="https://github.com/${officialRepo}/releases" target="_blank" rel="noopener noreferrer">查看历史版本</a>
           </div>
-          <details class="ops-mirror-details">
-            <summary class="small muted">服务器直连 GitHub 较慢？可填下载加速镜像（可选）</summary>
-            <div class="mt1">
-              <input type="text" data-field="ops-upgrade-mirror" value="${esc(draft.upgradeMirror)}"
-                placeholder="例如 https://gh-proxy.com/（留空直连 GitHub；下载后仍强制校验 SHA-256）"
-                autocomplete="off" spellcheck="false" ${working ? 'disabled' : ''}>
-            </div>
-          </details>
         `}
 
-        ${draft.upgradeApplying || draft.upgradeRollingBack ? '<p class="small" role="status">正在逐项写入并核对程序。请保持页面在前台，暂时不要刷新或关闭。</p>' : ''}
+        ${draft.upgradeApplying ? '<p class="small" role="status">正在逐项写入并核对程序。请保持页面在前台，暂时不要刷新或关闭。</p>' : ''}
         ${draft.upgradeStage ? `<div class="path info-banner small" role="status">${esc(draft.upgradeStage)}</div>` : ''}
         ${draft.upgradeError ? `<div class="path error-banner small" role="alert">${esc(draft.upgradeError)}</div>` : ''}
 
         ${draft.upgradeDone ? `<div class="path good-banner small row between wrap" data-testid="ops-upgrade-done">
-          <span>${draft.upgradeDone.kind === 'upgraded'
-            ? `已升级至 <strong>v${esc(draft.upgradeDone.version)}</strong>（旧版已自动备份，策略与密钥零改动）。刷新页面即可启用新版。`
-            : `已回退至上一版本 <strong>v${esc(draft.upgradeDone.version)}</strong>（策略与密钥零改动）。刷新页面即可生效。`}</span>
+          <span>已更新至 <strong>v${esc(draft.upgradeDone.version)}</strong>，刷新页面即可生效。</span>
           ${b('立即刷新页面', 'ops-upgrade-reload', '', 'primary sm')}
         </div>` : ''}
 
@@ -341,7 +294,7 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
               <span class="badge good">${esc(res.latestTag)}</span>
               ${res.publishedAt ? `<span class="small muted">${esc(formatShortTime(res.publishedAt))}</span>` : ''}
             </div>
-            ${b(draft.upgradeApplying ? '正在更新…' : res.repair ? '备份并修复' : '备份并一键升级', 'ops-upgrade-apply', '', 'primary sm', working)}
+            ${b(draft.upgradeApplying ? '正在更新…' : res.repair ? '修复当前版本' : '立即升级', 'ops-upgrade-apply', '', 'primary sm', working)}
           </div>
           ${res.outdatedLabels?.length ? `<div class="small muted mt1">待更新模块：${esc(res.outdatedLabels.join('、'))}</div>` : ''}
           ${res.notes ? `<pre class="ops-release-notes mt1">${esc(res.notes)}</pre>` : ''}
@@ -353,13 +306,6 @@ export function renderOpsTabSection(tab, draft, binding = {}, { online = false, 
               : '当前版本 v' + esc(res.latestVersion) + ' 与发布版一致，无需升级。'}
         </div>`) : ''}
 
-        ${online && rb?.available && !draft.upgradeDone ? `<div class="ops-rollback-bar" data-testid="ops-rollback-bar">
-          <div class="small">
-            <strong>上一版本备份可用</strong>
-            <span class="muted"> · v${esc(rb.version || '未知')}${rb.savedAt ? `（备份于 ${esc(formatShortTime(rb.savedAt))}）` : ''}</span>
-          </div>
-          ${b(draft.upgradeRollingBack ? '回退中…' : '一键回退上一版', 'ops-upgrade-rollback', '', 'ghost danger sm', working)}
-        </div>` : ''}
       </div>
 
       <details class="engine-advanced" data-testid="ops-upgrade-advanced">
@@ -406,7 +352,7 @@ export function renderOpsCenterModal(draft, binding = {}, opts = {}) {
   const footerNote = draft.tab === 'bark'
     ? '仅在正式生成（含每日定时）时触发 · 预览刷新不打扰'
     : (draft.tab === 'upgrade'
-      ? '升级校验 SHA-256 · 回退前检查绑定与兼容性'
+      ? '从官方 GitHub 获取并校验更新'
       : '全部设置均复用 Sub-Store 原生能力，零额外常驻服务');
 
   const footer = `<div class="row between wrap" style="width:100%">

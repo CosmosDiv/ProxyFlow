@@ -21,8 +21,7 @@ import {
   upgradeActionHeader,
   upgradeActionParameter,
   upgradeActionPattern,
-  upgradeMirrorParameter,
-  upgradeRepoParameter,
+  officialRepo,
   upgradeTagParameter,
 } from '../src/snapshots.mjs';
 
@@ -76,7 +75,7 @@ const rawUpgradeAction = !genFetchId && !inspectFetchId && !inspect && !notifyTe
 const upgradeAction = typeof rawUpgradeAction === 'string' && new RegExp(${JSON.stringify(upgradeActionPattern.source)}).test(rawUpgradeAction)
   ? rawUpgradeAction : '';
 const upgradeHeaderVal = String(request?.headers?.[${JSON.stringify(upgradeActionHeader)}] ?? request?.headers?.['X-ProxyFlow-Action'] ?? '').toLowerCase();
-const upgradeAllowed = upgradeAction && ((upgradeAction === 'status' || upgradeAction === 'check') || upgradeHeaderVal === 'upgrade');
+const upgradeAllowed = upgradeAction && (upgradeAction === 'check' || upgradeHeaderVal === 'upgrade');
 const rawRefreshScope = inspect ? request?.query?.[${JSON.stringify(refreshScopeParameter)}] : undefined;
 const rawRefreshTarget = inspect ? request?.query?.[${JSON.stringify(refreshTargetParameter)}] : undefined;
 const refreshScope = typeof rawRefreshScope === 'string' && new RegExp(${JSON.stringify(refreshScopePattern.source)}).test(rawRefreshScope) ? rawRefreshScope : undefined;
@@ -96,9 +95,7 @@ $arguments = genFetchId
       ? {
         ...$arguments,
         mode: 'upgrade-' + upgradeAction,
-        ...(typeof request?.query?.[${JSON.stringify(upgradeRepoParameter)}] === 'string' ? { upgradeRepo: request.query[${JSON.stringify(upgradeRepoParameter)}] } : {}),
         ...(typeof request?.query?.[${JSON.stringify(upgradeTagParameter)}] === 'string' ? { upgradeTag: request.query[${JSON.stringify(upgradeTagParameter)}] } : {}),
-        ...(typeof request?.query?.[${JSON.stringify(upgradeMirrorParameter)}] === 'string' ? { upgradeMirror: request.query[${JSON.stringify(upgradeMirrorParameter)}] } : {}),
       }
       : platform !== undefined ? { ...$arguments, platformDownload: platform } : $arguments;
 $content = await ProxyWorkflow.generate({
@@ -109,6 +106,7 @@ $content = await ProxyWorkflow.generate({
   cache: scriptResourceCache,
   store: $substore,
   requestId: effectiveRequestId,
+  info: message => $substore.info?.(message),
   warn: message => $substore.warn(message),
   reportSnapshot: receipt => {
     if (!$options) return;
@@ -316,6 +314,7 @@ const operator = (await readFile(new URL('host.js', installDir), 'utf8'))
   .replace('__HTML_HASH__', digest(content))
   .replace('__SCRIPT_HASH__', digest(script, 'base64'))
   .replace('__VERSION__', version)
+  .replace('__OFFICIAL_REPO__', officialRepo)
   .replace('__PINS__', JSON.stringify(pins));
 const record = {
   name: 'ProxyFlow-Install', displayName: 'ProxyFlow 安装程序', source: 'local', content,

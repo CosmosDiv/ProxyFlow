@@ -9,7 +9,7 @@ const policyFields = ['groups', 'nodeTags', 'instances', 'chains'];
 const workbenchFields = ['contract', 'resourceIdentity', 'templateId', 'pendingImport', 'nativeBindings', 'globalRule', 'restored', 'globalAllow', 'names',
   'nodeRoles', 'sourceRoles', 'derived', 'unbound', 'groupRoles', 'layout', 'memberships', 'engine'];
 const scopeFields = ['origin', 'profileId', 'outputFile', 'bundleFile', 'policyFile', 'templateFile', 'collection',
-  'snapshotFile', 'admission'];
+  'snapshotFile', 'snapshotId', 'admission'];
 
 export function localDraftMatchesWorkspace(draft, workspace) {
   return scopeFields.every(field => (draft.workspace?.[field] ?? '') === (workspace[field] ?? ''));
@@ -32,7 +32,7 @@ export async function localWorkspaceKey(workspace) {
   const identity = {
     origin: workspace.origin, profileId: workspace.profileId, outputFile: workspace.outputFile, bundleFile: workspace.bundleFile,
     policyFile: workspace.policyFile, templateFile: workspace.templateFile, collection: workspace.collection,
-    snapshotFile: workspace.snapshotFile, admission: workspace.admission,
+    snapshotFile: workspace.snapshotFile, ...(workspace.snapshotId ? { snapshotId: workspace.snapshotId } : {}), admission: workspace.admission,
   };
   return 'proxyflow-local-v1:' + await digestIdentity(identity);
 }
@@ -50,7 +50,7 @@ export async function createLocalDraft({ policy, workspace, template, baselinePo
       origin: workspace.origin, profileId: workspace.profileId, outputFile: workspace.outputFile,
       bundleFile: workspace.bundleFile,
       policyFile: workspace.policyFile, templateFile: workspace.templateFile,
-      collection: workspace.collection, snapshotFile: workspace.snapshotFile, admission: workspace.admission,
+      collection: workspace.collection, snapshotFile: workspace.snapshotFile, ...(workspace.snapshotId ? { snapshotId: workspace.snapshotId } : {}), admission: workspace.admission,
       templateId: baseTemplateId,
     },
     baselinePolicyDigest: await digestIdentity(baselinePolicyContent),

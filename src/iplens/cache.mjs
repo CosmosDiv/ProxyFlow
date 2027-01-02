@@ -37,6 +37,7 @@ export function createMemoryCache() {
 
 export function createLayeredCache(backing, {
   scope = 'default',
+  quotaScope = scope,
   now = Date.now,
   eipSuccessMinutes = 240,
   eipFailMinutes = 30,
@@ -78,7 +79,7 @@ export function createLayeredCache(backing, {
       : `pw:iplens:v2:${scope}:ev:${channel}:${canonicalIp}`
   );
   const utcDay = () => new Date(now()).toISOString().slice(0, 10);
-  const quotaKey = channel => `pw:iplens:v2:${scope}:quota:${utcDay()}:${channel}`;
+  const quotaKey = channel => `pw:iplens:v2:${quotaScope}:quota:${utcDay()}:${channel}`;
   const indexKey = `pw:iplens:v2:${scope}:index`;
 
   function getChannelSuccessTtlHours(channel) {

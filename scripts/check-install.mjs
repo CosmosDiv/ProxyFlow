@@ -20,7 +20,7 @@ const origin = 'http://127.0.0.1:' + port;
 const api = origin + '/fixture/api/';
 const quick = process.argv.includes('--quick');
 const version = JSON.parse(await readFile('package.json')).version;
-const release = 'https://github.com/' + (quick ? 'CosmosDiv' : 'example') + '/ProxyFlow/releases/download/v' + version + '/';
+const release = 'https://github.com/CosmosDiv/ProxyFlow/releases/download/v' + version + '/';
 const bootstrap = `
   import { readFileSync } from 'node:fs';
   globalThis.fetch = async url => {
@@ -67,6 +67,11 @@ const originalFetch = globalThis.fetch;
 let dropNextPatch = false;
 globalThis.fetch = async (url, options) => {
   if (String(url).startsWith(api) && options?.body) record(String(url).slice(api.length), Buffer.byteLength(options.body));
+  // Older installed entries required the official repository as a request parameter.
+  if (process.env.PW_PREVIOUS_DIST && String(url).includes('pwUpgrade=fetch')) {
+    url = new URL(url);
+    url.searchParams.set('pwRepo', 'CosmosDiv/ProxyFlow');
+  }
   const response = await originalFetch(url, options);
   if (dropNextPatch && options?.method === 'PATCH' && response.ok) {
     dropNextPatch = false;
@@ -205,7 +210,31 @@ async function manual() {
   await page.goto(api + 'file/Lab-Workbench');
   await page.getByText('已连接', { exact: true }).first().waitFor({ timeout: 12000 });
   console.log('workbench connected');
-  await page.close();
+  if (!process.env.PW_PREVIOUS_DIST) {
+    // Hold a real Sub-Store request open until the browser observes server acceptance.
+    const group = JSON.parse(await req('collection/Lab-Collection')).data;
+    const delay = { type: 'Script Operator', args: { mode: 'script',
+      content: 'async function operator(proxies) { await new Promise(resolve => setTimeout(resolve, 6000)); return proxies; }' } };
+    await req('collection/Lab-Collection', 'PATCH', { process: [...group.process, delay] });
+    let submissions = 0;
+    context.on('request', r => { if (new URL(r.url()).searchParams.has('pwGeneration')) submissions++; });
+    page.on('dialog', d => d.accept());
+    await page.locator('[data-act="view"][data-id="output"]').click();
+    await page.locator('[data-act="generate"]').click();
+    await page.getByText(/可关闭此页/).waitFor();
+    await page.close();
+    const reopened = await context.newPage();
+    await reopened.goto(api + 'file/Lab-Workbench');
+    await reopened.getByText('正式订阅已在 Sub-Store 生成').waitFor({ timeout: 20000 });
+    assert.equal(submissions, 1);
+    await reopened.reload();
+    await reopened.locator('[data-act="view"][data-id="output"]').click();
+    await reopened.getByText(/上次工作台生成成功/).waitFor({ timeout: 6000 });
+    assert.equal(submissions, 1);
+    await reopened.close();
+    await req('collection/Lab-Collection', 'PATCH', { process: group.process });
+    console.log('Closed tab, recovered original generation and persisted summary OK');
+  } else await page.close();
   assert.match(await req('file/Lab-Output'), /192\.0\.2\.1/);
   console.log('closed page OK');
 
@@ -232,13 +261,33 @@ async function manual() {
   assert.ok(entry.includes('Proxy Workflow ' + installed[0].version + ' file bundle'));
   if (process.env.PW_PREVIOUS_DIST) {
     assert.notEqual(installed[0].version, version, 'PW_PREVIOUS_DIST must contain a distinct older release');
-    console.log('Testing upgrade and rollback from v' + installed[0].version + ' to v' + version);
+    console.log('Testing upgrade and recovery from v' + installed[0].version + ' to v' + version);
   } else {
-    console.log('Testing same-version repair and rollback only, no previous distribution supplied');
+    console.log('Testing same-version repair and recovery only, no previous distribution supplied');
   }
   // Simulate stale but functional installed code and verify the readback of changed bytes.
   const core = JSON.parse(await req('wholeFile/Lab-Core')).data.content;
   await req('file/Lab-Core', 'PATCH', { content: core + '\n' });
+  if (!process.env.PW_PREVIOUS_DIST) {
+    const snap = JSON.parse(await req('wholeFile/Lab-Snapshot')).data;
+    snap.process[0].args.content += '\n';
+    await req('file/Lab-Snapshot', 'PATCH', { process: snap.process });
+    const staged = await fetch(api + 'file/Lab-Output?pwUpgrade=fetch&pwTag=v' + version, {
+      headers: { 'x-proxyflow-action': 'upgrade' },
+    }).then(r => r.json());
+    assert.ok(staged.ok, staged.error);
+    const recover = () => fetch(api + 'file/Lab-Workbench?pwMaintenance=recover', {
+      headers: { 'x-proxyflow-action': 'maintenance', 'x-proxyflow-journal': staged.savedAt },
+    });
+    await req('file/Lab-Core', 'PATCH', { content: core + '\n// concurrent edit' });
+    assert.equal((await recover()).ok, false);
+    assert.ok((await req('file/Lab-Workbench')).includes('"pendingUpgrade"'));
+    await req('file/Lab-Core', 'PATCH', { content: core });
+    assert.equal((await recover()).ok, true);
+    assert.equal(JSON.parse(await req('wholeFile/Lab-Core')).data.content === core + '\n', true);
+    assert.equal((await req('file/Lab-Workbench')).includes('"pendingUpgrade"'), false);
+    console.log('Interrupted update, conflict protection and journal cleanup OK');
+  }
   const snapshot = async () =>
     Promise.all(
       ['Core', 'Template', 'Policy', 'Output', 'Snapshot', 'Workbench'].map(async (suffix) => {
@@ -247,7 +296,7 @@ async function manual() {
       }),
     );
   const before = await snapshot();
-  const upgrade = () => online.applyUpgrade(active, { repo: 'example/ProxyFlow', tag: 'v' + version });
+  const upgrade = () => online.applyUpgrade(active, { tag: 'v' + version });
   dropNextPatch = true;
   await assert.rejects(upgrade(), /已确认本次写入没有保留/);
   assert.equal(dropNextPatch, false);
@@ -264,7 +313,7 @@ async function manual() {
   await upgraded.goto(api + 'file/Lab-Workbench');
   await upgraded.getByText('已连接', { exact: true }).first().waitFor({ timeout: 12000 });
   await upgraded.close();
-  // Users may keep editing between upgrade and rollback. Check live links and bindings too.
+  // Check live links and bindings after the update.
   const patch = { patchProviders: { abuseipdb: { api_key: 'fixture-only-placeholder' } } };
   assert.equal((await updated.saveApiSecrets(after.active, patch)).configuredApiCount, 1);
   const binding = await updated.readEngineBinding(after.active);
@@ -283,17 +332,14 @@ async function manual() {
   const ops = async () => JSON.parse(await req('collection/Lab-Collection')).data.process;
   const userOp = { type: 'Regex Filter', id: 'user-after-upgrade', disabled: true, args: { regex: ['HK'] } };
   await req('collection/Lab-Collection', 'PATCH', { process: [...await ops(), userOp] });
-  await updated.rollbackUpgrade(after.active);
   assert.deepEqual((await ops()).at(-1), userOp);
-  assert.equal((await online.viewApiProvider(active, 'abuseipdb')).api_key, patch.patchProviders.abuseipdb.api_key);
-  assert.equal((await online.saveApiSecrets(active, patch)).configuredApiCount, 1);
+  assert.equal((await updated.viewApiProvider(after.active, 'abuseipdb')).api_key, patch.patchProviders.abuseipdb.api_key);
+  assert.equal((await updated.saveApiSecrets(after.active, patch)).configuredApiCount, 1);
   for (const file of [nodes, router]) assert.match(await req('file/' + file.name), /192\.0\.2\.1/);
-  const companions = await online.listCompanionOutputs(active);
+  const companions = await updated.listCompanionOutputs(after.active);
   assert.equal(companions.length, 2);
   assert.ok(companions.every(file => file.paired));
   assert.equal(companions.find(file => file.name === nodes.name).providerSort, 'source');
-  assert.ok(JSON.parse(await req('wholeFile/Lab-Core')).data.content === core + '\n');
   assert.match(await req('file/Lab-Output'), /192\.0\.2\.1/);
-  assert.ok(JSON.stringify(await snapshot()) === JSON.stringify(before), 'rollback changed workspace files');
-  console.log('verified native update + rollback');
+  console.log('verified native update and automatic recovery');
 }

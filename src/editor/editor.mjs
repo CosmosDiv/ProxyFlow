@@ -33,7 +33,7 @@ import { categorizeDiagnostics, diagnosticHTML, referencesHTML, feedbackText, us
 import { TEMPLATE_EXPORT_PRIVACY_NOTE, describeFooterSaveState, describeTemplateExportNotice, generationMatches, outputPreview, snapshotState } from './output.mjs';
 import { clearLocalDraft, clearPairJournal, createLocalDraft, localDraftMatchesWorkspace, localWorkspaceKey,
   policyForLocalDraft, readLocalDraft, readPairJournal, writeLocalDraft, writePairJournal } from './local-state.mjs';
-import { createHistory, extractEditState, pushHistory, restoreToStep, undoLast } from './history.mjs';
+import { createHistory, pushHistory, undoLast } from './history.mjs';
 import { helpTip } from './terms.mjs';
 import { assignmentError, diagnosePickerBatch, isAssignablePausedLine, memberIdentityLimit, memberRestriction, newBlockingErrors as newErrorDiagnostics,
   declaredLineGroupNames, groupUsage, lineDirectGroups, lineFrontGroup, lineGroupEligibility, nodeUsage, pausedMembersInGroup, pauseReasonLabels, planLineGroupAssignment, resolveTemplateRuleSnapshot, templateRuleSnapshot } from './usage.mjs';
@@ -62,7 +62,6 @@ import {
   hasBarkPendingChanges,
   renderOpsCenterModal,
   renderOpsTabSection,
-  saveUpgradePref,
 } from './ops-center.mjs';
 import { formatPlaceName } from '../nodeform/dictionaries.mjs';
 import { isValidBarkUrl } from '../notify.mjs';
@@ -90,7 +89,7 @@ let saved = project;
 let pendingOfflineBackup = null;
 let current = null;
 let connectionStatus = '未连接';
-let editHistory = createHistory(project, '初始空白状态');
+let editHistory = createHistory();
 let panel = null;
 let view = 'group';
 let nodeSub = 'list';
@@ -161,7 +160,6 @@ let groupUsageOpen = {};
 let groupRulesExpanded = {};
 let filterDrafts = {};
 let groupAutoEnabledDraft = {};
-let historyRollbackTarget = null;
 let inlineNodeNameDraft = {};
 let staleOpen = false;
 let navHistory = [];
@@ -212,7 +210,7 @@ function ensureOpsDraft(tab = 'schedule') {
   return opsDraft;
 }
 
-function refreshOpsStatusAsync(draft, needUpgrade = false) {
+function refreshOpsStatusAsync(draft) {
   if (!online || !current || !draft) return;
   online.readEngineBinding(current.active).then(fresh => {
     engineStudio.binding = fresh;
@@ -223,14 +221,6 @@ function refreshOpsStatusAsync(draft, needUpgrade = false) {
       render();
     }
   }).catch(() => {});
-  if (needUpgrade && !draft.rollbackInfo) {
-    online.upgradeStatus(current.active).then(res => {
-      if (activeOpsDraft() === draft && res?.ok) {
-        draft.rollbackInfo = res.rollback ?? null;
-        render();
-      }
-    }).catch(() => {});
-  }
 }
 
 function nodeListMetaLine(item) {
@@ -384,7 +374,6 @@ function resetStagedInputs() {
   groupAutoEnabledDraft = {};
   inlineNodeNameDraft = {};
   matrix = null;
-  historyRollbackTarget = null;
 }
 
 function commitEdit(next, meta = {}, message = '已应用修改，待保存', tone = 'good') {
@@ -412,7 +401,7 @@ function applyResourceUpdate(next, message, resetBaselineLabel = null, tone = 'g
   pairDownloadConfirmed = false;
   if (resetBaselineLabel) {
     resetStagedInputs();
-    editHistory = createHistory(project, resetBaselineLabel);
+    editHistory = createHistory();
   }
   setNotice(message, tone);
   render();
@@ -428,6 +417,7 @@ const workspaceScope = active => ({
   outputFile: active.outputFile,
   bundleFile: active.bundleFile,
   snapshotFile: active.snapshotFile,
+  snapshotId: active.snapshotId,
   profileId: active.profileId,
   policyFile: active.policyFile,
   templateFile: active.templateFile,
@@ -783,7 +773,7 @@ async function applyTemplate(review) {
   if (review.extracted) {
     applyResourceUpdate(
       applied,
-      '已应用模板并提取离线来源。编辑历史已重置，修改尚未保存。',
+      '已应用模板并提取离线来源。撤销记录已重置，修改尚未保存。',
       '导入模板并提取节点来源后的基线',
       'warn',
     );
@@ -1097,6 +1087,11 @@ function pendingGenerationCardHTML(data = null) {
       return `<div class="run-log-item"><span class="run-log-time">${esc(t)}</span><span>${esc(entry.text)}</span></div>`;
     }).join('')}</div><button type="button" class="btn ghost sm mt1" hidden data-act="latest-run-log">跳到最新日志</button>`
     : '';
+  const closeHint = dirty() || needsPair() || stagedReasons().length ? '本页还有未保存的修改，请保持页面打开。'
+    : pg.platform ? '下载完成前请保持页面打开。'
+    : pg.accepted && !pg.ticketSaved ? '任务已提交，但浏览器无法保存任务编号。请保持页面打开。'
+    : pg.accepted ? 'Sub-Store 已接收任务。可关闭此页，稍后用同一浏览器打开工作台查看结果。'
+    : '正在确认任务是否已提交，请先保持页面打开。';
   const progressLabel = pg.trackingUnavailable || !pg.autoPoll ? '上次同步的进度' : '当前进度';
   const runHistory = logsHtml ? `<p class="small muted">运行记录 · 关键阶段与事件</p>${logsHtml}` : '';
   const pct = pg.completed ? 100
@@ -1106,6 +1101,13 @@ function pendingGenerationCardHTML(data = null) {
     : pg.phase === 'eip' ? (pg.total > 0 ? Math.min(54, 15 + Math.round((pg.done / pg.total) * 39)) : 25)
     : 10;
 
+  if (pg.resultExpired) {
+    return `<div class="bg-wait-card" data-testid="bg-generation-card" role="status">
+      <strong>${pg.kind === 'generate' ? '上次订阅已生成' : '上次节点刷新已完成'}</strong>
+      <p class="small">临时结果已过期或服务已重启，无法取回原文件。工作台没有重新发起任务。</p>
+      ${runHistory}${b('关闭提示', 'dismiss-bg-generation', '', 'ghost sm')}
+    </div>`;
+  }
   if (pg.failed) {
     return `<div class="bg-wait-card failed" data-testid="bg-generation-card" role="alert">
       <div class="row between wrap">
@@ -1113,7 +1115,6 @@ function pendingGenerationCardHTML(data = null) {
         <span class="badge error">${esc(pg.errorCode || '执行失败')}</span>
       </div>
       <p class="small">${esc(pg.message || (pg.errorCode ? feedbackText(pg.errorCode) : 'Sub-Store 后台执行中止，请核对订阅来源与配置检查。'))}</p>
-      <p class="small muted">${pg.platform ? '下载完成前请保持页面打开。' : '切到后台时暂停显示进度，返回后自动核对。请保留此标签页。'}</p>
       ${runHistory}
       <div class="row wrap">
         ${pg.errorCode === '工作区已更新' ? '' : pg.kind === 'refresh-nodes'
@@ -1162,6 +1163,7 @@ function pendingGenerationCardHTML(data = null) {
       <div class="run-progress-track"><div class="run-progress-fill" style="width:${pct}%"></div></div>
       <p class="small"><strong>${pg.progressText ? progressLabel : '当前进度'}</strong> · ${esc(pg.progressText || pg.message || `${startedLabel} 开始，等待后台返回进度。`)}</p>
       ${pg.progressText && pg.message !== pg.progressText ? `<p class="small muted">${esc(pg.message)}</p>` : ''}
+      <p class="small muted">${closeHint}</p>
       ${runHistory}
     </div>`;
   }
@@ -1171,9 +1173,10 @@ function pendingGenerationCardHTML(data = null) {
       <span class="badge warn">${pg.autoPoll ? '持续自动追踪中' : '已暂停自动追踪'}</span>
     </div>
     <div class="run-progress-track"><div class="run-progress-fill" style="width:${pct}%"></div></div>
-    <p class="small">${esc(startedLabel)} 开始${pg.kind === 'refresh-nodes' ? '刷新节点' : '生成订阅'}。网页连接已断开，后台可能仍在运行。可点「立即刷新进度」核对结果。</p>
+    <p class="small">${esc(startedLabel)} 开始${pg.kind === 'refresh-nodes' ? '刷新节点' : '生成订阅'}。${pg.resumed ? '已重新打开工作台，正在查询原任务。' : '网页连接已断开，后台可能仍在运行。'}可点「立即刷新进度」核对结果。</p>
     ${pg.progressText ? `<p class="small"><strong>${progressLabel}${lastCheckLabel ? '（' + esc(lastCheckLabel) + ' 同步）' : ''}</strong> · ${esc(pg.progressText)}</p>` : ''}
     ${pg.message && pg.message !== pg.progressText ? `<p class="small muted">${esc(pg.message)}</p>` : ''}
+    <p class="small muted">${closeHint}</p>
     ${runHistory}
     <div class="row wrap">
       ${b(pg.checking ? '正在检查…' : '立即刷新进度', 'check-bg-generation', '', 'primary sm', busy || pg.checking)}
@@ -2501,7 +2504,20 @@ function outputPage(data) {
   const overlaidDownloadDisabled = Boolean(!project.template || !overlayValidation.ok);
   const providerSortLabels = { grade: 'IP 质量优先', alpha: '首字母 / 拼音', source: '按来源分组', original: '原始顺序' };
 
-  const showReadyCard = Boolean(current && pendingGeneration?.completed && pendingGeneration.kind === 'generate');
+  const last = engineStudio.binding?.lastGeneration;
+  const previousRun = current && !pendingGeneration && typeof last?.ok === 'boolean' && Number.isSafeInteger(last.finishedAt)
+    ? `<details class="run-log-details" data-testid="last-generation">
+        <summary>上次工作台生成${last.ok ? '成功' : '失败'} · ${esc(new Date(last.finishedAt).toLocaleString('zh-CN'))}</summary>
+        <p class="small muted">${esc([
+          Number.isInteger(last.revision) && '修订 ' + last.revision,
+          Number.isInteger(last.nodeCount) && last.nodeCount + ' 条节点记录',
+          '耗时 ' + Math.max(0, Math.round((last.finishedAt - last.startedAt) / 1000)) + ' 秒',
+          last.ok && last.snapshotStatus !== 'advanced' && '节点快照未更新',
+          !last.ok && last.errorCode && feedbackText(last.errorCode),
+          last.errorCode, '任务编号 ' + last.requestId,
+        ].filter(Boolean).join(' · '))}</p>
+      </details>` : '';
+  const showReadyCard = Boolean(current && pendingGeneration?.completed && !pendingGeneration.resultExpired && pendingGeneration.kind === 'generate');
   const hideDuplicateStatusBanner = showReadyCard && output.state === 'generated';
   const isGeneratedCurrent = Boolean(current && output.state === 'generated' && output.yaml && !pendingGeneration?.inFlight);
   const isStaleGenerated = Boolean(current && output.state === 'stale' && !pendingGeneration?.inFlight);
@@ -2516,6 +2532,7 @@ function outputPage(data) {
       ${propRow('订阅生成状态', `<span data-output-state="${esc(output.state)}">${output.state === 'generated' ? '<span class="badge good">已在 Sub-Store 生成</span>' : output.state === 'offline' ? '<span class="badge good">离线已生成 YAML</span>' : output.state === 'unverified' ? '<span class="badge warn">待核对</span>' : output.state === 'blocked' ? '<span class="badge error">已阻断</span>' : output.state === 'stale' ? '<span class="badge warn">方案已更新 · 待重新生成</span>' : '<span class="badge">结构预览</span>'}</span>`)}
     </div>
     ${pendingGenerationCardHTML(data)}
+    ${previousRun}
     ${hideDuplicateStatusBanner ? '' : `<div class="path ${output.state === 'blocked' ? 'error-banner' : output.state === 'generated' ? 'good-banner' : ''}" data-output-state="${esc(output.state)}">
       <div class="row between wrap"><span>${esc(message)}</span>${recovery ?? ''}</div>
     </div>`}
@@ -3023,8 +3040,8 @@ function drawPanel(draft, data) {
         ${importOverview(draft.plan)}
         ${hasTemplateTextEdit() && draft.options.intent === 'import' ? '<div class="path warn-banner">应用此文件会替换编辑框内尚未应用的文字。取消可保留原文。</div>' : ''}
         ${draft.extracted
-          ? '<div class="path warn-banner">提取顶层节点会新增离线来源，并清空本页的编辑历史。应用后无法撤销。</div>'
-          : dirty() && project.template ? '<div class="path info-banner">当前已有未保存编排。应用后可在「编辑历史」或撤销中恢复。</div>' : ''}
+          ? '<div class="path warn-banner">提取顶层节点会新增离线来源，并清空本页的撤销记录。应用后无法撤销。</div>'
+          : dirty() && project.template ? '<div class="path info-banner">当前已有未保存编排。应用后可使用「撤销」恢复。</div>' : ''}
         ${draft.remoteBaseline ? '<div class="path warn-banner">这是从 Sub-Store 重新读取的模板。应用后，请点「保存模板和方案」。</div>' : ''}
         ${draft.plan.removedSettings.length ? `<div class="path warn-banner">将移除「${esc(draft.plan.removedSettings.join('」、「'))}」的设置或引用。若只是改名，请先核对新旧组的对应关系。</div>` : ''}
         ${origins.length && (draft.plan.addedGroups.length || mappings.size) ? `<div class="section stack-sm"><strong>匹配改名前后的策略组</strong><p class="small">只有手动选择后才迁移旧组设置。</p>
@@ -3177,52 +3194,6 @@ function drawPanel(draft, data) {
         ${workspaceReview()}
         ${errs.length ? section('需先处理的阻断项', diagnosticList(errs, data)) : ''}
       </div>`, cancel + b('更新模板和方案', 'pair-apply', '', 'primary', !canSave || busy)];
-    }
-    case 'history': {
-      const entries = editHistory.entries;
-      const rows = [];
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i];
-        const isCurrent = i === entries.length - 1;
-        rows.push(`<div class="history-row ${isCurrent ? 'current' : ''}">
-          <span class="history-step">${i + 1}</span>
-          <div class="grow">
-            <strong>${esc(entry.title)}</strong>
-            <div class="small">${esc([entry.target, entry.detail].filter(Boolean).join(' · ') || '编排修改')}</div>
-            <div class="small">${esc(entry.at)}</div>
-          </div>
-          ${isCurrent ? '<span class="badge good">当前</span>' : b('回到此步', 'history-pick', String(i), 'sm', busy || !!pairRecovery)}
-        </div>`);
-      }
-      rows.push(`<div class="history-row ${entries.length === 0 ? 'current' : ''}">
-        <span class="history-step">·</span>
-        <div class="grow">
-          <strong>${editHistory.dropped ? '最早保留状态' : '初始编辑基线'}</strong>
-          <div class="small">${esc(editHistory.baselineLabel)}</div>
-        </div>
-        ${entries.length === 0 ? '<span class="badge good">当前</span>' : b('回到此步', 'history-pick', '-1', 'sm', busy || !!pairRecovery)}
-      </div>`);
-
-      const confirmBox = historyRollbackTarget !== null ? (() => {
-        const count = entries.length - 1 - historyRollbackTarget;
-        const labelText = historyRollbackTarget === -1 ? '最早保留基线' : entries[historyRollbackTarget]?.title;
-        return `<div class="path warn-banner mt2 stack-sm">
-          <div><strong>确认回到「${esc(labelText)}」？</strong></div>
-          <div class="small">将撤销其后的 ${count} 条编辑记录并移除对应分支；当前最新节点数据、远程方案与成功生成快照不受影响。</div>
-          <div class="row">
-            ${b('取消', 'history-pick-cancel', '', 'sm')}
-            ${b('确认回退', 'history-restore-confirm', String(historyRollbackTarget), 'primary sm')}
-          </div>
-        </div>`;
-      })() : '';
-
-      return ['编辑历史', `<div class="stack-sm">
-        <p class="small">本次会话 · 最近 ${editHistory.limit} 次有效编排修改 · 已记录 ${entries.length} 次${editHistory.dropped ? `（另有 ${editHistory.dropped} 条更早记录已淘汰）` : ''}</p>
-        <p class="small">回到某一步后，会按最新节点重新计算。旧节点不会恢复，已保存的方案和订阅不受影响。</p>
-        ${pairRecovery ? '<div class="path error-banner">当前存在待处理的成对更新恢复，请先完成恢复后再执行历史回退。</div>' : ''}
-        <div class="history-list">${rows.join('')}</div>
-        ${confirmBox}
-      </div>`, b('关闭', 'close', '', 'primary')];
     }
     case 'rebind': {
       const candidates = data.nodes.filter(item => item.id && !item.reason);
@@ -3455,10 +3426,10 @@ function render() {
   let dialog = '';
   if (panel) {
     const [heading, body, footer] = drawPanel(panel, data);
-    const largeTypes = new Set(['history', 'changes', 'api-secrets', 'template-review', 'ops-center']);
+    const largeTypes = new Set(['changes', 'api-secrets', 'template-review', 'ops-center']);
     const smallTypes = new Set(['confirm', 'group', 'node', 'source-role', 'line', 'binding', 'staged-review']);
     const sizeClass = largeTypes.has(panel.type) ? ' modal-lg' : smallTypes.has(panel.type) ? ' modal-sm' : ' modal-md';
-    const extraDialogClass = `${panel.type === 'history' ? ' history-dialog' : ''}${panel.type === 'api-secrets' ? ' secrets-dialog' : ''}${panel.type === 'ops-center' ? ' ops-dialog' : ''}${panel.backdropPulse ? ' modal-pulse' : ''}`;
+    const extraDialogClass = `${panel.type === 'api-secrets' ? ' secrets-dialog' : ''}${panel.type === 'ops-center' ? ' ops-dialog' : ''}${panel.backdropPulse ? ' modal-pulse' : ''}`;
     const dialogClass = `drawer dialog${sizeClass}${extraDialogClass}`;
     const closeBtn = panel.parent
       ? b('返回', 'close', '', 'ghost sm')
@@ -3642,8 +3613,8 @@ function render() {
       </div>
       <div class="foot-actions">
         ${b('查看变更', 'changes', '', 'ghost sm', !!matrix)}
-        ${b('撤销', 'undo', '', 'ghost sm', !editHistory.entries.length || !!matrix || busy || !!pairRecovery)}
-        ${b(`编辑历史${editHistory.entries.length ? ' (' + editHistory.entries.length + ')' : ''}`, 'history-open', '', 'ghost sm', !!matrix)}
+        ${b('撤销', 'undo', '', 'ghost sm', !editHistory.entries.length || !!matrix || busy || !!pairRecovery,
+          'title="' + esc(editHistory.entries.at(-1)?.title ? '撤销' + editHistory.entries.at(-1).title + ' (Ctrl/⌘ Z)' : '暂无可撤销的操作') + '"')}
         ${awaitingBackup ? b('已收到备份', 'backup-confirm', '', 'sm', busy || !!matrix) : ''}
         ${b(primarySaveLabel, pairNeeded ? 'save' : 'save-direct', '', 'primary', primarySaveDisabled)}
       </div>
@@ -3779,7 +3750,7 @@ function concealApiSecrets() {
 
 function isPanelDirtyOrBusy(p) {
   if (!p) return false;
-  if (busy || p.saving || p.testing || p.upgradeApplying || p.upgradeRollingBack) return true;
+  if (busy || p.saving || p.testing || p.upgradeApplying) return true;
   if (p.type === 'picker' || p.type === 'batch') return Array.isArray(p.selected) && p.selected.length > 0;
   if (p.type === 'group') {
     return p.name !== (p.original ?? '') ||
@@ -3833,7 +3804,6 @@ window.addEventListener('pagehide', concealApiSecrets);
 
 function close() {
   if ((busy && panel?.type.startsWith('workspace-')) || (panel?.type === 'api-secrets' && panel.saving)) return;
-  historyRollbackTarget = null;
   if (panel?.type === 'api-secrets') {
     hideApiProvider(panel);
     panel.values = {};
@@ -3889,6 +3859,21 @@ async function connect(replace = true) {
   setNotice('正在核对活动入口、方案、模板和成功快照…', 'progress');
   render();
   try {
+    if (online.pendingUpgrade) {
+      if (!confirm('发现尚未核对的升级。请先确认其他页面已停止升级。继续将核对程序，若只写入了一部分，将恢复升级前的程序。')) {
+        connectionStatus = '升级待核对';
+        setNotice('已暂停连接，确认升级已停止后请重新读取工作区。', 'warn');
+        return;
+      }
+      try { await online.recoverUpgrade(); }
+      catch {
+        connectionStatus = '升级待核对';
+        setNotice('无法安全恢复，请暂停同步并核对程序文件和升级前备份。', 'error');
+        return;
+      }
+      location.reload();
+      return;
+    }
     const loaded = await online.load();
     const loadedPolicy = parsePolicy(loaded.policyFile.content);
     requirePolicy(loadedPolicy);
@@ -3954,7 +3939,7 @@ async function connect(replace = true) {
     lineKey = '';
     clearNavigationContext();
     resetStagedInputs();
-    editHistory = createHistory(project, `正式方案 修订 ${loadedPolicy.revision}`);
+    editHistory = createHistory();
     localDraftKey = await localWorkspaceKey(workspaceScope(loaded.active));
     await inspectLocalDraft(loaded, localDraftKey);
     try { pairRecovery = await pairJournalState(loaded, localDraftKey); }
@@ -4023,30 +4008,37 @@ async function refresh() {
   }
 }
 
-// Keep only the ticket in this tab. A reload may read the result but must never start another job.
+// Keep only a scoped ticket. Reopening may check a task, never start another one.
 function rememberRun(pg) {
   if (!localDraftKey) return;
   try {
     const key = 'pf-run:' + localDraftKey;
-    if (!pg || pg.platform) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify({
-      kind: pg.kind, requestId: pg.requestId, startedAt: pg.startedAt, revision: saved.policy.revision,
-    }));
+    if (pg?.platform) return;
+    if (!pg) {
+      if (JSON.parse(localStorage.getItem(key))?.requestId === pendingGeneration?.requestId) localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify({
+        kind: pg.kind, requestId: pg.requestId, startedAt: pg.startedAt, revision: saved.policy.revision,
+      }));
+      pg.ticketSaved = true;
+    }
   } catch { /* Storage can be disabled. In-page tracking still works. */ }
 }
 
 function resumeRun() {
   if (!localDraftKey || pendingGeneration) return;
   let ticket;
-  try { ticket = JSON.parse(sessionStorage.getItem('pf-run:' + localDraftKey)); }
+  try { ticket = JSON.parse(localStorage.getItem('pf-run:' + localDraftKey)); }
   catch { return; }
   if (!ticket) return;
-  rememberRun(null);
   const { kind, requestId, startedAt, revision } = ticket;
   if (!['refresh-nodes', 'generate'].includes(kind) || revision !== saved.policy.revision ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(requestId) ||
-      !Number.isSafeInteger(startedAt) || startedAt > Date.now() || Date.now() - startedAt > 86400000) return;
-  pendingGeneration = { kind, requestId, startedAt, resumed: true, logs: [], inFlight: false };
+      !Number.isSafeInteger(startedAt) || startedAt > Date.now() || Date.now() - startedAt > 86400000) {
+    try { localStorage.removeItem('pf-run:' + localDraftKey); } catch {}
+    return;
+  }
+  pendingGeneration = { kind, requestId, startedAt, resumed: true, ticketSaved: true, logs: [], inFlight: false };
   if (kind === 'refresh-nodes') {
     view = 'node';
     nodeSub = 'sources';
@@ -4060,7 +4052,10 @@ function resumeRun() {
 }
 
 function stopPendingPoll() {
-  if (pendingGeneration) rememberRun(null);
+  if (pendingGeneration && !pendingGeneration.platform) {
+    rememberRun(null);
+    pendingGeneration.ticketSaved = false;
+  }
   if (pendingGeneration?.pollTimer) {
     clearTimeout(pendingGeneration.pollTimer);
     pendingGeneration.pollTimer = null;
@@ -4092,10 +4087,10 @@ function computeAdaptivePollInterval(pg, baseIntervalMs) {
   return baseIntervalMs;
 }
 
-function scheduleNextPoll(pg, baseIntervalMs) {
+function scheduleNextPoll(pg, baseIntervalMs, firstDelay) {
   if (pendingGeneration !== pg || pg.completed || pg.failed || !pg.autoPoll) return;
   if (pg.pollTimer) { clearTimeout(pg.pollTimer); pg.pollTimer = null; }
-  const delay = computeAdaptivePollInterval(pg, baseIntervalMs);
+  const delay = firstDelay ?? computeAdaptivePollInterval(pg, baseIntervalMs);
   pg.pollIntervalMs = delay;
   pg.pollTimer = setTimeout(async () => {
     pg.pollTimer = null;
@@ -4114,16 +4109,16 @@ function scheduleNextPoll(pg, baseIntervalMs) {
 
 function startLiveRunPoll(intervalMs = 4000) {
   if (!pendingGeneration) return;
-  stopPendingPoll();
+  if (pendingGeneration.pollTimer) clearTimeout(pendingGeneration.pollTimer);
   const pg = pendingGeneration;
   pg.autoPoll = true;
-  rememberRun(pg);
+  if (!pg.ticketSaved) rememberRun(pg);
   pg.pollCount = 0;
   pg.basePollIntervalMs = intervalMs;
   pg.pollIntervalMs = intervalMs;
   pg.consecutiveErrors = 0;
   pg.idleSince = 0;
-  scheduleNextPoll(pg, intervalMs);
+  scheduleNextPoll(pg, intervalMs, pg.inFlight ? 1500 : undefined);
 }
 
 async function checkBackgroundGeneration({ silent = false } = {}) {
@@ -4166,6 +4161,7 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
       }
     }
 
+    pg.accepted = Boolean(matchesRun && st.running && st.requestId === pg.requestId && st.kind === expectedKind);
     if (matchesRun && st.running) {
       pg.idleSince = 0;
       pg.message = pg.progressText = formatRunStateProgress(st);
@@ -4189,7 +4185,10 @@ async function checkBackgroundGeneration({ silent = false } = {}) {
     }
     if (!matchesRun || st.ok !== true || bind.resultReady === false) {
       if (matchesRun && st.ok === true && bind.resultReady === false) {
-        stopWithFailure('结果不可用', '后台已处理完成，当前已无法取回本次结果。可重新发起任务。');
+        stopPendingPoll();
+        pg.completed = true;
+        pg.resultExpired = true;
+        if (pg.kind === 'refresh-nodes') nodeOperation = null;
         return;
       }
       if (pg.resumed && !matchesRun && Date.now() - pg.startedAt > 600000) {
@@ -4588,7 +4587,7 @@ async function updateTemplatePair() {
     focusedRuleId = '';
     invalidateGenerated();
     resetStagedInputs();
-    editHistory = createHistory(project, `正式方案 修订 ${next.policy.revision}`);
+    editHistory = createHistory();
     try { clearLocalDraft(localStorage, localDraftKey); } catch {}
     localDraft = null;
     localDraftState = 'none';
@@ -4656,7 +4655,7 @@ async function resumeTemplatePair() {
   templateText = null;
   focusedRuleId = '';
   resetStagedInputs();
-  editHistory = createHistory(project, `正式方案 修订 ${targetPolicy.revision}`);
+  editHistory = createHistory();
   invalidateGenerated();
   connectionStatus = '已连接';
   setNotice('已恢复并核对编排方案。请重新生成订阅并检查结果。', 'good');
@@ -4761,7 +4760,7 @@ async function save({ quiet = false } = {}) {
     saved = project = baselineOf(next);
     invalidateGenerated();
     resetStagedInputs();
-    editHistory = createHistory(project, `正式方案 修订 ${next.policy.revision}`);
+    editHistory = createHistory();
     if (current && localDraftKey) {
       if (autoDraftTimer) {
         clearTimeout(autoDraftTimer);
@@ -5037,7 +5036,7 @@ async function loadLocal(action, file) {
     }
     applyResourceUpdate(
       { ...project, policy: nextPolicy, snapshot, sources: {}, nodeImpact: project.snapshot },
-      profileChanged ? '已导入脱敏快照（工作区身份已变更，编辑历史已重置）' : '已导入脱敏快照',
+      profileChanged ? '已导入脱敏快照（工作区身份已变更，撤销记录已重置）' : '已导入脱敏快照',
       profileChanged ? '导入脱敏快照后的基线' : null,
     );
   }
@@ -5082,7 +5081,7 @@ async function loadLocal(action, file) {
       lineKey = '';
       applyResourceUpdate(
         { ...next, importBaseline: baselineOf(next) },
-        '已导入配置方案（工作区身份已变更，编辑历史已重置）',
+        '已导入配置方案（工作区身份已变更，撤销记录已重置）',
         '导入配置方案后的基线',
       );
       return;
@@ -5103,7 +5102,7 @@ async function loadLocal(action, file) {
       panel = null;
       applyResourceUpdate(
         { ...restored, importBaseline: baselineOf(restored) },
-        '已恢复未验证草稿（编辑历史已重置）· 尚未保存',
+        '已恢复未验证草稿（撤销记录已重置）· 尚未保存',
         '恢复未验证草稿后的基线',
         'warn',
       );
@@ -5112,7 +5111,7 @@ async function loadLocal(action, file) {
     saved = project = restored;
     templateText = null;
     resetStagedInputs();
-    editHistory = createHistory(project, '恢复的离线项目基线');
+    editHistory = createHistory();
     panel = null;
     setNotice('已恢复离线项目', 'good');
   }
@@ -5157,7 +5156,6 @@ function commitEngineUpdate(res, coalesceKey = '') {
   const top = coalesceKey ? editHistory.entries.at(-1) : null;
   if (top && top.coalesceKey === coalesceKey) {
     project = next;
-    top.after = extractEditState(next);
     if (res.notice) setNotice(res.notice, 'good');
     invalidateGenerated();
     render();
@@ -5300,7 +5298,7 @@ async function runAction(action, id) {
     const draft = ensureOpsDraft(nextTab === 'upgrade' ? 'upgrade' : nextTab === 'guide' ? 'cache' : 'schedule');
     draft.tab = nextTab === 'upgrade' ? 'upgrade' : nextTab === 'guide' ? 'cache' : 'schedule';
     render();
-    refreshOpsStatusAsync(draft, nextTab === 'upgrade');
+    refreshOpsStatusAsync(draft);
     return;
   }
   if (activeOpsDraft() && action.startsWith('ops-')) {
@@ -5315,7 +5313,7 @@ async function runAction(action, id) {
       }
       draft.error = '';
       render();
-      if (id === 'upgrade') refreshOpsStatusAsync(draft, true);
+      if (id === 'upgrade') refreshOpsStatusAsync(draft);
       return;
     }
     if (action === 'ops-upgrade-reload') {
@@ -5323,30 +5321,22 @@ async function runAction(action, id) {
       return;
     }
     if (action === 'ops-upgrade-check') {
-      if (!online || !current || draft.upgradeChecking || draft.upgradeApplying || draft.upgradeRollingBack) return;
-      const repo = draft.upgradeRepo.trim();
-      if (!repo) {
-        draft.upgradeError = '请先输入 GitHub 仓库地址（如 owner/ProxyFlow）。';
-        render();
-        return;
-      }
-      saveUpgradePref({ repo, mirror: draft.upgradeMirror });
+      if (!online || !current || draft.upgradeChecking || draft.upgradeApplying) return;
       draft.upgradeChecking = true;
       draft.upgradeError = '';
       draft.upgradeStage = '正在通过 Sub-Store 后端查询 GitHub 最新 Release…';
       draft.upgradeDone = null;
       render();
       try {
-        const res = await online.checkUpgrade(current.active, { repo, mirror: draft.upgradeMirror });
+        const res = await online.checkUpgrade(current.active);
         if (activeOpsDraft() !== draft) return;
         draft.upgradeChecking = false;
         draft.upgradeStage = '';
         if (res?.ok) {
           draft.upgradeResult = res;
-          if (res.rollback) draft.rollbackInfo = res.rollback;
         } else {
           draft.upgradeResult = null;
-          draft.upgradeError = res?.error || '检查更新失败，请确认仓库地址与网络连接。';
+          draft.upgradeError = res?.error || '检查更新失败，请检查服务器与 GitHub 的连接。';
         }
       } catch (err) {
         if (activeOpsDraft() !== draft) return;
@@ -5358,7 +5348,7 @@ async function runAction(action, id) {
       return;
     }
     if (action === 'ops-upgrade-apply') {
-      if (!online || !current || !draft.upgradeResult?.latestTag || draft.upgradeApplying || draft.upgradeRollingBack) return;
+      if (!online || !current || !draft.upgradeResult?.latestTag || draft.upgradeApplying) return;
       const targetTag = draft.upgradeResult.latestTag;
       const targetVer = draft.upgradeResult.latestVersion || targetTag;
       const actionLabel = draft.upgradeResult.repair ? '修复为发布版' : '升级至';
@@ -5369,9 +5359,7 @@ async function runAction(action, id) {
       render();
       try {
         const res = await online.applyUpgrade(current.active, {
-          repo: draft.upgradeResult.repo || draft.upgradeRepo,
           tag: targetTag,
-          mirror: draft.upgradeMirror,
           onStage: msg => {
             if (activeOpsDraft() === draft) { draft.upgradeStage = msg; render(); }
           },
@@ -5380,37 +5368,9 @@ async function runAction(action, id) {
         draft.upgradeApplying = false;
         draft.upgradeStage = '';
         draft.upgradeDone = { kind: 'upgraded', version: res.version || targetVer };
-        if (res.rollback) draft.rollbackInfo = res.rollback;
       } catch (err) {
         if (activeOpsDraft() !== draft) return;
         draft.upgradeApplying = false;
-        draft.upgradeStage = '';
-        draft.upgradeError = err?.message || userFailure(err).message;
-      }
-      render();
-      return;
-    }
-    if (action === 'ops-upgrade-rollback') {
-      if (!online || !current || draft.upgradeApplying || draft.upgradeRollingBack) return;
-      const verLabel = draft.rollbackInfo?.version || '上一版本';
-      if (!confirm(`确认将工作区程序回退至 ${verLabel}？请先备份整库，暂停同步并等上传结束。`)) return;
-      draft.upgradeRollingBack = true;
-      draft.upgradeError = '';
-      draft.upgradeStage = '正在读取旧版本备份…';
-      render();
-      try {
-        const res = await online.rollbackUpgrade(current.active, {
-          onStage: msg => {
-            if (activeOpsDraft() === draft) { draft.upgradeStage = msg; render(); }
-          },
-        });
-        if (activeOpsDraft() !== draft) return;
-        draft.upgradeRollingBack = false;
-        draft.upgradeStage = '';
-        draft.upgradeDone = { kind: 'rolled-back', version: res.restoredVersion || verLabel };
-      } catch (err) {
-        if (activeOpsDraft() !== draft) return;
-        draft.upgradeRollingBack = false;
         draft.upgradeStage = '';
         draft.upgradeError = err?.message || userFailure(err).message;
       }
@@ -5631,7 +5591,7 @@ async function runAction(action, id) {
       if (id === 'settings') {
         if (pairRecovery && pairRecovery.type !== 'updating') settingsTab = 'connection';
         const d = ensureOpsDraft(settingsTab === 'upgrade' ? 'upgrade' : settingsTab === 'guide' ? 'cache' : 'schedule');
-        refreshOpsStatusAsync(d, settingsTab === 'upgrade');
+        refreshOpsStatusAsync(d);
       }
       break;
     }
@@ -5916,34 +5876,6 @@ async function runAction(action, id) {
       }
       break;
     case 'save-direct': await save(); break;
-    case 'history-open':
-      historyRollbackTarget = null;
-      panel = { type: 'history', center: true };
-      break;
-    case 'history-pick':
-      if (guardStaged('回退历史')) return;
-      historyRollbackTarget = Number(id);
-      break;
-    case 'history-pick-cancel': historyRollbackTarget = null; break;
-    case 'history-restore-confirm': {
-      if (busy || pairRecovery || guardStaged('回退历史')) return;
-      const targetIndex = Number(id);
-      const res = restoreToStep(editHistory, project, targetIndex);
-      if (res) {
-        const baseChanged = res.project.baseText !== project.baseText;
-        project = res.project;
-        templateText = null;
-        if (baseChanged) focusedRuleId = '';
-        invalidateGenerated();
-        pairDownloadIssued = false;
-        pairDownloadConfirmed = false;
-        resetStagedInputs();
-        scheduleAutoLocalDraft();
-        panel = null;
-        setNotice(`已回到「${res.label}」（撤销后续 ${res.revertedCount} 条编辑），并按当前节点重算。`, 'good');
-      }
-      break;
-    }
     case 'undo': {
       if (busy || pairRecovery || guardStaged('撤销修改')) return;
       const res = undoLast(editHistory, project);
@@ -6459,7 +6391,7 @@ async function runAction(action, id) {
         parent: draft,
         title: '移除节点来源',
         subject: { kind: 'source', name: id },
-        text: '移除该来源后按其他资源重新计算。已有保护仍需满足；节点来源变更不进入编辑历史，无法通过撤销恢复。',
+        text: '移除该来源后按其他资源重新计算。已有保护仍需满足；节点来源变更不进入撤销记录，无法通过撤销恢复。',
         run: async () => {
           const sources = { ...project.sources };
           delete sources[id];
@@ -6572,7 +6504,7 @@ async function runAction(action, id) {
       if (usage.rules.length) {
         parts.push(`YAML 模板中有 ${usage.rules.length} 条分流规则仍指向「${id}」，保存前需在「YAML 模板」调整对应规则。`);
       }
-      if (!parts.length) parts.push('删除将应用到当前草稿，可随时通过「撤销」或「编辑历史」恢复。');
+      if (!parts.length) parts.push('删除将应用到当前草稿，可随时通过「撤销」恢复。');
       panel = {
         type: 'confirm',
         center: true,
@@ -7479,21 +7411,6 @@ root.addEventListener('input', event => {
     return;
   }
   if (fieldName === 'groupQuery') groupQuery = value;
-  else if (activeOpsDraft() && (fieldName === 'ops-upgrade-repo' || fieldName === 'ops-upgrade-mirror')) {
-    const ops = activeOpsDraft();
-    if (fieldName === 'ops-upgrade-repo') ops.upgradeRepo = value;
-    else ops.upgradeMirror = value;
-    ops.upgradeError = '';
-    ops.copiedCmd = '';
-    const checkBtn = root.querySelector('button[data-act="ops-upgrade-check"]');
-    if (checkBtn) checkBtn.disabled = Boolean(ops.upgradeChecking || ops.upgradeApplying || ops.upgradeRollingBack || busy || !ops.upgradeRepo.trim());
-    const wbName = online ? decodeURIComponent(location.pathname.split('/').pop() || '') : '';
-    const upEl = root.querySelector('[data-testid="ops-cmd-upgrade"] code');
-    if (upEl) upEl.textContent = buildOpsUpgradeCopyText('upgrade', ops, { workbenchName: wbName });
-    const linkEl = root.querySelector('[data-testid="ops-cmd-link"] code');
-    if (linkEl) linkEl.textContent = buildOpsUpgradeCopyText('link', ops, { workbenchName: wbName });
-    return;
-  }
   else if (activeOpsDraft() && fieldName === 'ops-bark-filename') {
     const ops = activeOpsDraft();
     ops.targetFileName = value;
@@ -7722,6 +7639,16 @@ root.addEventListener('toggle', event => {
 root.addEventListener('compositionend', event => event.target.dispatchEvent(new Event('input', { bubbles: true })));
 
 document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key?.toLowerCase() === 'z' &&
+      !event.defaultPrevented && !event.isComposing && !panel && !matrix && !busy && !pairRecovery &&
+      !event.target.isContentEditable && !event.target.closest?.('input, textarea, select, [role="textbox"]')) {
+    const undo = root.querySelector('[data-act="undo"]:not(:disabled)');
+    if (undo) {
+      event.preventDefault();
+      if (!event.repeat) undo.click();
+    }
+    return;
+  }
   if (event.key === 'Escape') {
     const openTips = root.querySelectorAll('.help-wrap.open');
     const focusedHelp = document.activeElement?.closest?.('.help-wrap');
@@ -7755,8 +7682,9 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('beforeunload', event => {
   if (autoDraftTimer) void persistAutoLocalDraft();
-  const opActive = Boolean((panel?.type === 'api-secrets' && panel.saving) || activeOpsDraft()?.saving || activeOpsDraft()?.upgradeApplying || activeOpsDraft()?.upgradeRollingBack);
-  if (busy || dirty() || stagedReasons().length || needsPair() || opActive) {
+  const opActive = Boolean((panel?.type === 'api-secrets' && panel.saving) || activeOpsDraft()?.saving || activeOpsDraft()?.upgradeApplying);
+  const background = pendingGeneration?.inFlight && pendingGeneration.accepted && pendingGeneration.ticketSaved && !pendingGeneration.platform;
+  if ((busy && !background) || dirty() || stagedReasons().length || needsPair() || opActive) {
     event.preventDefault();
     event.returnValue = '';
   }

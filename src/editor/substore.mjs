@@ -5,7 +5,6 @@ import {
   ensureProcessOperatorIds,
   isTruthySubStoreFlag,
 } from '../engine-operator.mjs';
-import { planCodeRollback } from '../rollback.mjs';
 import { parsePlatformOverlay } from '../platform-overlay.mjs';
 import {
   API_PROVIDER_BY_ID,
@@ -29,8 +28,6 @@ import {
   snapshotHeader,
   upgradeActionHeader,
   upgradeActionParameter,
-  upgradeMirrorParameter,
-  upgradeRepoParameter,
   upgradeTagParameter,
 } from '../snapshots.mjs';
 import { nativeFailure, userFailure } from './feedback.mjs';
@@ -83,7 +80,7 @@ export function nativeWorkspace(location, config, entrySource) {
   // The host may be waiting on paced IPLens requests. Keep ordinary file reads short.
   const processingTimeout = config.engineBinding === true ? 30 * 60000 : 120000;
   const nameOK = name => typeof name === 'string' && slug.test(name);
-  if (Object.keys(config).some(key => !['outputFile', 'snapshotFile', 'engineBinding', 'runStatus'].includes(key)) ||
+  if (Object.keys(config).some(key => !['outputFile', 'snapshotFile', 'engineBinding', 'runStatus', 'pendingUpgrade'].includes(key)) ||
       (Object.hasOwn(config, 'engineBinding') && config.engineBinding !== true) ||
       (Object.hasOwn(config, 'runStatus') && (config.runStatus !== true || config.engineBinding !== true)) || ![outputFile, snapshotFile].every(nameOK) || outputFile === snapshotFile) return null;
   const base = new URL(location.origin);
@@ -196,7 +193,7 @@ export function nativeWorkspace(location, config, entrySource) {
     }
     const bundleFile = args.bundleFile ?? outputFile;
     if (args.snapshotFile !== undefined && args.snapshotFile !== snapshotFile) throw new Error('E_ONLINE_SNAPSHOT_BINDING');
-    return { outputFile, bundleFile, snapshotFile, profileId: args.profileId, policyFile: args.policyFile,
+    return { outputFile, bundleFile, snapshotFile, snapshotId: args.snapshotId, profileId: args.profileId, policyFile: args.policyFile,
       templateFile: args.templateFile, collection: args.collection, admission: args.admission ?? 'upstream', output };
   }
   async function upgradeRecord(kind, name) {
@@ -374,7 +371,16 @@ export function nativeWorkspace(location, config, entrySource) {
     return { colRecord, isEngineOp, existingBound, fileName, key: keys[0], readPrivate };
   }
 
+  async function settleUpgrade(savedAt, mode) {
+    const host = decodeURIComponent(location.pathname.split('/').pop());
+    const result = responseJSON(await request('file', host, undefined, 30000, undefined,
+      { pwMaintenance: mode }, undefined, { 'x-proxyflow-action': 'maintenance', 'x-proxyflow-journal': savedAt }));
+    if (!result?.ok) throw new Error('升级状态未确认，请重新打开工作台核对。');
+  }
+
   const workspace = {
+    pendingUpgrade: config.pendingUpgrade,
+    recoverUpgrade: () => settleUpgrade(config.pendingUpgrade, 'recover'),
     generateUrl: fileUrl('file', outputFile).href,
     async generate(active, expected, expectedTemplate, externalRequestId, platform) {
       await verifyBinding(active);
@@ -643,6 +649,7 @@ export function nativeWorkspace(location, config, entrySource) {
       const engineLinkPinned = typeof result.engineLinkPinned === 'boolean' ? result.engineLinkPinned : null;
       return {
         collection: result.collection,
+        lastGeneration: result.lastGeneration ?? null,
         configFile: typeof result.configFile === 'string' ? result.configFile : '',
         hasEngineOperator: typeof result.hasEngineOperator === 'boolean' ? result.hasEngineOperator : null,
         canRepairEngine: Boolean(result.canRepairEngine),
@@ -836,44 +843,31 @@ export function nativeWorkspace(location, config, entrySource) {
       if (!parsed || typeof parsed !== 'object') throw new Error('E_ONLINE_RESPONSE');
       return parsed;
     },
-    async upgradeStatus(active) {
+    async checkUpgrade(active) {
       const targetOutput = active?.outputFile || config.outputFile;
       if (!targetOutput) throw new Error('E_ONLINE_BINDING');
-      const response = await request('file', targetOutput, undefined, 15000, undefined, {
-        [upgradeActionParameter]: 'status',
-      });
-      const parsed = responseJSON(response);
-      if (!parsed || typeof parsed !== 'object') throw new Error('E_ONLINE_RESPONSE');
-      return parsed;
-    },
-    async checkUpgrade(active, { repo = '', mirror = '' } = {}) {
-      const targetOutput = active?.outputFile || config.outputFile;
-      if (!targetOutput) throw new Error('E_ONLINE_BINDING');
-      const query = { [upgradeActionParameter]: 'check', [upgradeRepoParameter]: String(repo || '').trim() };
-      if (mirror && String(mirror).trim()) query[upgradeMirrorParameter] = String(mirror).trim();
+      const query = { [upgradeActionParameter]: 'check' };
       const response = await request('file', targetOutput, undefined, 30000, undefined, query);
       const parsed = responseJSON(response);
       if (!parsed || typeof parsed !== 'object') throw new Error('E_ONLINE_RESPONSE');
       return parsed;
     },
-    async applyUpgrade(active, { repo = '', tag = '', mirror = '', onStage = () => {} } = {}) {
+    async applyUpgrade(active, { tag = '', onStage = () => {} } = {}) {
       await verifyBinding(active);
       const targetOutput = active.outputFile;
       const hostName = decodeURIComponent(location.pathname.split('/').pop() || '');
       onStage('正在由服务器从 GitHub 拉取并校验全部文件 SHA-256…');
       const query = {
         [upgradeActionParameter]: 'fetch',
-        [upgradeRepoParameter]: String(repo || '').trim(),
         [upgradeTagParameter]: String(tag || '').trim(),
       };
-      if (mirror && String(mirror).trim()) query[upgradeMirrorParameter] = String(mirror).trim();
       const raw = await request('file', targetOutput, undefined, 90000, undefined, query, undefined,
         { [upgradeActionHeader]: 'upgrade' }, maxFileResponseBytes * 2);
       const bundle = responseJSON(raw);
       if (!bundle?.ok || !bundle.files) {
         throw new Error(bundle?.error || '远端校验失败，已取消升级。');
       }
-      if (bundle.backupSaved !== true || !bundle.rollback?.available) throw new Error('未确认旧版备份，已停止升级。');
+      if (bundle.backupSaved !== true) throw new Error('未确认旧版备份，已停止升级。');
       validateUpgradeNames(active, bundle.names);
       const files = bundle.files;
       onStage('校验通过，正在读取当前工作区记录并准备安全写入…');
@@ -944,35 +938,19 @@ export function nativeWorkspace(location, config, entrySource) {
         }
       }
       onStage('正在逐项更新并读回核对工作区…');
-      await writeUpgradeSteps(steps, onStage);
+      try {
+        await writeUpgradeSteps(steps, onStage);
+      } catch (error) {
+        if (bundle.savedAt) await settleUpgrade(bundle.savedAt, 'finish').catch(() => {});
+        throw error;
+      }
+      if (bundle.savedAt) await settleUpgrade(bundle.savedAt, 'finish');
       return {
         ok: true,
         version: bundle.version,
         tag: bundle.tag,
         backupSaved: bundle.backupSaved,
-        rollback: bundle.rollback,
       };
-    },
-    async rollbackUpgrade(active, { onStage = () => {} } = {}) {
-      await verifyBinding(active);
-      const targetOutput = active.outputFile;
-      onStage('正在读取旧版本备份记录…');
-      const raw = await request('file', targetOutput, undefined, 30000, undefined,
-        { [upgradeActionParameter]: 'backup' }, undefined,
-        { [upgradeActionHeader]: 'upgrade' }, maxFileResponseBytes * 2);
-      const backup = responseJSON(raw);
-      if (!backup?.ok || !backup.records || !backup.names) {
-        throw new Error(backup?.error || '未能读取旧版本备份。');
-      }
-      const { names, records } = backup;
-      validateUpgradeNames(active, names);
-      onStage('正在检查当前组合操作、密钥绑定和全部附属订阅…');
-      if (!records.collection?.process) throw new Error('组合备份不完整，已停止回退。');
-      const listing = responseJSON(await request('files', '', undefined, 25000, undefined, {}, undefined, {}, maxFileResponseBytes))?.data;
-      const steps = await planCodeRollback(names, records, listing, upgradeRecord);
-      onStage('正在恢复旧版程序，保留当前配置并读回核对…');
-      await writeUpgradeSteps(steps, onStage);
-      return { ok: true, restoredVersion: backup.fromVersion, savedAt: backup.savedAt };
     },
     async listCompanionOutputs(active) {
       await verifyBinding(active);
@@ -985,7 +963,7 @@ export function nativeWorkspace(location, config, entrySource) {
         const op = f.process?.[0];
         const opArgs = op?.args?.arguments;
         if (op?.type !== 'Script Operator' || op.args?.mode !== 'script' || !opArgs) continue;
-        if (opArgs.bundleFile !== active.bundleFile || opArgs.policyFile !== active.policyFile) continue;
+        if (opArgs.snapshotId !== active.snapshotId || opArgs.bundleFile !== active.bundleFile || opArgs.policyFile !== active.policyFile) continue;
         const opMode = opArgs.mode ?? 'generate';
         if (!['provider', 'generate'].includes(opMode)) continue;
         let opContent = op.args?.content;
@@ -1029,6 +1007,7 @@ export function nativeWorkspace(location, config, entrySource) {
             arguments: {
               bundleFile: active.bundleFile,
               profileId: active.profileId,
+              snapshotId: active.snapshotId,
               collection: active.collection,
               templateFile: active.templateFile,
               policyFile: active.policyFile,
@@ -1042,6 +1021,7 @@ export function nativeWorkspace(location, config, entrySource) {
       };
       await request('files', '', JSON.stringify(payload), 25000, undefined, {}, 'POST');
       const created = await rawFile(cleanName, '核对新建平台差异订阅文件');
+      if (active.snapshotId && config.engineBinding) await this.readEngineBinding(active);
       return {
         name: created.name,
         mode: 'generate',
@@ -1116,6 +1096,7 @@ export function nativeWorkspace(location, config, entrySource) {
             arguments: {
               bundleFile: active.bundleFile,
               profileId: active.profileId,
+              snapshotId: active.snapshotId,
               collection: active.collection,
               templateFile: active.templateFile,
               policyFile: active.policyFile,
@@ -1129,6 +1110,7 @@ export function nativeWorkspace(location, config, entrySource) {
       };
       await request('files', '', JSON.stringify(outputPayload), 25000, undefined, {}, 'POST');
       const created = await rawFile(cleanOut, '核对新建平台覆写输出文件');
+      if (active.snapshotId && config.engineBinding) await this.readEngineBinding(active);
       return {
         name: created.name,
         mode: 'generate',
@@ -1159,6 +1141,7 @@ export function nativeWorkspace(location, config, entrySource) {
             arguments: {
               bundleFile: active.bundleFile,
               profileId: active.profileId,
+              snapshotId: active.snapshotId,
               collection: active.collection,
               templateFile: active.templateFile,
               policyFile: active.policyFile,
@@ -1171,6 +1154,7 @@ export function nativeWorkspace(location, config, entrySource) {
       };
       await request('files', '', JSON.stringify(payload), 25000, undefined, {}, 'POST');
       const created = await rawFile(cleanName, '核对新建 Provider 文件');
+      if (active.snapshotId && config.engineBinding) await this.readEngineBinding(active);
       return {
         name: created.name,
         mode: 'provider',

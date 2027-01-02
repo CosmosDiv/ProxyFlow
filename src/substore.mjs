@@ -33,8 +33,6 @@ import {
 import {
   checkForWorkbenchUpgrade,
   fetchVerifiedWorkbenchUpgrade,
-  readUpgradeBackupSummary,
-  readWorkbenchUpgradeBackup,
 } from './upgrade.mjs';
 
 const profilePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -97,12 +95,12 @@ export function projectSnapshot({ nodes, ...snapshot }) {
 }
 
 export async function generate({ args, fileName, inlineContent, produceArtifact, cache, store,
-  now = Date.now, warn = () => {}, reportSnapshot = () => {}, requestId, notifyConfig, notifyFetch, upgradeFetch, upgradeApiBase }) {
+  now = Date.now, info = () => {}, warn = () => {}, reportSnapshot = () => {}, requestId, notifyConfig, notifyFetch, upgradeFetch, upgradeApiBase }) {
   const { profileId, templateFile, policyFile, collection, admission = 'upstream', mode = 'generate', validation, providerSort } = args;
   const overlayFile = typeof args.overlayFile === 'string' && args.overlayFile.trim() ? args.overlayFile.trim() : '';
   const inlineOverlay = isTruthySubStoreFlag(args.inlineOverlay);
   if (typeof profileId !== 'string' || !profilePattern.test(profileId)) throw new Error('E_PROFILE_ID');
-  if (!['generate', 'gen-fetch', 'provider', 'snapshot', 'inspect', 'inspect-fetch', 'test-bark', 'upgrade-status', 'upgrade-check', 'upgrade-fetch', 'upgrade-backup'].includes(mode)) throw new Error('E_MODE');
+  if (!['generate', 'gen-fetch', 'provider', 'snapshot', 'inspect', 'inspect-fetch', 'test-bark', 'upgrade-check', 'upgrade-fetch'].includes(mode)) throw new Error('E_MODE');
   const namedSnapshot = mode === 'provider'
     ? false
     : (mode === 'snapshot' ? args.outputFile !== undefined : args.snapshotFile !== undefined);
@@ -208,6 +206,28 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     results.set(`${profileId}:${output}:${requestId}`, { requestId, yaml, receipt, finishedAt: now() });
     if (results.size > 8) results.delete(results.keys().next().value);
   };
+  // Keep only the most recently started workbench task of each kind. No URLs, raw logs or YAML.
+  const saveRunSummary = state => {
+    if (!namedSnapshot || platformDownload || inlineOverlay || overlayFile ||
+        !generationIdPattern.test(state.requestId) || !generationIdPattern.test(args.snapshotId)) return;
+    try {
+      const key = `pw.run.v1:${args.snapshotId}:${output}:${state.kind}`;
+      const previous = store?.read?.(key);
+      if (!state.running && previous && previous.requestId !== state.requestId) return;
+      const { requestId, kind, startedAt, finishedAt, ok, nodeCount, revision, snapshotStatus } = state;
+      const errorCode = /^E_[A-Z0-9_]{1,60}$/.test(state.errorCode) ? state.errorCode : '';
+      if (store?.write?.({ requestId, kind, startedAt, finishedAt, ok, nodeCount, revision, snapshotStatus, errorCode }, key) === false)
+        warn('W_RUN_SUMMARY_WRITE');
+    } catch { warn('W_RUN_SUMMARY_WRITE'); }
+  };
+  const logRun = state => {
+    const id = generationIdPattern.test(state.requestId) ? state.requestId : 'direct';
+    const action = platformDownload || (mode === 'provider' ? 'provider' : overlayFile || inlineOverlay ? 'overlay' : state.kind);
+    const result = state.running ? 'started' : state.ok ? 'completed' : 'failed';
+    const detail = state.running ? '' : ` durationMs=${Math.max(0, state.finishedAt - state.startedAt)} nodes=${state.nodeCount ?? '-'} snapshot=${state.snapshotStatus ?? '-'} code=${state.errorCode || '-'}`;
+    try { info(`[ProxyFlow] RUN | action=${action} requestId=${id} startedAt=${state.startedAt} result=${result}${detail}`); }
+    catch { /* Logging must not prevent generation. */ }
+  };
   const startRunState = (kind, startedAt, reqId = '') => {
     const runStates = (globalThis.__pwRunState ??= new Map());
     const state = {
@@ -225,6 +245,8 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
       logs: [{ t: startedAt, text: kind === 'inspect' ? '开始同步订阅节点与检测状态' : '开始读取订阅来源、主模板与编排方案' }],
     };
     runStates.set(collection, state);
+    saveRunSummary(state);
+    logRun(state);
     if (generationIdPattern.test(state.requestId)) {
       const recent = (globalThis.__pwRunsByRequest ??= new Map());
       recent.set(JSON.stringify([collection, fileName, state.requestId]), state);
@@ -241,6 +263,8 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     state.ok = ok;
     state.phase = ok ? 'done' : 'failed';
     if (!ok && errorCode) state.errorCode = String(errorCode).slice(0, 64);
+    saveRunSummary(state);
+    logRun(state);
   };
   // Explicit recovery reads current inputs without advancing the last successful snapshot.
   if (mode === 'inspect') {
@@ -252,6 +276,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     let errCode = '';
     try {
       const snap = await readSnapshot(runState);
+      runState.nodeCount = snap.nodes.length;
       pushRunLog(runState, `节点读取完成（共 ${snap.nodes.length} 条记录）`);
       const out = JSON.stringify(projectSnapshot(snap));
       if (typeof requestId === 'string' && generationIdPattern.test(requestId)) {
@@ -315,16 +340,8 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     const res = await sendBarkNotification(bark.url, buildTestNotification({ fileName: fileName || profileId }), { fetchFn: notifyFetch });
     return JSON.stringify(res);
   }
-  if (mode === 'upgrade-status') {
-    return JSON.stringify({
-      ok: true,
-      rollback: readUpgradeBackupSummary(store, profileId, fileName || ''),
-    });
-  }
   if (mode === 'upgrade-check') {
     const res = await checkForWorkbenchUpgrade({
-      repo: args.upgradeRepo,
-      mirror: args.upgradeMirror,
       store,
       profileId,
       outputFile: fileName || '',
@@ -339,9 +356,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
   }
   if (mode === 'upgrade-fetch') {
     const res = await fetchVerifiedWorkbenchUpgrade({
-      repo: args.upgradeRepo,
       tag: args.upgradeTag,
-      mirror: args.upgradeMirror,
       store,
       profileId,
       outputFile: fileName || '',
@@ -352,10 +367,6 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
       fetchFn: upgradeFetch,
       now,
     });
-    return JSON.stringify(res);
-  }
-  if (mode === 'upgrade-backup') {
-    const res = readWorkbenchUpgradeBackup({ store, profileId, outputFile: fileName || '' });
     return JSON.stringify(res);
   }
   const dispatchBark = async opts => {
@@ -392,6 +403,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
     ]);
     const template = parseTemplate(templateText);
     const policy = parsePolicy(policyText);
+    if (Number.isSafeInteger(policy.revision)) runState.revision = policy.revision;
     const overlayText = externalOverlayText !== null
       ? externalOverlayText
       : (mode === 'generate' && inlineOverlay ? String(inlineContent ?? '') : null);
@@ -409,6 +421,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
       checkStandardInputs(template, policy, (code, path) => { throw new Error(`${code}: ${diagnosticField(path)}`); });
     }
     const snapshot = await readSnapshot(runState);
+    runState.nodeCount = snapshot.nodes.length;
     runState.phase = 'compiling';
     runState.updatedAt = now();
     pushRunLog(runState, `已获取 ${snapshot.nodes.length} 个节点，${runPhaseText('compiling')}`);
@@ -461,6 +474,7 @@ export async function generate({ args, fileName, inlineContent, produceArtifact,
       receipt = 'failed';
       warn('W_SNAPSHOT_CACHE_WRITE');
     }
+    runState.snapshotStatus = receipt.startsWith('advanced:') ? 'advanced' : receipt;
     if (namedSnapshot) reportSnapshot(receipt);
     // Keep the just-built YAML in short-lived RAM (10 min TTL, never written to disk) so if a gateway
     // like Cloudflare 524 dropped the browser socket, the workbench can fetch it instantly with zero re-run.

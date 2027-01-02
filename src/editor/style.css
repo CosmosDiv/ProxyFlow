@@ -1357,7 +1357,7 @@ pre.code-preview {
 }
 .dialog.modal-sm { width: min(480px, 100%); }
 .dialog.modal-md { width: min(620px, 100%); }
-.dialog.modal-lg, .dialog.history-dialog { width: min(740px, 100%); }
+.dialog.modal-lg { width: min(740px, 100%); }
 @keyframes modalPulse {
   0%, 100% { transform: translateX(0); }
   25% { transform: translateX(-4px); }
@@ -1525,34 +1525,6 @@ pre.code-preview {
 .dialog-error { color: var(--danger); overflow-wrap: anywhere; }
 
 /* Edit History Rows */
-.history-list {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-panel);
-  overflow: hidden;
-  margin-top: var(--space-3);
-}
-.history-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 11px 14px;
-  border-bottom: 1px solid var(--line);
-}
-.history-row:last-child { border-bottom: 0; }
-.history-step {
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  background: var(--soft);
-  color: var(--muted);
-  display: grid;
-  place-items: center;
-  font-size: 12px;
-  font-weight: var(--weight-strong);
-  flex-shrink: 0;
-}
-.history-row.current { background: var(--selected); }
-.history-row.current .history-step { background: var(--accent); color: var(--primary-text); }
 
 /* 0.4.6-B Usage, Chain Flow & Multi-Group Assignment */
 .nav-return-bar {
@@ -2520,7 +2492,6 @@ pre.code-preview {
   flex: 1 1 240px;
   min-width: 0;
 }
-.ops-mirror-details summary { cursor: pointer; user-select: none; }
 .ops-release-box {
   padding: 12px 13px;
   border-radius: var(--radius-panel);
@@ -2542,17 +2513,6 @@ pre.code-preview {
   max-height: 180px;
   overflow: auto;
   color: var(--fg);
-}
-.ops-rollback-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--line);
-  background: var(--surface-subtle);
 }
 .ops-dialog { width: min(760px, calc(100vw - 24px)); max-width: 100%; }
 .ops-center-body { min-width: 0; }

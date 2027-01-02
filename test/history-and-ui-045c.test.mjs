@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHistory, HISTORY_LIMIT, pushHistory, restoreToStep, undoLast } from '../src/editor/history.mjs';
+import { createHistory, HISTORY_LIMIT, pushHistory, undoLast } from '../src/editor/history.mjs';
 import { filterTree, hasIncompleteTree, openFilter, toggleAdvancedFilter } from '../src/editor/filter.mjs';
 import { categorizeDiagnostics, diagnosticHTML, userFailure } from '../src/editor/feedback.mjs';
 import { UI_TERMS } from '../src/editor/terms.mjs';
@@ -22,7 +22,7 @@ function makeProject(rev = 1, nodeName = 'Node-A', extraRole = 'normal') {
   return { policy, snapshot, template: { mode: 'rule', 'proxy-groups': [], rules: ['MATCH,REJECT'] }, baseText: 'mode: rule\n', sources: {} };
 }
 
-test('CORE-10: 30-step session history enforces limit, updates earliest baseline, skips no-ops, and never resurrects stale snapshots', () => {
+test('CORE-10: 10-step undo enforces limit, skips no-ops, and never resurrects stale snapshots', () => {
   const initial = makeProject(1, 'Initial-Node', 'normal');
   const store = createHistory(initial, '初始基线');
   let current = initial;
@@ -42,9 +42,7 @@ test('CORE-10: 30-step session history enforces limit, updates earliest baseline
   }
 
   assert.equal(store.entries.length, HISTORY_LIMIT);
-  assert.equal(store.dropped, 5);
-  // Earliest retained baseline must equal the post-state of the 5th evicted edit (Step-5), NOT Initial-Node
-  assert.equal(store.baseline.policy.workbench.names['n1-aaa'], 'Step-5');
+  assert.equal(HISTORY_LIMIT, 10);
 
   // Simulate refreshing nodes to a newer snapshot BEFORE rolling back
   const refreshedSnapshot = makeProject(9, 'Brand-New-Snapshot-Node', 'normal').snapshot;
@@ -55,23 +53,11 @@ test('CORE-10: 30-step session history enforces limit, updates earliest baseline
   assert.ok(undone);
   assert.equal(undone.project.policy.workbench.names['n1-aaa'], 'Step-34');
   assert.equal(undone.project.snapshot, refreshedSnapshot);
-  assert.equal(store.entries.length, 29);
-
-  // Jump back to index 9 (which corresponds to Step-15 since 5 were dropped -> entry[0] is Step-6, entry[9] is Step-15)
-  const jumped = restoreToStep(store, undone.project, 9);
-  assert.ok(jumped);
-  assert.equal(jumped.revertedCount, 19);
-  assert.equal(jumped.project.policy.workbench.names['n1-aaa'], 'Step-15');
-  assert.equal(jumped.project.snapshot, refreshedSnapshot);
-  assert.equal(store.entries.length, 10);
-
-  // Jump back to earliest retained baseline (-1 -> Step-5)
-  const toBase = restoreToStep(store, jumped.project, -1);
-  assert.ok(toBase);
-  assert.equal(toBase.revertedCount, 10);
-  assert.equal(toBase.project.policy.workbench.names['n1-aaa'], 'Step-5');
-  assert.equal(toBase.project.snapshot, refreshedSnapshot);
-  assert.equal(store.entries.length, 0);
+  let restored = undone.project;
+  for (let i = 0; i < 9; i++) restored = undoLast(store, restored).project;
+  assert.equal(restored.policy.workbench.names['n1-aaa'], 'Step-25');
+  assert.equal(restored.snapshot, refreshedSnapshot);
+  assert.equal(undoLast(store, restored), null);
 });
 
 test('UX-03: unified filter toggles losslessly between basic chips and advanced condition tree without dropping complex rules', () => {
@@ -207,8 +193,7 @@ test('C-REV-01: offline source add/replace/delete stay outside edit history and 
   assert.deepEqual(Object.keys(afterUndo.project.sources), ['Source-A']);
   assert.deepEqual(afterUndo.project.snapshot.nodes.map(n => n.name), ['HK-A1', 'HK-A2']);
 
-  // 7. Jump rollback to baseline (-1) reverts edit #1 while STILL keeping latest Source-A & Source-B deletion
-  const afterBaseline = restoreToStep(store, afterUndo.project, -1);
+  const afterBaseline = undoLast(store, afterUndo.project);
   assert.ok(afterBaseline);
   assert.deepEqual(afterBaseline.project.policy.workbench.names, undefined);
   assert.deepEqual(Object.keys(afterBaseline.project.sources), ['Source-A']);

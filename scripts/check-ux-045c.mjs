@@ -248,18 +248,7 @@ try {
   }
   await shot(page, 'c08-output-yaml.png');
 
-  // UX-10: Edit History dialog & rollback
-  await click('history-open');
-  await page.getByRole('dialog', { name: '编辑历史' }).waitFor();
-  await shot(page, 'c09-history-dialog.png');
-  // Pick an earlier step and verify confirmation box + rollback
-  const pickBtns = page.locator('button[data-act="history-pick"]');
-  const pickCount = await pickBtns.count();
-  assert.ok(pickCount >= 5, `expected multiple history steps, got ${pickCount}`);
-  await pickBtns.first().click();
-  await page.getByText('确认回到', { exact: false }).waitFor();
-  await click('history-pick-cancel');
-  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('[data-act=history-open]').count(), 0);
 
   // UX-12: Dark mode + Tooltip click + 390×844 mobile overflow check
   await click('theme-set', 'dark');
@@ -346,13 +335,6 @@ try {
     const [dl] = await Promise.all([revPage.waitForEvent('download'), rClick(action, id)]);
     return readFile(await dl.path(), 'utf8');
   };
-  const rHistoryTitles = async () => {
-    await rClick('history-open');
-    await revPage.getByRole('dialog', { name: '编辑历史' }).waitFor();
-    const titles = await revPage.locator('.history-list .history-row strong').allInnerTexts();
-    await revPage.keyboard.press('Escape');
-    return titles;
-  };
 
   // Start with a standard template (1 history entry)
   const revTemplate = {
@@ -372,7 +354,6 @@ try {
   await revPage.locator('[data-field="offlineSourceId"]').fill('Source-A');
   await rUpload('nodes', 'src-a-v1.yaml', JSON.stringify({ proxies: [makeProxy('HK-A1', 4001, 'ss')] }));
   await revPage.getByRole('status').getByText('已载入节点来源 · Source-A').waitFor();
-  assert.deepEqual(await rHistoryTitles(), ['应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #1 BEFORE resource replacement: add HK-A1 to Main
   await rClick('view', 'group');
@@ -389,9 +370,8 @@ try {
     proxies: [makeProxy('HK-A1', 4001, 'ss'), makeProxy('HK-A2', 4002, 'ss')],
   }));
   await revPage.getByRole('status').getByText('已载入节点来源 · Source-A').waitFor();
-  assert.ok(confirmMessages.some(msg => (msg.includes('替换后无法撤销') || msg.includes('不进入编辑历史')) && !msg.includes('替换后可撤销')),
+  assert.ok(confirmMessages.some(msg => (msg.includes('替换后无法撤销') || msg.includes('不进入撤销记录')) && !msg.includes('替换后可撤销')),
     `Expected updated replace confirm message, got: ${JSON.stringify(confirmMessages)}`);
-  assert.deepEqual(await rHistoryTitles(), ['手动添加成员', '应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #2 AFTER resource replacement: change HK-A2 role to front
   await rClick('node-sub', 'list');
@@ -405,10 +385,9 @@ try {
   await revPage.getByRole('status').getByText('已载入节点来源 · Source-B').waitFor();
   await rClick('source-remove', 'Source-B');
   await revPage.getByRole('dialog', { name: '移除节点来源' }).waitFor();
-  assert.match(await revPage.locator('.drawerbody').innerText(), /不进入编辑历史/);
+  assert.match(await revPage.locator('.drawerbody').innerText(), /不进入撤销记录/);
   await rClick('confirm');
   await revPage.getByRole('status').getByText('已移除来源 · Source-B').waitFor();
-  assert.deepEqual(await rHistoryTitles(), ['修改节点用途', '手动添加成员', '应用 YAML 模板', '初始编辑基线']);
 
   // Authoring edit #3: add HK-A1 to Alt so we can test both quick undo and jump-to-step rollback
   await rClick('view', 'group');
@@ -420,12 +399,7 @@ try {
   // Case 4a: Quick undo reverts edit #3 while keeping replaced Source-A (HK-A1, HK-A2) and Source-B deleted
   await rClick('undo');
   await revPage.getByRole('status').getByText('已撤销：手动添加成员').waitFor();
-  // Case 4b: Jump-to-step rollback back to step index 1 ('手动添加成员' on Main, reverting '修改节点用途' on HK-A2)
-  await rClick('history-open');
-  await revPage.getByRole('dialog', { name: '编辑历史' }).waitFor();
-  await revPage.locator('button[data-act="history-pick"][data-id="1"]').click();
-  await rClick('history-restore-confirm', '1');
-  await revPage.getByRole('status').getByText('已回到「手动添加成员」').waitFor();
+  await revPage.keyboard.press('Control+z');
 
   // Verify HK-A2 still exists (not lost), role reverted to normal, SG-B1 still gone (not resurrected)
   await rClick('view', 'node');
@@ -495,10 +469,10 @@ try {
   await rUpload('template', 'with-static.yaml', JSON.stringify(extractedTpl));
   await revPage.getByRole('dialog', { name: '应用 YAML 模板' }).waitFor();
   await revPage.getByRole('combobox', { name: '顶层节点处理方式' }).selectOption('yes');
-  assert.match(await revPage.locator('.drawerbody').innerText(), /清空本页的编辑历史/);
+  assert.match(await revPage.locator('.drawerbody').innerText(), /清空本页的撤销记录/);
   await rClick('template-members', 'file');
   await rClick('template-apply');
-  await revPage.getByRole('status').getByText('编辑历史已重置').waitFor();
+  await revPage.getByRole('status').getByText('撤销记录已重置').waitFor();
   // Undo must now be disabled because pre-extraction history was bounded cleanly
   assert.equal(await rAct('undo').isDisabled(), true, 'Undo must be disabled immediately after template+extraction reset');
   // Subsequent authoring edit after the boundary IS undoable without touching extracted source
@@ -532,7 +506,7 @@ try {
   await draftPage.locator('[data-file="backup"]').setInputFiles({
     name: 'unfinished-draft.json', mimeType: 'application/json', buffer: Buffer.from(draftText),
   });
-  await draftPage.getByRole('status').getByText('已恢复未验证草稿（编辑历史已重置）').waitFor();
+  await draftPage.getByRole('status').getByText('已恢复未验证草稿（撤销记录已重置）').waitFor();
   assert.equal(await draftPage.locator('button[data-act="undo"]:visible').first().isDisabled(), true,
     'Undo must be disabled immediately after unverified draft restore');
   await draftPage.close();

@@ -32,6 +32,9 @@ test('local draft storage is scoped by bound workspace, manually readable, and r
   const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) };
   const key = await localWorkspaceKey(workspace);
   assert.notEqual(key, await localWorkspaceKey({ ...workspace, profileId: 'other' }));
+  const reinstalled = { ...workspace, snapshotId: '11111111-1111-4111-8111-111111111111' };
+  assert.notEqual(key, await localWorkspaceKey(reinstalled));
+  assert.equal(localDraftMatchesWorkspace(record, reinstalled), false);
   writeLocalDraft(storage, key, record);
   assert.deepEqual(readLocalDraft(storage, key), record);
   assert.equal(readLocalDraft(storage, await localWorkspaceKey({ ...workspace, policyFile: 'other-plan' })), null);

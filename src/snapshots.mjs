@@ -7,16 +7,15 @@ export const inspectionParameter = 'pwInspect';
 export const inspectionFetchParameter = 'pwInspectFetch';
 export const notifyTestParameter = 'pwNotifyTest';
 export const upgradeActionParameter = 'pwUpgrade';
-export const upgradeRepoParameter = 'pwRepo';
+export const officialRepo = 'CosmosDiv/ProxyFlow';
 export const upgradeTagParameter = 'pwTag';
-export const upgradeMirrorParameter = 'pwMirror';
 export const upgradeActionHeader = 'x-proxyflow-action';
 export const refreshScopeParameter = 'pwRefresh';
 export const refreshTargetParameter = 'pwTarget';
 export const generationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const refreshScopePattern = /^(?:node|eip|full)$/;
 export const refreshTargetPattern = /^(?:[A-Za-z0-9_.:-]{4,128}|n1-[a-f0-9]{64}(?:,n1-[a-f0-9]{64}){1,49})$/;
-export const upgradeActionPattern = /^(?:status|check|fetch|backup)$/;
+export const upgradeActionPattern = /^(?:check|fetch)$/;
 
 export function persistentSnapshots(store, key, snapshotId) {
   if (typeof store?.read !== 'function' || typeof store?.write !== 'function') return undefined;

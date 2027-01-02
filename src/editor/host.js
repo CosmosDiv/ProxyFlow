@@ -11,11 +11,13 @@ const query = Object.entries(request?.query ?? {}).filter(([key, value]) => key 
 const runStatus = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'status';
 const engineBinding = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'binding';
 const repairActionHeader = String(request?.headers?.['x-proxyflow-action'] ?? request?.headers?.['X-ProxyFlow-Action'] ?? '').toLowerCase();
+const maintenance = query.length === 1 && query[0][0] === 'pwMaintenance' &&
+  ['finish', 'recover'].includes(query[0][1]) && repairActionHeader === 'maintenance' ? query[0][1] : '';
 const apiTest = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'test-api' && repairActionHeader === 'test-api';
 const engineRepair = query.length === 1 && query[0][0] === 'pwEngine' && query[0][1] === 'repair' && repairActionHeader === 'repair';
 if (request?.method !== 'GET' || request.params?.name !== name ||
     !request.path?.endsWith('/api/file/' + name) ||
-    (!engineBinding && !apiTest && !engineRepair && !runStatus && query.length > 0)) {
+    (!maintenance && !engineBinding && !apiTest && !engineRepair && !runStatus && query.length > 0)) {
   throw new Error('E_EDITOR_HOST_ROUTE');
 }
 const createHash = typeof process === 'object' && process.getBuiltinModule?.('node:crypto')?.createHash;
@@ -24,8 +26,13 @@ if (!createHash || createHash('sha256').update(html).digest('hex') !== '__EDITOR
   throw new Error('E_EDITOR_HOST_CONTENT');
 }
 
+const files = typeof $substore === 'undefined' ? [] : $substore.read('files') ?? [];
+const source = files.find(file => file.name === outputFile)?.process?.[0]?.args?.arguments ?? {};
+const instance = source.snapshotId;
+const journalKey = `pw.updating.v1:${instance || source.profileId}:${outputFile}`;
+const pending = typeof $substore === 'undefined' ? null : $substore.read(journalKey);
 const marker = 'id="online-config">null</script>';
-$content = runStatus ? '' : html.replace(marker, 'id="online-config">' + JSON.stringify({ outputFile, snapshotFile, engineBinding: true, runStatus: true }) + '</script>');
+$content = runStatus ? '' : html.replace(marker, 'id="online-config">' + JSON.stringify({ outputFile, snapshotFile, engineBinding: true, runStatus: true, ...(typeof pending?.savedAt === 'string' && /^[0-9T:.Z-]+$/.test(pending.savedAt) ? { pendingUpgrade: pending.savedAt } : {}) }) + '</script>');
 $options._res = { headers: {
   'Content-Type': 'text/html; charset=utf-8',
   'Content-Disposition': 'inline',
@@ -60,14 +67,47 @@ function summarizeRun(rawRunState) {
     : null;
 }
 
-if (runStatus) {
+if (maintenance) {
+  const collections = $substore.read('collections') ?? [];
+  const digest = text => createHash('sha256').update(text).digest('hex');
+  const records = JSON.parse(JSON.stringify({ files, collections }));
+  const check = () => {
+    const edits = (pending?.changes ?? []).map(change => {
+      const item = records[change.kind].find(record => record.name === change.name);
+      const field = change.index === null ? item : item?.process?.[change.index]?.args;
+      if (typeof field?.content !== 'string' || (field.content !== change.old && digest(field.content) !== change.next)) {
+        throw new Error('E_UPGRADE_CONFLICT');
+      }
+      return { field, change };
+    });
+    const changed = edits.filter(({ field, change }) => field.content !== change.old);
+    if (changed.length && changed.length !== edits.length) {
+      if (maintenance !== 'recover') throw new Error('E_UPGRADE_INCOMPLETE');
+      for (const { field, change } of changed) field.content = change.old;
+      for (const kind of new Set(changed.map(({ change }) => change.kind))) {
+        if ($substore.write(records[kind], kind) === false ||
+            JSON.stringify($substore.read(kind)) !== JSON.stringify(records[kind])) throw new Error('E_UPGRADE_RECOVERY');
+      }
+    }
+    if (pending && ($substore.write(null, journalKey) === false || $substore.read(journalKey))) throw new Error('E_UPGRADE_RECOVERY');
+  };
+  if (pending && request.headers?.['x-proxyflow-journal'] !== pending.savedAt) throw new Error('E_UPGRADE_CONFLICT');
+  check();
+  $content = JSON.stringify({ ok: true });
+  $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
+} else if (runStatus) {
   const requestId = request.headers?.['x-proxyflow-request-id'];
   if (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestId)) {
     throw new Error('E_EDITOR_HOST_ROUTE');
   }
   const output = ($substore.read('files') ?? []).find(file => file.name === outputFile);
   const { collection, profileId } = output?.process?.[0]?.args?.arguments ?? {};
-  const state = globalThis.__pwRunsByRequest?.get(JSON.stringify([collection, outputFile, requestId]));
+  let state = globalThis.__pwRunsByRequest?.get(JSON.stringify([collection, outputFile, requestId]));
+  if (!state && instance) {
+    const record = ['inspect', 'generate'].map(kind => $substore.read(`pw.run.v1:${instance}:${outputFile}:${kind}`))
+      .find(item => item?.requestId === requestId && typeof item.ok === 'boolean');
+    if (record) state = { ...record, running: false, phase: record.ok ? 'done' : 'failed' };
+  }
   const results = state?.kind === 'inspect' ? globalThis.__pwLastInspectResult : globalThis.__pwLastGenResult;
   const result = state && results?.get(`${profileId}:${outputFile}:${requestId}`);
   $content = JSON.stringify({
@@ -79,7 +119,7 @@ if (runStatus) {
   });
   $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';
 } else if (engineBinding || apiTest || engineRepair) {
-  const allFiles = $substore.read('files') ?? [];
+  const allFiles = files;
   const output = allFiles.find(file => file.name === outputFile);
   const outArgs = output?.process?.[0]?.args?.arguments ?? {};
   const collection = outArgs.collection;
@@ -89,6 +129,37 @@ if (runStatus) {
   const group = colIndex >= 0 ? allCollections[colIndex] : null;
   const allScriptOperators = Array.isArray(group?.process) ? group.process.filter(op => op && op.type === 'Script Operator') : [];
   const operators = allScriptOperators.filter(op => !op.disabled);
+  let installRecorded = false;
+  // Only the installer can establish ownership. Manual collections are always user-owned.
+  if (engineBinding && !pending && typeof instance === 'string' && /^[a-f0-9-]{36}$/i.test(instance) && group) {
+    const key = 'pw.install.v1:' + instance;
+    const previous = $substore.read(key);
+    const core = allFiles.find(file => file.name === outArgs.bundleFile);
+    const version = /^\/\/ Proxy Workflow ([^\n]+) file bundle/.exec(core?.content ?? '')?.[1];
+    const snap = allFiles.find(file => file.name === snapshotFile)?.process?.[0]?.args?.arguments;
+    const main = [outArgs.bundleFile, outArgs.templateFile, activePolicyFile, outputFile, snapshotFile, name];
+    if (version && snap?.snapshotId === instance && snap.outputFile === outputFile &&
+        main.every(n => validName(n) && allFiles.some(file => file.name === n))) {
+      const extras = allFiles.filter(file => {
+        const args = file.process?.[0]?.args?.arguments;
+        return args?.snapshotId === instance && args.policyFile === activePolicyFile &&
+          args.collection === collection && !main.includes(file.name);
+      }).map(file => file.name).sort();
+      const method = ['online', 'offline'].includes(outArgs.installMethod) ? outArgs.installMethod : 'manual';
+      const archive = {
+        schemaVersion: 1, instance, method, collection, collectionCreated: method !== 'manual',
+        installedAt: previous?.installedAt ?? outArgs.installedAt ?? new Date().toISOString(),
+        initialVersion: previous?.initialVersion ?? version, version, main, extras,
+        secrets: [...new Set(allScriptOperators.filter(op => op.args?.arguments?.policyFile === activePolicyFile)
+          .map(op => op.args.arguments.secretsFile).filter(validName))],
+        updatedAt: previous && previous.version !== version ? new Date().toISOString() : previous?.updatedAt ?? null,
+      };
+      const expected = JSON.stringify(archive);
+      if (expected !== JSON.stringify(previous) && ($substore.write(archive, key) === false ||
+          JSON.stringify($substore.read(key)) !== expected)) throw new Error('E_INSTALL_RECORD');
+      installRecorded = true;
+    }
+  }
   const UrlCtor = typeof URL === 'function' ? URL : process.getBuiltinModule?.('node:url')?.URL;
   // Recognize both local inline scripts (`mode: 'script'`) and remote URL scripts (`mode: 'link'`).
   // Never expose remote URLs, hosts, or query tokens in the response; emit only safe enums (`engineMode`, `engineLinkPinned`).
@@ -144,7 +215,7 @@ if (runStatus) {
   const engineOps = classifiedOps.map(x => x.op);
   const disabledEngineOps = allScriptOperators
     .filter(op => op.disabled && classifyEngineOp(op));
-  const opBackupKey = collection ? `pw.engine-op-backup.v1:${collection}` : '';
+  const opBackupKey = collection ? `pw.engine-op-backup.v1:${collection}${outArgs.snapshotId ? ':' + outArgs.snapshotId : ''}` : '';
   const normalizeEngineOp = op => ({
     ...JSON.parse(JSON.stringify(op)),
     id: (typeof op?.id === 'string' && op.id.trim()) ? op.id.trim() : 'pw-op-engine-pipeline',
@@ -399,6 +470,7 @@ if (runStatus) {
 
   $content = JSON.stringify({
     collection,
+    ...(installRecorded ? { installRecorded } : {}),
     configFile,
     hasEngineOperator: engineOps.length > 0,
     ...(canRepairEngine ? { canRepairEngine: true, repairReason } : {}),
@@ -415,6 +487,7 @@ if (runStatus) {
       ? { barkConfigured: true, barkMode: resolvedBark.mode, barkHost: resolvedBark.host }
       : { barkConfigured: false, barkMode: 'alerts', barkHost: '' },
     ...(runState ? { runState } : {}),
+    ...(instance && engineBinding ? { lastGeneration: $substore.read(`pw.run.v1:${instance}:${outputFile}:generate`) } : {}),
     ...(inspectState ? { inspectState } : {}),
   });
   $options._res.headers['Content-Type'] = 'application/json; charset=utf-8';

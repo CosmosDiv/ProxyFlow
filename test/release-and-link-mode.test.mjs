@@ -680,7 +680,7 @@ test('NodeForm showSource + sourcePosition + sourceStyle + per-subscription sour
   assert.ok(prefixRes.proxies[0].name.startsWith('🟢@DMIT '), `expected 🟢@DMIT prefix, got: ${prefixRes.proxies[0].name}`);
 });
 
-test('Plan B in-workbench upgrade: checkForWorkbenchUpgrade, fetchVerifiedWorkbenchUpgrade, tamper rejection, and rollback backup', async () => {
+test('Plan B in-workbench upgrade: checkForWorkbenchUpgrade, fetchVerifiedWorkbenchUpgrade, tamper rejection, and temporary upgrade journal', async () => {
   const v1 = makeSyntheticBundle('0.5.0-test.1');
   const v2 = makeSyntheticBundle('0.5.0-test.2');
 
@@ -702,7 +702,7 @@ test('Plan B in-workbench upgrade: checkForWorkbenchUpgrade, fetchVerifiedWorkbe
   let tamperPolicy = false;
   const mockFetch = async url => {
     const s = String(url);
-    if (s.endsWith('/repos/acme/Proxy-Workflow/releases/latest')) {
+    if (s.endsWith('/repos/CosmosDiv/ProxyFlow/releases/latest')) {
       return { ok: true, status: 200, text: async () => JSON.stringify({ tag_name: 'v0.5.0-test.2', name: 'ProxyFlow v0.5.0-test.2', body: 'Bug fixes & UI polish', published_at: '2026-12-23T08:00:00Z' }) };
     }
     if (s.endsWith('/release-manifest.json')) {
@@ -715,14 +715,6 @@ test('Plan B in-workbench upgrade: checkForWorkbenchUpgrade, fetchVerifiedWorkbe
     }
     return { ok: false, status: 404, text: async () => 'not found' };
   };
-
-  // 1. upgrade-status reports no rollback backup yet
-  const st0 = JSON.parse(await generate({
-    args: { profileId: 'p1', mode: 'upgrade-status', collection: 'Col', templateFile: 'Tpl', policyFile: 'Pol' },
-    fileName: 'Out', produceArtifact: async () => '', store,
-  }));
-  assert.equal(st0.ok, true);
-  assert.equal(st0.rollback.available, false);
 
   // 2. upgrade-check detects v2 update & release notes
   const chk = JSON.parse(await generate({
@@ -754,28 +746,23 @@ test('Plan B in-workbench upgrade: checkForWorkbenchUpgrade, fetchVerifiedWorkbe
     assert.equal(failed.files, undefined);
   }
 
-  // 4. Clean upgrade-fetch verifies SHA-256, saves rollback backup, and returns verified files
+  // 4. Clean upgrade-fetch verifies SHA-256, saves a temporary journal, and returns verified files
   const goodFetch = JSON.parse(await generate({
     args: { profileId: 'p1', mode: 'upgrade-fetch', upgradeRepo: 'acme/Proxy-Workflow', upgradeTag: 'v0.5.0-test.2', bundleFile: 'Core', snapshotFile: 'Snap', collection: 'Col', templateFile: 'Tpl', policyFile: 'Pol' },
     fileName: 'Out', produceArtifact: async () => '', store, upgradeFetch: mockFetch,
   }));
   assert.equal(goodFetch.ok, true);
   assert.equal(goodFetch.backupSaved, true);
-  assert.equal(goodFetch.rollback.available, true);
   assert.equal(goodFetch.files['policy.js'], v2.files['policy.js']);
 
-  // 5. upgrade-backup returns exact v1 pre-upgrade records (zero Policy/Template/Secrets!)
-  const rb = JSON.parse(await generate({
-    args: { profileId: 'p1', mode: 'upgrade-backup', collection: 'Col', templateFile: 'Tpl', policyFile: 'Pol' },
-    fileName: 'Out', produceArtifact: async () => '', store,
-  }));
-  assert.equal(rb.ok, true);
-  assert.equal(rb.fromVersion, '0.5.0-test.1');
-  assert.equal(rb.records.core.content, v1.files['policy.js']);
-  assert.equal(rb.records.workbench.content, v1.files['editor.html']);
+  const journal = backing.get('pw.updating.v1:p1:Out');
+  assert.equal(journal.changes.find(c => c.name === 'Core').old, v1.files['policy.js']);
+  assert.ok(journal.changes.every(c => !('process' in c)));
+  assert.equal(goodFetch.repo, 'CosmosDiv/ProxyFlow');
+  assert.equal(goodFetch.rollback, undefined);
 });
 
-test('workbench verifies backup and writes, recovers a lost PATCH reply, and checks manual rollback', async t => {
+test('workbench verifies backup and writes, recovers a lost PATCH reply, and blocks concurrent overwrites', async t => {
   const { nativeWorkspace } = await import('../src/editor/substore.mjs');
   const v1 = makeSyntheticBundle();
   const v2 = makeSyntheticBundle('0.5.0-test.2');
@@ -818,26 +805,8 @@ test('workbench verifies backup and writes, recovers a lost PATCH reply, and che
   }
   await client.applyUpgrade(active);
   assert.equal(records[names.core].content, v2.files['policy.js']);
-  const upgraded = open(v2);
-  const upgradedActive = (await upgraded.load()).active;
-  const count = writes;
-  const late = records.Late = { ...structuredClone(records[names.output]), name: 'Late' };
-  const params = late.process[0].args.arguments;
-  delete params.snapshotFile;
-  Object.assign(params, { mode: 'generate', inlineOverlay: true, collection: 'Other' });
-  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /附属文件/);
-  params.collection = 'Group';
-  late.content = 'proxyflow-overlay: {convert-url-test-to-smart: true, smart-groups: [JP]}';
-  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /不支持/);
-  delete records.Late;
-  const engine = records.Group.process.at(-1);
-  const oldId = engine.id;
-  engine.id = 'replacement';
-  await assert.rejects(upgraded.rollbackUpgrade(upgradedActive), /引擎标识/);
-  assert.equal(writes, count, 'failed preflight must not issue a PATCH');
-  engine.id = oldId;
-  await upgraded.rollbackUpgrade(upgradedActive);
-  assert.deepEqual(records, original);
+  assert.equal(client.rollbackUpgrade, undefined);
+  Object.assign(records, structuredClone(original));
   mode = 'conflict';
   await assert.rejects(client.applyUpgrade(active), /未能确认恢复 Demo-Core/);
   assert.equal(records[names.core].content, 'external edit');

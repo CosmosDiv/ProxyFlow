@@ -73,7 +73,7 @@ async function programs() {
   return JSON.parse(JSON.stringify(plan), (key, value) => key === 'content' && parts.has(value) ? parts.get(value) : value);
 }
 
-function bind(entries, sources, snapshotId) {
+function bind(entries, sources, snapshotId, installedAt, installMethod) {
   for (const entry of entries) {
     entry.name = rename(entry.name);
     if (entry.name === prefix() + '-Policy') {
@@ -83,7 +83,8 @@ function bind(entries, sources, snapshotId) {
     }
     for (const op of entry.process) {
       const args = op.args?.arguments ?? {};
-      if (args.mode === 'snapshot' || (args.snapshotFile && args.policyFile)) args.snapshotId = snapshotId;
+      if (entry.subscriptions || args.mode === 'snapshot' || (args.snapshotFile && args.policyFile)) args.snapshotId = snapshotId;
+      if (args.snapshotFile && args.policyFile) Object.assign(args, { installedAt, installMethod });
       for (const [key, value] of Object.entries(args)) {
         if (typeof value === 'string') args[key] = key === 'profileId' ? prefix().toLowerCase() : rename(value);
       }
@@ -280,7 +281,9 @@ async function install() {
     if (saved && selection !== saved.selection) throw new Error('继续安装时，请勾选上次选择的订阅。要改用其他订阅，请更换工作区前缀。');
     const entries = await programs();
     const snapshotId = saved?.snapshotId ?? crypto.randomUUID();
-    bind(entries, names, snapshotId);
+    const installedAt = saved?.installedAt ?? new Date().toISOString();
+    const installMethod = saved?.installMethod ?? (local() ? 'offline' : 'online');
+    bind(entries, names, snapshotId, installedAt, installMethod);
     inventory = await list();
     const expected = confirmedOrPending(inventory);
     const problem = issue(inventory, names, expected);
@@ -294,7 +297,7 @@ async function install() {
     while (done < entries.length) {
       const entry = entries[done];
       say('正在创建并核对 ' + entry.name + '（' + (done + 1) + ' / ' + entries.length + '）');
-      resume = { prefix: prefix(), selection, indices, snapshotId, count: done, pending: entry.name };
+      resume = { prefix: prefix(), selection, indices, snapshotId, installedAt, installMethod, count: done, pending: entry.name };
       writeProgress(resume);
       await create(entry);
       $('progress').value = ++done;
@@ -303,6 +306,8 @@ async function install() {
       writeProgress(resume);
     }
     for (const entry of entries) await verify(entry);
+    const archived = await request('file/' + prefix() + '-Workbench?pwEngine=binding');
+    if (!archived.ok || !(await archived.json()).installRecorded) throw new Error('安装档案未核对，请重试。');
     writeProgress(null);
     $('controls').hidden = true;
     $('title').textContent = '工作区已就绪';
